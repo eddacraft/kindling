@@ -4,8 +4,8 @@
 | ---- | ------------ | ----------- | --------------- | --------- |
 | PERF | @chrisco-dev | In Progress | claude-opus-5-5 | high      |
 
-**Last reviewed:** 2026-11-29. PERF-001 to PERF-003 merged on 2026-11-23;
-PERF-004 is in review. The investigation behind this module is in
+**Last reviewed:** 2026-11-29. PERF-001 to PERF-003 merged on 2026-11-23 and
+PERF-004 on 2026-11-29; none is released yet. The investigation behind this module is in
 [#316](https://github.com/eddacraft/kindling/issues/316). The full report is a
 comment on that issue. The order and scope were agreed with Josh on 2026-11-23,
 after the query-syntax fix ([#311](https://github.com/eddacraft/kindling/issues/311),
@@ -36,7 +36,10 @@ other request for that project waits behind it in the daemon.
 - Since #322 a session-scoped search is bounded to the session's rowid span:
   2.7–7.2× faster with identical results. Repo scope showed no win, so it was
   left unchanged.
-- The 30-day window (PERF-004) is not on `main`; it is in review as #323.
+- Since #323 a search whose last 30 days hold at least
+  `max(1,000, max_results)` in-scope matches ranks only that window. This is
+  the one documented relaxation of the #306 ranking contract; below the
+  threshold results are exact.
 
 ## In Scope
 
@@ -167,8 +170,8 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-004: Search the last 30 days first, only for large match sets
 
-- **Status:** In Progress — [#323](https://github.com/eddacraft/kindling/pull/323)
-  open, CI green, awaiting maintainer re-review.
+- **Status:** Merged — [#323](https://github.com/eddacraft/kindling/pull/323)
+  (`3a3de49`, 2026-11-29); not yet released.
 - **Intent:** Bound the cost of the most expensive queries while keeping
   today's exact results for everything else.
 - **Expected Outcome:**

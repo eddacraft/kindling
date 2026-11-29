@@ -44,7 +44,7 @@ Thirty-eight items remain active across six modules. See the
 | [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Resolve current ownership/availability after TS retirement (GH-215) | Blocked     | 6            | Historical TS implementation removed; current Rust equivalent absent |
 | [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth, distribution and docs                | In Progress | 12           | Rust runtime and C1/C3/C4 delivered                                  |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Roadmap, contributor opportunities and one-way projection           | In Progress | 5            | PUBDIR-001/002 live                                                  |
-| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)             | In Progress | 4            | #306 exact ranking; #311 literal queries; PERF-001..003 merged       |
+| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)             | In Progress | 4            | #306 exact ranking; #311 literal queries; PERF-001..004 merged       |
 
 ## Next decisions and acceptance
 
@@ -65,8 +65,8 @@ Thirty-eight items remain active across six modules. See the
 - PORT-020 preserves the deferred 1.0.0 decision. Current deprecation notices are
   verified; optional notice repointing and the anvil bridge follow-up remain.
 - PERF-001..003 merged on 2026-11-23 (#319, #320, #322) with identical results.
-  PERF-004, the only ranking change, is in review as #323 and waits on
-  maintainer re-review.
+  PERF-004, the only ranking change, merged on 2026-11-29 (#323). All four
+  wait on the next release, which the KINTEG-015 freeze holds back.
 - PUBDIR-003..007 and C5..C11/C13/C14 remain Draft. Delivered dependencies do not
   automatically authorise their implementation.
 
