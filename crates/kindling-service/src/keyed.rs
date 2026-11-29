@@ -375,16 +375,20 @@ impl KindlingService {
         // Readers kept the checkpoint from completing. A fully synced write
         // transaction fsyncs the WAL, including recovered frames still in the
         // page cache. The no-op pair still dirties the page, so a frame is
-        // written and synced.
+        // written and synced, but only if the usage row exists: an UPDATE that
+        // changes no row writes no frame and syncs nothing, so it must not
+        // count (a missing row means a foreign tool or corruption).
         let fallback = self.store.durable_write(busy, |tx| {
-            tx.execute(
+            for sql in [
                 "UPDATE generic_event_usage SET event_count = event_count + 1 WHERE id = 1",
-                [],
-            )?;
-            tx.execute(
                 "UPDATE generic_event_usage SET event_count = event_count - 1 WHERE id = 1",
-                [],
-            )?;
+            ] {
+                if tx.execute(sql, [])? != 1 {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "generic_event_usage row is missing; the barrier fallback cannot sync",
+                    )));
+                }
+            }
             Ok(Durable::Commit(()))
         });
         match fallback {
@@ -1484,5 +1488,44 @@ mod tests {
             1,
             "the barrier backfilled the main file before the replay was answered"
         );
+    }
+
+    // ===== council repairs (KINTEG-015b cycle 2) =====
+
+    #[test]
+    fn a_missing_usage_row_cannot_satisfy_the_write_fallback() {
+        let (_d, path, mut svc) = file_service();
+        inserted(svc.append_generic_event(PID, &event("k", b"x"), T0));
+        drop(svc);
+        // A foreign tool or corruption removed the usage row.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DELETE FROM generic_event_usage")
+            .unwrap();
+        let mut svc = KindlingService::open(&path).unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM generic_events", [], |r| r.get(0))
+            .unwrap();
+        // Frames past the reader's snapshot keep the checkpoint from completing.
+        svc.store()
+            .connection()
+            .execute_batch("CREATE TABLE scratch(x); INSERT INTO scratch VALUES (1)")
+            .unwrap();
+        svc.set_generic_event_settings(GenericEventServiceSettings {
+            keyed_busy_timeout: Duration::from_millis(50),
+            ..Default::default()
+        });
+        assert!(matches!(
+            svc.append_generic_event(PID, &event("k", b"x"), T0),
+            Err(KeyedError::CommitIndeterminate { .. })
+        ));
+        assert!(
+            svc.generic_events_suspect(),
+            "a fallback that wrote nothing confirms nothing"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        replayed(svc.append_generic_event(PID, &event("k", b"x"), T0));
     }
 }

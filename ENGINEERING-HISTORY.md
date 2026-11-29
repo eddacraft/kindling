@@ -87,6 +87,14 @@ at each release; older distribution approaches may now be superseded.
     from existing rows, `kindling browse` embedded generic events, and a
     checkpoint error fell through to the write fallback. It also added the
     unsynced-WAL barrier test and import row validation.
+    An assurance Council (adversarial and security lenses) then passed it
+    with no critical or major findings; one bounded repair followed. The
+    barrier's write fallback now requires the usage row to change, since an
+    UPDATE that matches nothing writes and syncs no frame. Import also
+    checks each row's eventId (1–64 visible ASCII, unique in the bundle and
+    the store), digest shape (`sha256:` + 64 hex) and non-negative
+    timestamps, because a tombstone's digest cannot be recomputed and its
+    fields reach later receipts.
 - **Interactive memory browser (CONV C6, PR #263).** `kindling tui` uses
   `eddacraft-tui` 0.6, the canonical TUI library for eddacraft products, with
   shared themed containers, `TextInput`, text-entry key handling, `HelpBar`

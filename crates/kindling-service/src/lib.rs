@@ -37,12 +37,14 @@ pub use export::{
     ExportBundle, ExportBundleOptions, ExportDataset, ExportStats, ExportedGenericEvent,
     GenericPayload, ImportOptions, ImportResult, BUNDLE_VERSION, BUNDLE_VERSION_GENERIC,
 };
-/// Retrieval errors carried by [`ServiceError::Provider`].
+// Keyed generic-event internals for the daemon routes (KINTEG-015c); not a
+// semver-covered embedded API.
 #[doc(hidden)]
 pub use keyed::{
     FreeSpaceProbe, GenericEventServiceSettings, KeyedAppend, KeyedError, LookupFailure,
     StatvfsProbe, DEFAULT_KEYED_BUSY_TIMEOUT, DEFAULT_LOW_DISK_FLOOR_BYTES,
 };
+/// Retrieval errors carried by [`ServiceError::Provider`].
 pub use kindling_provider::ProviderError;
 // Statistics types are defined by the store; re-exported so service consumers
 // (CLI `stats`, the planned TUI) need not depend on `kindling-store` directly.

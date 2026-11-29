@@ -217,6 +217,21 @@ impl ExportedGenericEvent {
     /// could not: the same grammar and limits, so an imported row stays
     /// reachable by lookup, forget and append.
     fn violation(&self) -> Option<String> {
+        // Receipt fields a later lookup, forget or 409 hands back verbatim.
+        // A tombstone's digest cannot be recomputed, so check its shape too.
+        let id = &self.event_id;
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Some("eventId must be 1..=64 visible ASCII characters".to_string());
+        }
+        let hex = self.digest.strip_prefix("sha256:").unwrap_or("");
+        if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Some(
+                "digest must be sha256: followed by 64 lowercase hex characters".to_string(),
+            );
+        }
+        if self.committed_at < 0 || self.redacted_at.is_some_and(|at| at < 0) {
+            return Some("committedAt and redactedAt must not be negative".to_string());
+        }
         if self.envelope_version != GENERIC_EVENT_ENVELOPE_VERSION {
             return Some(format!(
                 "unsupported envelopeVersion {}",
@@ -527,6 +542,19 @@ impl KindlingService {
                     .map(|why| format!("{} is invalid: {why}", row.describe()))
             })
             .or_else(|| {
+                let mut seen = std::collections::HashSet::new();
+                generic
+                    .iter()
+                    .find(|row| !seen.insert(&row.event_id))
+                    .map(|row| {
+                        format!(
+                            "{} reuses eventId {:?} from another row",
+                            row.describe(),
+                            row.event_id
+                        )
+                    })
+            })
+            .or_else(|| {
                 generic
                     .iter()
                     .find(|row| !row.digest_matches())
@@ -569,6 +597,19 @@ impl KindlingService {
                 let existing = select_generic_event(tx, &row.schema_name, &row.key)?;
                 match existing {
                     None => {
+                        let id_taken: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM generic_events WHERE event_id = ?1)",
+                            [&row.event_id],
+                            |r| r.get(0),
+                        )?;
+                        if id_taken {
+                            return Ok(Durable::Rollback(Err(format!(
+                                "{} reuses eventId {:?} of a stored row under another key; \
+                                 nothing was imported",
+                                row.describe(),
+                                row.event_id
+                            ))));
+                        }
                         insert_generic_event(tx, &incoming)?;
                         written += 1;
                         if row.is_tombstone() {
@@ -1364,5 +1405,80 @@ mod tests {
                 "{name}: nothing written"
             );
         }
+    }
+
+    #[test]
+    fn import_rejects_malformed_receipt_fields_on_any_row() {
+        let (svc, _) = seeded_with_generic();
+        let good = svc.export(export_opts()).unwrap();
+        type Mutate = fn(&mut ExportedGenericEvent);
+        // "b" is the tombstone: its digest cannot be recomputed.
+        let cases: [(&str, &str, Mutate); 6] = [
+            ("huge eventId", "b", |r| r.event_id = "x".repeat(5_000)),
+            ("control char in eventId", "b", |r| {
+                r.event_id = "id\u{1b}[31m".into()
+            }),
+            ("empty eventId", "a", |r| r.event_id = String::new()),
+            ("malformed digest", "b", |r| {
+                r.digest = "not-a-digest".into()
+            }),
+            ("negative committedAt", "b", |r| r.committed_at = -5),
+            ("negative redactedAt", "b", |r| r.redacted_at = Some(-9)),
+        ];
+        for (name, key, mutate) in cases {
+            let mut bundle = good.clone();
+            let row = bundle
+                .dataset
+                .generic_events
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.key == key)
+                .unwrap();
+            mutate(row);
+            let mut target = KindlingService::open_in_memory().unwrap();
+            let err = target
+                .import(&bundle, ImportOptions::default())
+                .expect_err(name);
+            assert!(
+                err.to_string().contains(&format!("{key:?}")),
+                "{name}: names the key: {err}"
+            );
+            assert_eq!(
+                lookup(&mut target, "a"),
+                kindling_types::GenericEventLookup::NotFound,
+                "{name}: nothing written"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_event_ids_fail_naming_the_key() {
+        let (svc, _) = seeded_with_generic();
+        // Within the bundle.
+        let mut bundle = svc.export(export_opts()).unwrap();
+        let rows = bundle.dataset.generic_events.as_mut().unwrap();
+        let a_id = rows.iter().find(|r| r.key == "a").unwrap().event_id.clone();
+        rows.iter_mut().find(|r| r.key == "b").unwrap().event_id = a_id.clone();
+        let target = KindlingService::open_in_memory().unwrap();
+        let err = target
+            .import(&bundle, ImportOptions::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("eventId"), "{err}");
+
+        // Against a stored row under another key.
+        let target = KindlingService::open_in_memory().unwrap();
+        target
+            .import(
+                &svc.export(export_opts()).unwrap(),
+                ImportOptions::default(),
+            )
+            .unwrap();
+        let mut other = KindlingService::open_in_memory().unwrap();
+        append(&mut other, "z", b"zz");
+        let mut clash = other.export(export_opts()).unwrap();
+        clash.dataset.generic_events.as_mut().unwrap()[0].event_id = a_id;
+        let err = target.import(&clash, ImportOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("\"z\""), "names the key: {err}");
     }
 }
