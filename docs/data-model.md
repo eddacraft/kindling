@@ -455,6 +455,23 @@ Stability guarantee:
 - Within a bundle, all entity lists use deterministic ordering (`ts`/`*_at` then
   `id`), so re-exporting unchanged data is byte-stable.
 
+**Bundle `"2.0"` (generic events).** A bundle that carries generic events or
+their tombstones is stamped `"2.0"` (`BUNDLE_VERSION_GENERIC`), so a 0.4 reader
+rejects it loudly instead of dropping them. A bundle with none stays `"1.0"`,
+byte-identical to 0.4. A `"1.0"` bundle that carries `genericEvents` is invalid:
+that is the one field "older importers ignore unknown fields" does not cover.
+
+- `genericEvents` rows are ordered `committedAt` then `eventId`. Tombstones are
+  always exported, whatever `includeRedacted` says, and `limit` never truncates
+  them. A scope-filtered bundle is not a complete key reservation.
+- Import is all or nothing for generic events: every live row's digest is
+  recomputed, and a mismatch or a conflict with a stored row fails the whole
+  import, naming the key. An incoming tombstone redacts a matching live row;
+  an incoming live row never resurrects a tombstone. Imports are not re-screened
+  by the secret detector.
+- Payloads are plaintext in bundles, and forget is logical: a payload can
+  survive in older bundles, backups, the WAL and free pages.
+
 ### Cross-Language Type Parity
 
 - Rust is canonical; domain types live in `kindling-types`
