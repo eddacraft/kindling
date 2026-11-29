@@ -34,8 +34,8 @@ mod validation;
 pub use context::{PreCompactContext, ResolvedPin, SessionStartContext};
 pub use error::{ServiceError, ServiceResult};
 pub use export::{
-    ExportBundle, ExportBundleOptions, ExportDataset, ExportStats, ImportOptions, ImportResult,
-    BUNDLE_VERSION,
+    ExportBundle, ExportBundleOptions, ExportDataset, ExportStats, ExportedGenericEvent,
+    GenericPayload, ImportOptions, ImportResult, BUNDLE_VERSION, BUNDLE_VERSION_GENERIC,
 };
 /// Retrieval errors carried by [`ServiceError::Provider`].
 #[doc(hidden)]
