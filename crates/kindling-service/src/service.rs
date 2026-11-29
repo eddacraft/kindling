@@ -121,13 +121,16 @@ pub struct CreatePinOptions {
 /// Owns the [`SqliteKindlingStore`]. The retrieval provider borrows the store
 /// connection, so it is constructed per-retrieve rather than held as a field.
 pub struct KindlingService {
-    store: SqliteKindlingStore,
+    pub(crate) store: SqliteKindlingStore,
+    /// Keyed generic-event durability state (KINTEG-015b).
+    pub(crate) keyed: crate::keyed::KeyedState,
 }
 
 impl KindlingService {
     /// Build a service over an already-open store.
     pub fn new(store: SqliteKindlingStore) -> Self {
-        Self { store }
+        let keyed = crate::keyed::KeyedState::new(store.is_readonly());
+        Self { store, keyed }
     }
 
     /// Open (and initialise if fresh) the database at `path`.

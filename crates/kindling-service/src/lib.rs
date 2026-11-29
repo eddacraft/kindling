@@ -27,6 +27,7 @@ mod export;
 pub mod filter;
 #[doc(hidden)]
 pub mod generic_event;
+mod keyed;
 mod service;
 mod validation;
 
@@ -37,6 +38,11 @@ pub use export::{
     BUNDLE_VERSION,
 };
 /// Retrieval errors carried by [`ServiceError::Provider`].
+#[doc(hidden)]
+pub use keyed::{
+    FreeSpaceProbe, GenericEventServiceSettings, KeyedAppend, KeyedError, LookupFailure,
+    StatvfsProbe, DEFAULT_KEYED_BUSY_TIMEOUT, DEFAULT_LOW_DISK_FLOOR_BYTES,
+};
 pub use kindling_provider::ProviderError;
 // Statistics types are defined by the store; re-exported so service consumers
 // (CLI `stats`, the planned TUI) need not depend on `kindling-store` directly.

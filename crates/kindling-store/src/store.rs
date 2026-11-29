@@ -92,6 +92,18 @@ impl SqliteKindlingStore {
         Ok(())
     }
 
+    /// Whether the connection is read-only.
+    #[doc(hidden)]
+    pub fn is_readonly(&self) -> bool {
+        self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(true)
+    }
+
+    /// The file this store was opened from, when known.
+    #[doc(hidden)]
+    pub fn db_path(&self) -> Option<&Path> {
+        self.reopen.as_ref().map(|(path, _)| path.as_path())
+    }
+
     /// Borrow the underlying connection (e.g. for the retrieval provider).
     pub fn connection(&self) -> &Connection {
         &self.conn
