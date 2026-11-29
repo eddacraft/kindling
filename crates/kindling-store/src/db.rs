@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
-const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+pub(crate) const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 use crate::error::{StoreError, StoreResult};
 use crate::schema::{schema_version, SCHEMA_SQL};
@@ -283,6 +283,11 @@ fn configure(conn: &Connection, readonly: bool) -> StoreResult<()> {
         // connections race. Bound all retries by a single busy-timeout deadline
         // and restore DEFAULT_BUSY_TIMEOUT afterward.
         ensure_wal_mode(conn, DEFAULT_BUSY_TIMEOUT)?;
+        // Checkpoints copy WAL frames into the database file. With FULL keyed
+        // commits a macOS checkpoint must use F_FULLFSYNC too, or it could move
+        // keyed rows with a plain fsync (KINTEG-015 amendment 7). A no-op on
+        // other platforms.
+        conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
