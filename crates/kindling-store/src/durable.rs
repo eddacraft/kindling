@@ -103,6 +103,28 @@ fn classify_before_commit(err: StoreError) -> DurableWriteError {
 }
 
 impl SqliteKindlingStore {
+    /// The durability barrier's checkpoint: `PRAGMA wal_checkpoint(FULL)`
+    /// under `synchronous=FULL` (plus `fullfsync` on macOS), restored after.
+    ///
+    /// Returns `true` only when the WAL was fully backfilled into a synced
+    /// database file (`busy = 0` and `checkpointed = log`), and `false` when a
+    /// reader or writer kept it from completing within `busy`.
+    #[doc(hidden)]
+    pub fn durable_checkpoint(&self, busy: Duration) -> StoreResult<bool> {
+        let conn = self.connection();
+        let _restore = RestoreGuard { conn };
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        if cfg!(target_os = "macos") {
+            conn.pragma_update(None, "fullfsync", "ON")?;
+        }
+        conn.busy_timeout(busy)?;
+        let (blocked, log, checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        Ok(blocked == 0 && log == checkpointed)
+    }
+
     /// Run `f` in a fully synced `BEGIN IMMEDIATE` transaction.
     ///
     /// `busy` bounds the wait for the write lock (1 s on the daemon keyed
@@ -340,5 +362,79 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(2000));
         other.execute_batch("ROLLBACK").unwrap();
         assert_restored(&store);
+    }
+
+    #[test]
+    fn checkpoint_backfills_the_wal_and_restores() {
+        let (_dir, store) = file_store();
+        store
+            .durable_write(Duration::from_millis(1000), |tx| {
+                tx.execute("INSERT INTO t VALUES (1)", [])?;
+                Ok(Durable::Commit(()))
+            })
+            .unwrap();
+        assert!(store
+            .durable_checkpoint(Duration::from_millis(1000))
+            .unwrap());
+        assert_restored(&store);
+    }
+
+    #[test]
+    fn checkpoint_reports_incomplete_while_a_reader_pins_the_wal() {
+        let (dir, store) = file_store();
+        store
+            .durable_write(Duration::from_millis(1000), |tx| {
+                tx.execute("INSERT INTO t VALUES (1)", [])?;
+                Ok(Durable::Commit(()))
+            })
+            .unwrap();
+        let reader = rusqlite::Connection::open(dir.path().join("k.db")).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        // A later commit puts frames beyond the reader's snapshot in the WAL.
+        store
+            .durable_write(Duration::from_millis(1000), |tx| {
+                tx.execute("INSERT INTO t VALUES (2)", [])?;
+                Ok(Durable::Commit(()))
+            })
+            .unwrap();
+        assert!(!store.durable_checkpoint(Duration::from_millis(50)).unwrap());
+        assert_restored(&store);
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(store
+            .durable_checkpoint(Duration::from_millis(1000))
+            .unwrap());
+    }
+
+    #[test]
+    fn reopen_in_place_replaces_the_connection_with_a_fresh_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        let mut store = SqliteKindlingStore::open(&path).unwrap();
+        store
+            .connection()
+            .execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1)")
+            .unwrap();
+        store
+            .connection()
+            .execute_batch("PRAGMA cache_size = 7")
+            .unwrap();
+        store.reopen_in_place().unwrap();
+        assert_eq!(
+            pragma(&store, "cache_size"),
+            -64000,
+            "fresh, configured connection"
+        );
+        assert_eq!(rows(&store), 1);
+        assert_eq!(pragma(&store, "checkpoint_fullfsync"), 1);
+    }
+
+    #[test]
+    fn reopen_without_a_known_path_is_refused() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut store = SqliteKindlingStore::from_connection(conn);
+        assert!(store.reopen_in_place().is_err());
     }
 }
