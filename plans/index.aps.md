@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-11-23  |
+| Updated | 2026-11-29  |
 
 ## Current truth
 
@@ -44,7 +44,7 @@ Thirty-eight items remain active across six modules. See the
 | [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Resolve current ownership/availability after TS retirement (GH-215) | Blocked     | 6            | Historical TS implementation removed; current Rust equivalent absent |
 | [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth, distribution and docs                | In Progress | 12           | Rust runtime and C1/C3/C4 delivered                                  |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Roadmap, contributor opportunities and one-way projection           | In Progress | 5            | PUBDIR-001/002 live                                                  |
-| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)             | Ready       | 4            | #306 exact ranking; #311 literal queries                             |
+| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)             | In Progress | 4            | #306 exact ranking; #311 literal queries; PERF-001..003 merged       |
 
 ## Next decisions and acceptance
 
@@ -53,20 +53,20 @@ Thirty-eight items remain active across six modules. See the
 - C0 merged and released, but the demo recording/embed and external-docs
   publication checklist are not closed. Release workflow failures remain visible.
 - KINTEG-007 ships Claude Code fixtures only; its full OpenCode/PocketFlow fixture
-  outcome is outstanding. The KINTEG-015 design is accepted (D-011, #282) and
-  KINTEG-015a is Ready; 015b–015e stay Draft until their predecessor merges.
-  anvil resolved the spec's open questions 1–2 (KFIT-005 key domain, detector
-  compatibility) on 2026-11-19, so 015a can start. The remaining questions (3–8)
-  are resolved too, so no open question gates 015b onwards. No release is cut
-  from `main` between the 015a and 015d merges, and generic-event@1 is not
-  advertised until 015d; 0.4.x never supports it.
+  outcome is outstanding. The KINTEG-015 design is accepted (D-011, #282).
+  KINTEG-015a merged as #297 on 2026-11-20, so 015b is Ready; 015c–015e stay
+  Draft until their predecessor merges. All spec open questions are resolved.
+  **The release freeze is in effect:** no release is cut from `main` until 015d
+  merges (any 0.4.x patch comes from `release/0.4`), which also holds back the
+  merged PERF work. generic-event@1 is not advertised until 015d; 0.4.x never
+  supports it. `main` is at schema revision 8 since #319 (ISS-006).
 - KINTENT-001..006 are Blocked on [GH-215](https://github.com/eddacraft/kindling/issues/215).
   Historical merges do not establish the feature in the supported Rust release.
 - PORT-020 preserves the deferred 1.0.0 decision. Current deprecation notices are
   verified; optional notice repointing and the anvil bridge follow-up remain.
-- PERF-001..004 are Ready (#316, agreed 2026-11-23). PERF-001 (narrow metadata
-  table) and PERF-002 (daemon read/write split) are independent. PERF-003 waits
-  on PERF-001, and PERF-004, the only ranking change, waits on both.
+- PERF-001..003 merged on 2026-11-23 (#319, #320, #322) with identical results.
+  PERF-004, the only ranking change, is in review as #323 and waits on
+  maintainer re-review.
 - PUBDIR-003..007 and C5..C11/C13/C14 remain Draft. Delivered dependencies do not
   automatically authorise their implementation.
 
@@ -93,7 +93,7 @@ of delivered-item archives. [issues.md](./issues.md) records planning discoverie
 
 The installed APS CLI is 0.9.0, while this project pins 0.3.0 and retains a
 vendored CLI footprint. Non-strict lint is available; tooling migration is not
-part of this plan-only cleanup. KINTEG-015a is the only Ready item (D-011).
+part of this plan-only cleanup. KINTEG-015b is the only Ready item (D-011).
 
 ## Decisions
 
