@@ -11,6 +11,8 @@
 mod db;
 mod durable;
 mod error;
+#[doc(hidden)]
+pub mod generic;
 mod paths;
 mod schema;
 mod store;
