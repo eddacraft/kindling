@@ -19,7 +19,8 @@ ended with v0.4.0.
 - `kindling tui` browses local memory with editable search, pins first, and a wrapped, scrollable preview. Panels adapt to terminal width; press Esc or Ctrl-C to quit. Preview scrolling stops at the final page, and unsupported `--json` mode is rejected.
 - `generic-event@1` wire types, `Capability.features` and `schemaRevision` fields, and golden digest/detector fixtures (not yet advertised; full endpoints ship in 0.5.0).
 - `generic-event@1` storage in the store and service: fully synced keyed append, lookup and logical forget, export bundle `"2.0"` and all-or-nothing import of generic events. Not yet reachable through the daemon or clients; the endpoints ship in 0.5.0. A bundle without generic events is still `"1.0"` and unchanged.
-  - **Upgrade action (Rust crates):** `ExportDataset` gains `generic_events` and `ImportResult` gains `generic_events`, `generic_events_redacted` and `generic_events_older_detector`. Code that builds either with a struct literal must set them (`None` / `0`).
+  - **Upgrade action (Rust crates):** `ExportBundleOptions` gains `omit_generic_events`, `ExportDataset` gains `generic_events`, and `ImportResult` gains `generic_events`, `generic_events_redacted` and `generic_events_older_detector`. Code that builds any of them with a struct literal must set them (`false` / `None` / `0`).
+  - `kindling browse` never embeds generic events or their payloads in its HTML.
 
 ### Changed
 

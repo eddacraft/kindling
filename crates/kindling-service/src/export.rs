@@ -36,8 +36,9 @@ use kindling_store::generic::{
 };
 use kindling_store::{Durable, DurableWriteError, StoreError};
 use kindling_types::{
-    Capsule, GenericEventReceipt, GenericEventScope, Observation, Pin, ScopeIds, Summary,
-    Timestamp, ValidationError,
+    validate_event_key, validate_schema_name, validate_scope_value, Capsule, GenericEventReceipt,
+    GenericEventScope, Observation, Pin, ScopeIds, Summary, Timestamp, ValidationError,
+    GENERIC_EVENT_ENVELOPE_VERSION, GENERIC_EVENT_MAX_PAYLOAD_BYTES,
 };
 
 use crate::error::{ServiceError, ServiceResult};
@@ -76,6 +77,10 @@ pub struct ExportBundleOptions {
     pub metadata: Option<serde_json::Map<String, serde_json::Value>>,
     /// Export timestamp stamped into both the bundle and the dataset.
     pub exported_at: Timestamp,
+    /// Leave generic events out (the bundle then stays `"1.0"`). For viewers
+    /// such as `kindling browse`, which never touch generic events; a portable
+    /// export keeps the default, `false`.
+    pub omit_generic_events: bool,
 }
 
 /// The entity dataset inside an [`ExportBundle`]. Mirrors the TS `ExportDataset`
@@ -206,6 +211,57 @@ impl ExportedGenericEvent {
             }
             None => true,
         }
+    }
+
+    /// Why this row could never have been created by a keyed append, if it
+    /// could not: the same grammar and limits, so an imported row stays
+    /// reachable by lookup, forget and append.
+    fn violation(&self) -> Option<String> {
+        if self.envelope_version != GENERIC_EVENT_ENVELOPE_VERSION {
+            return Some(format!(
+                "unsupported envelopeVersion {}",
+                self.envelope_version
+            ));
+        }
+        if let Err(e) = validate_schema_name(&self.schema_name) {
+            return Some(e.message);
+        }
+        if self.schema_version < 1 {
+            return Some("schemaVersion must be >= 1".to_string());
+        }
+        if let Err(e) = validate_event_key(&self.key) {
+            return Some(e.message);
+        }
+        let project = &self.scope.project_id;
+        if project.len() != 12
+            || !project
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Some("scope.projectId must be 12 lowercase hex characters".to_string());
+        }
+        for (field, value) in [
+            ("scope.sessionId", &self.scope.session_id),
+            ("scope.repoId", &self.scope.repo_id),
+            ("scope.agentId", &self.scope.agent_id),
+            ("scope.userId", &self.scope.user_id),
+            ("scope.taskId", &self.scope.task_id),
+        ] {
+            if let Some(value) = value {
+                if let Err(e) = validate_scope_value(field, value) {
+                    return Some(e.message);
+                }
+            }
+        }
+        if let Some(payload) = &self.payload {
+            let len = payload.0.len() as u64;
+            if len == 0 || len > GENERIC_EVENT_MAX_PAYLOAD_BYTES {
+                return Some(format!(
+                    "payload is {len} bytes; allowed 1..={GENERIC_EVENT_MAX_PAYLOAD_BYTES}"
+                ));
+            }
+        }
+        None
     }
 
     fn describe(&self) -> String {
@@ -388,7 +444,12 @@ impl KindlingService {
         let pins = self.store().export_pins(scope)?;
         // Tombstones are always exported, whatever `include_redacted` says,
         // and `limit` never truncates generic events.
-        let generic: Vec<ExportedGenericEvent> = list_generic_events(self.store().connection())?
+        let stored = if options.omit_generic_events {
+            Vec::new()
+        } else {
+            list_generic_events(self.store().connection())?
+        };
+        let generic: Vec<ExportedGenericEvent> = stored
             .into_iter()
             .filter(|row| scope.is_none_or(|s| in_scope(&row.receipt.scope, s)))
             .map(ExportedGenericEvent::from_stored)
@@ -457,7 +518,20 @@ impl KindlingService {
             .iter()
             .filter(|row| row.detector_version < GENERIC_EVENT_DETECTOR_VERSION)
             .count();
-        let mismatch = generic.iter().find(|row| !row.digest_matches());
+        // Row grammar and limits first, then digests: either fails the whole
+        // import naming the key, before anything is written.
+        let invalid = generic
+            .iter()
+            .find_map(|row| {
+                row.violation()
+                    .map(|why| format!("{} is invalid: {why}", row.describe()))
+            })
+            .or_else(|| {
+                generic
+                    .iter()
+                    .find(|row| !row.digest_matches())
+                    .map(|row| format!("{} does not match its digest", row.describe()))
+            });
 
         if options.dry_run {
             return Ok(ImportResult {
@@ -465,10 +539,7 @@ impl KindlingService {
                 capsules: bundle.dataset.capsules.len(),
                 summaries: bundle.dataset.summaries.len(),
                 pins: bundle.dataset.pins.len(),
-                errors: mismatch
-                    .map(|row| format!("{} does not match its digest", row.describe()))
-                    .into_iter()
-                    .collect(),
+                errors: invalid.clone().into_iter().collect(),
                 generic_events: generic.len(),
                 generic_events_redacted: generic.iter().filter(|r| r.is_tombstone()).count(),
                 generic_events_older_detector: older_detector,
@@ -485,11 +556,8 @@ impl KindlingService {
             return Ok(ImportResult::from_counts(counts, errors));
         }
 
-        if let Some(row) = mismatch {
-            return Err(generic_error(format!(
-                "{} does not match its digest; nothing was imported",
-                row.describe()
-            )));
+        if let Some(why) = invalid {
+            return Err(generic_error(format!("{why}; nothing was imported")));
         }
 
         let mut errors: Vec<String> = Vec::new();
@@ -701,6 +769,7 @@ mod tests {
             limit: None,
             metadata: None,
             exported_at: 100,
+            omit_generic_events: false,
         }
     }
 
@@ -1242,5 +1311,58 @@ mod tests {
             (result.generic_events, result.generic_events_redacted),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn omit_generic_events_keeps_a_1_0_bundle_for_viewers() {
+        let (svc, _) = seeded_with_generic();
+        let mut opts = export_opts();
+        opts.omit_generic_events = true;
+        let bundle = svc.export(opts).unwrap();
+        assert_eq!(bundle.bundle_version, "1.0");
+        assert!(bundle.dataset.generic_events.is_none());
+        assert_eq!(bundle.dataset.observations.len(), 1);
+    }
+
+    #[test]
+    fn import_rejects_rows_the_append_path_could_never_create() {
+        let (svc, _) = seeded_with_generic();
+        let good = svc.export(export_opts()).unwrap();
+        type Mutate = fn(&mut ExportedGenericEvent);
+        let cases: [(&str, Mutate); 7] = [
+            ("bad key", |r| r.key = "has space".into()),
+            ("bad schema name", |r| r.schema_name = "Bad Name".into()),
+            ("envelope version", |r| r.envelope_version = 99),
+            ("schema version 0", |r| r.schema_version = 0),
+            ("empty scope id", |r| {
+                r.scope.session_id = Some(String::new())
+            }),
+            ("project id", |r| r.scope.project_id = "not-hex".into()),
+            ("payload too large", |r| {
+                r.payload = Some(GenericPayload(vec![b'x'; 262_145]));
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut bundle = good.clone();
+            let row = bundle
+                .dataset
+                .generic_events
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.key == "a")
+                .unwrap();
+            mutate(row);
+            let mut target = KindlingService::open_in_memory().unwrap();
+            assert!(
+                target.import(&bundle, ImportOptions::default()).is_err(),
+                "{name} must fail the import"
+            );
+            assert_eq!(
+                lookup(&mut target, "b"),
+                kindling_types::GenericEventLookup::NotFound,
+                "{name}: nothing written"
+            );
+        }
     }
 }

@@ -14,8 +14,9 @@
 //! lazy: only an append, forget or lookup that hits an existing row needs it.
 //!
 //! **Read-only services** can never run the barrier, so they never vouch for
-//! a row: a hit is `lookup_failed` / `durability_unconfirmed`. The daemon
-//! serves keyed lookups on its writer.
+//! a row: a lookup hit is `lookup_failed` / `durability_unconfirmed`, and
+//! keyed append and forget are refused with `commit_failed` before touching
+//! any row. The daemon serves keyed requests on its writer.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -219,9 +220,11 @@ pub(crate) struct KeyedState {
 }
 
 impl KeyedState {
-    pub(crate) fn new(readonly: bool) -> Self {
+    /// Every service starts suspect. A writable one clears it with the
+    /// barrier; a read-only one never can, so it never vouches for a row.
+    pub(crate) fn new() -> Self {
         Self {
-            suspect: !readonly,
+            suspect: true,
             io_error: false,
             needs_reopen: false,
             settings: GenericEventServiceSettings::default(),
@@ -267,6 +270,14 @@ fn classify_existing(
         Err(KeyedError::KeyConflict {
             existing: Box::new(existing.receipt),
         })
+    }
+}
+
+/// Keyed writes on a read-only service: nothing was written, and no existing
+/// row is answered, because this connection can never confirm durability.
+fn read_only_write() -> KeyedError {
+    KeyedError::CommitFailed {
+        message: "keyed writes need a writable connection; nothing was written".into(),
     }
 }
 
@@ -328,6 +339,11 @@ impl KindlingService {
         if !self.keyed.suspect {
             return true;
         }
+        // A read-only connection cannot sync anything, and a pending reopen
+        // means this connection's state is still the one a COMMIT error left.
+        if self.store.is_readonly() || self.keyed.needs_reopen {
+            return false;
+        }
         let busy = self.keyed.settings.keyed_busy_timeout;
         match generic_events_is_empty(self.store.connection()) {
             Ok(true) => {
@@ -337,9 +353,19 @@ impl KindlingService {
             Ok(false) => {}
             Err(_) => return false,
         }
-        if let Ok(true) = self.store.durable_checkpoint(busy) {
-            self.keyed.clear_suspect();
-            return true;
+        match self.store.durable_checkpoint(busy) {
+            Ok(true) => {
+                self.keyed.clear_suspect();
+                return true;
+            }
+            // Readers kept it from completing: the write fallback may help.
+            Ok(false) => {}
+            // Any error may be an I/O error; from here on only a completed
+            // checkpoint counts.
+            Err(_) => {
+                self.keyed.io_error = true;
+                return false;
+            }
         }
         if self.keyed.io_error {
             // Linux may have marked failed pages clean; only a completed
@@ -391,6 +417,9 @@ impl KindlingService {
         }
         validate_generic_event_envelope(event, GENERIC_EVENT_MAX_PAYLOAD_BYTES)
             .map_err(KeyedError::from_reject)?;
+        if self.store.is_readonly() {
+            return Err(read_only_write());
+        }
         let detected = detect_generic_event_secrets(event);
         let scope = GenericEventScope::from_project_and_scope(project_id, &event.scope_ids);
         let digest = compute_generic_event_digest(
@@ -597,6 +626,9 @@ impl KindlingService {
         now: Timestamp,
     ) -> Result<GenericEventForget, KeyedError> {
         validate_key_request(schema_name, key)?;
+        if self.store.is_readonly() {
+            return Err(read_only_write());
+        }
         self.reopen_if_pending();
         self.run_barrier();
         let suspect = self.keyed.suspect;
@@ -1111,6 +1143,9 @@ mod tests {
         let path = dir.path().join("k.db");
         let receipt = {
             let mut svc = KindlingService::open(&path).unwrap();
+            inserted(svc.append_generic_event(PID, &event("gone", b"g"), T0));
+            svc.forget_generic_event("example.audit", "gone", T0)
+                .unwrap();
             inserted(svc.append_generic_event(PID, &event("k", b"x"), T0))
         };
         let fail = Arc::new(AtomicBool::new(false));
@@ -1144,6 +1179,22 @@ mod tests {
         ));
         assert!(matches!(
             svc.lookup_generic_event("example.audit", "k"),
+            Err(KeyedError::LookupFailed {
+                reason: LookupFailure::DurabilityUnconfirmed,
+                ..
+            })
+        ));
+        // Tombstone hits are existing rows too.
+        assert!(matches!(
+            svc.append_generic_event(PID, &event("gone", b"g"), T0),
+            Err(KeyedError::CommitIndeterminate { .. })
+        ));
+        assert!(matches!(
+            svc.forget_generic_event("example.audit", "gone", T0),
+            Err(KeyedError::CommitIndeterminate { .. })
+        ));
+        assert!(matches!(
+            svc.lookup_generic_event("example.audit", "gone"),
             Err(KeyedError::LookupFailed {
                 reason: LookupFailure::DurabilityUnconfirmed,
                 ..
@@ -1200,6 +1251,18 @@ mod tests {
             receipt
         );
         assert!(!svc.generic_events_suspect());
+        let conn = svc.store().connection();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let busy: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            (sync, busy),
+            (1, 5000),
+            "NORMAL and 5 s restored after the fallback"
+        );
         reader.execute_batch("COMMIT").unwrap();
     }
 
@@ -1273,5 +1336,153 @@ mod tests {
             svc.append_generic_event(PID, &event("big", &vec![b'x'; 200_000]), T0),
             Err(KeyedError::LowDisk { .. })
         ));
+    }
+
+    // ===== verifier repairs (KINTEG-015b cycle 1) =====
+
+    #[test]
+    fn a_read_only_service_refuses_keyed_writes_and_never_vouches() {
+        let (_d, path, mut svc) = file_service();
+        inserted(svc.append_generic_event(PID, &event("k", b"x"), T0));
+        inserted(svc.append_generic_event(PID, &event("t", b"y"), T0));
+        svc.forget_generic_event("example.audit", "t", T0).unwrap();
+        let mut ro =
+            KindlingService::open_with_options(&path, &StoreOptions { readonly: true }).unwrap();
+        assert!(
+            ro.generic_events_suspect(),
+            "a read-only service is never confirmed"
+        );
+        for (key, payload) in [("k", b"x"), ("t", b"y"), ("missing", b"z")] {
+            assert!(
+                matches!(
+                    ro.append_generic_event(PID, &event(key, payload), T0),
+                    Err(KeyedError::CommitFailed { .. })
+                ),
+                "append {key}"
+            );
+            assert!(
+                matches!(
+                    ro.forget_generic_event("example.audit", key, T0),
+                    Err(KeyedError::CommitFailed { .. })
+                ),
+                "forget {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_error_counts_as_an_io_error_and_keeps_suspect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        {
+            let mut svc = KindlingService::open(&path).unwrap();
+            inserted(svc.append_generic_event(PID, &event("k", b"x"), T0));
+        }
+        let mut conn = kindling_store::open_database(&path, &StoreOptions::default()).unwrap();
+        conn.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+            match ctx.action {
+                rusqlite::hooks::AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("wal_checkpoint") =>
+                {
+                    rusqlite::hooks::Authorization::Deny
+                }
+                _ => rusqlite::hooks::Authorization::Allow,
+            }
+        }))
+        .unwrap();
+        let mut svc = KindlingService::new(SqliteKindlingStore::from_connection_at(
+            conn,
+            &path,
+            &StoreOptions::default(),
+        ));
+        assert!(matches!(
+            svc.append_generic_event(PID, &event("k", b"x"), T0),
+            Err(KeyedError::CommitIndeterminate { .. })
+        ));
+        assert!(matches!(
+            svc.lookup_generic_event("example.audit", "k"),
+            Err(KeyedError::LookupFailed {
+                reason: LookupFailure::DurabilityUnconfirmed,
+                ..
+            })
+        ));
+        assert!(svc.generic_events_suspect());
+    }
+
+    #[test]
+    fn a_pending_reopen_keeps_the_service_suspect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.db");
+        {
+            let mut svc = KindlingService::open(&path).unwrap();
+            inserted(svc.append_generic_event(PID, &event("k", b"x"), T0));
+        }
+        // No known path, so the reopen after a COMMIT error stays pending.
+        let mut conn = kindling_store::open_database(&path, &StoreOptions::default()).unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let hook = fail.clone();
+        conn.commit_hook(Some(move || hook.swap(false, Ordering::SeqCst)))
+            .unwrap();
+        let mut svc = KindlingService::new(SqliteKindlingStore::from_connection(conn));
+        replayed(svc.append_generic_event(PID, &event("k", b"x"), T0));
+        fail.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            svc.append_generic_event(PID, &event("new", b"n"), T0),
+            Err(KeyedError::CommitIndeterminate { .. })
+        ));
+        assert!(matches!(
+            svc.append_generic_event(PID, &event("k", b"x"), T0),
+            Err(KeyedError::CommitIndeterminate { .. })
+        ));
+        assert!(svc.generic_events_suspect());
+    }
+
+    #[test]
+    fn the_barrier_backfills_recovered_wal_frames_before_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let crashed = dir.path().join("crashed");
+        let main_only = dir.path().join("main-only");
+        for d in [&live, &crashed, &main_only] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut writer = KindlingService::open(&live.join("k.db")).unwrap();
+        let receipt = inserted(writer.append_generic_event(PID, &event("k", b"x"), T0));
+        // The writer stays open, so its frames are still in the WAL: copy the
+        // database and WAL as a crash would leave them.
+        let wal = live.join("k.db-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "frames in the WAL"
+        );
+        std::fs::copy(live.join("k.db"), crashed.join("k.db")).unwrap();
+        std::fs::copy(&wal, crashed.join("k.db-wal")).unwrap();
+        let rows_in_main_file = |db: &Path| -> i64 {
+            let copy = main_only.join("k.db");
+            let _ = std::fs::remove_file(&copy);
+            std::fs::copy(db, &copy).unwrap();
+            let probe = rusqlite::Connection::open(&copy).unwrap();
+            probe
+                .query_row("SELECT COUNT(*) FROM generic_events", [], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            rows_in_main_file(&crashed.join("k.db")),
+            0,
+            "before the barrier the row lives only in the WAL"
+        );
+        drop(writer);
+
+        let mut svc = KindlingService::open(&crashed.join("k.db")).unwrap();
+        assert!(svc.generic_events_suspect());
+        assert_eq!(
+            replayed(svc.append_generic_event(PID, &event("k", b"x"), T0)),
+            receipt
+        );
+        assert_eq!(
+            rows_in_main_file(&crashed.join("k.db")),
+            1,
+            "the barrier backfilled the main file before the replay was answered"
+        );
     }
 }

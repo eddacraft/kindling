@@ -129,7 +129,7 @@ pub struct KindlingService {
 impl KindlingService {
     /// Build a service over an already-open store.
     pub fn new(store: SqliteKindlingStore) -> Self {
-        let keyed = crate::keyed::KeyedState::new(store.is_readonly());
+        let keyed = crate::keyed::KeyedState::new();
         Self { store, keyed }
     }
 

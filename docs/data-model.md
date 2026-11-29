@@ -436,8 +436,9 @@ unless `include_redacted` is set.
 Export bundles (produced by `KindlingService::export`, JSON-compatible with the
 TypeScript `ExportBundle`) are a **stable, portable interchange format**, decoupled
 from the SQLite schema version above. Each bundle carries `bundleVersion` and a
-`dataset.version`, both currently **`"1.0"`** (`BUNDLE_VERSION` in
-`crates/kindling-service/src/export.rs`).
+`dataset.version`: **`"1.0"`** (`BUNDLE_VERSION` in
+`crates/kindling-service/src/export.rs`), or **`"2.0"`** when the bundle carries
+generic events (see below).
 
 Stability guarantee:
 

@@ -52,8 +52,10 @@ at each release; older distribution approaches may now be superseded.
     succeeding only on `busy = 0` and `checkpointed = log`. If readers block
     it, a FULL write transaction (an increment and decrement of the usage row,
     so a frame is really written and synced) fsyncs the WAL instead, except
-    after an I/O error, when only a completed checkpoint counts. It is skipped
-    when `generic_events` is empty.
+    after an I/O error, when only a completed checkpoint counts. Any error
+    from the checkpoint itself counts as an I/O error. A pending reopen, or a
+    read-only connection, never clears suspect. The barrier is skipped when
+    `generic_events` is empty.
   - **Keyed sequence** (`kindling-service/src/keyed.rs`): validation, the
     detector, the digest and the free-space probe run outside the transaction;
     an existing key always wins (replay, `key_conflict`, `key_redacted`, each a
@@ -64,8 +66,9 @@ at each release; older distribution approaches may now be superseded.
     changes nothing and fires no trigger.
   - **Shaping decisions.** The keyed methods are `#[doc(hidden)]` and take
     `&mut self` (reopen replaces the connection; the daemon's writer mutex
-    gives `&mut`). A read-only service never vouches for a row: a hit is
-    `durability_unconfirmed`, so 015c must serve keyed lookups on the writer.
+    gives `&mut`). A read-only service never vouches for a row: a lookup hit
+    is `durability_unconfirmed`, and append and forget are refused with
+    `commit_failed`, so 015c must serve every keyed request on the writer.
     Tests inject real COMMIT-step failures through rusqlite's `commit_hook`
     (a dev-only `hooks` feature) and use `cfg(test)` failpoints for a panic and
     an error before COMMIT, so no failpoint is public.
@@ -74,8 +77,16 @@ at each release; older distribution approaches may now be superseded.
     digests and runs every generic check before any entity write inside one
     `durable_write`; a mismatch or conflict fails the whole import naming the
     key. An incoming tombstone redacts a matching live row; a live row never
-    resurrects a tombstone. Unknown row fields are accepted so later 0.x
-    bundles (such as a tombstone's `redactedBy`) still import.
+    resurrects a tombstone. Each row must also pass the append path's
+    grammar and limits, so an imported row stays reachable. Unknown row fields
+    are accepted so later 0.x bundles (such as a tombstone's `redactedBy`)
+    still import. `kindling browse` exports with `omit_generic_events`, so its
+    HTML never carries keyed payloads.
+  - **Verification.** A blind verifier (cycle 0) found three blocking defects,
+    all repaired with tests in cycle 1: read-only append and forget answered
+    from existing rows, `kindling browse` embedded generic events, and a
+    checkpoint error fell through to the write fallback. It also added the
+    unsynced-WAL barrier test and import row validation.
 - **Interactive memory browser (CONV C6, PR #263).** `kindling tui` uses
   `eddacraft-tui` 0.6, the canonical TUI library for eddacraft products, with
   shared themed containers, `TextInput`, text-entry key handling, `HelpBar`
