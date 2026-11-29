@@ -225,16 +225,32 @@ at each release; older distribution approaches may now be superseded.
     repeat forget fires no trigger and returns `Ok` (HTTP 204, unchanged).
     Only an unknown id is `ObservationNotFound`.
   - **Migration 009 (`009_fts_redacted_guard`, additive, `user_version`
-    stays 6):** drops and recreates the two triggers inside `BEGIN
-    IMMEDIATE`. If row 9 is absent and any row is redacted, it repairs the
-    index with `'delete-all'` plus a re-insert of the non-redacted rows. The
-    issue proposed `'rebuild'`, but that re-indexes every content row,
-    redacted ones included. Damage can't be detected cheaply:
-    `'integrity-check'` flags every selectively indexed table, and vocabulary
-    counts don't change. So every store with a redacted row is repaired once.
-    Legacy test databases without `observations_fts` only record row 9.
-  - **Repair cost:** about 6.4 s on first open of the 220k-row perf corpus
-    (450 MB); later opens are unaffected (4 ms).
+    stays 6):** in one `BEGIN IMMEDIATE` transaction, re-checking row 9 under
+    the lock, it drops and recreates the two triggers, repairs the index if it
+    is damaged, and records row 9. The repair is `'delete-all'` plus a
+    re-insert of the non-redacted rows. The issue proposed `'rebuild'`, but
+    that re-indexes every content row, redacted ones included. Legacy test
+    databases without `observations_fts` only record row 9.
+  - **Damage detection:** `'integrity-check'` can't be used (it flags every
+    selectively indexed table), and `fts5vocab` counts don't move. FTS5's
+    averages record (`observations_fts_data` block 1, first varint = indexed
+    row count) does: every stray `'delete'` lowers it by one. Migration 009
+    re-indexes only when that count differs from the non-redacted row count,
+    and skips the check when no row is redacted. A missing or unreadable
+    record counts as damaged, the safe direction. The record's layout is
+    FTS5-internal but has been stable since FTS5 shipped (SQLite 3.9, 2015).
+  - **Cost, measured on the 220k-row perf corpus (450 MB):** first open of a
+    store with a forgotten row but an intact index takes 0.14 s (the check is
+    about 26 ms); a damaged store's repair takes about 6.5 s, once. Later
+    opens take 4 ms. None of the 10 real stores sampled (up to 2.1k rows) had
+    a forgotten observation. An earlier draft re-indexed every store with a
+    redacted row (6.4 s on the same corpus).
+  - **Where the cost lands:** the daemon opens (and migrates) a project's
+    store lazily, inside the shared project registry lock in
+    `kindling-server` `state.rs` (`project_for`). A slow migration therefore
+    briefly delays first requests to every project, as revision 8's backfill
+    already did. Hook requests have no request timeout, so they wait rather
+    than drop.
   - **Tests:** `crates/kindling-store/tests/schema_revision_9.rs` compares
     `observations_fts` with a freshly built reference index term by term
     (matching rowids and `bm25` scores).

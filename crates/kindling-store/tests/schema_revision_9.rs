@@ -333,6 +333,45 @@ fn migration_009_skips_reindex_without_redacted_rows() {
     assert_fts_consistent(&conn);
 }
 
+fn fts_segments(conn: &Connection) -> Vec<(i64, Vec<u8>)> {
+    let mut stmt = conn
+        .prepare("SELECT id, block FROM observations_fts_data ORDER BY id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows
+}
+
+/// Forgotten rows alone don't trigger the re-index: only a store whose index
+/// is actually damaged pays for it.
+#[test]
+fn migration_009_skips_reindex_when_redacted_rows_left_index_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("intact.db");
+    {
+        let conn = open_database(&path, &StoreOptions { readonly: false }).unwrap();
+        downgrade_to_revision_8(&conn);
+        seed(&conn);
+        // Single forgets under the old triggers are correct; no damage.
+        redact(&conn, "o1");
+        redact(&conn, "o3");
+        assert_fts_consistent(&conn);
+    }
+    let before = fts_segments(&Connection::open(&path).unwrap());
+    let conn = open_database(&path, &StoreOptions { readonly: false }).unwrap();
+    assert!(has_migration(&conn, 9));
+    assert_eq!(
+        before,
+        fts_segments(&conn),
+        "an undamaged index must not be re-indexed"
+    );
+    assert_fts_consistent(&conn);
+    assert_no_redacted_indexed(&conn);
+}
+
 #[test]
 fn migration_009_is_idempotent_under_racing_opens() {
     let dir = tempfile::tempdir().unwrap();
