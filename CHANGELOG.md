@@ -50,6 +50,15 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **Forgetting an observation twice no longer breaks search.** A second
+  `forget` of the same observation silently corrupted the search index, after
+  which searches matching its words failed with an internal error (HTTP 500 from
+  the daemon). A repeat `forget` now does nothing and still succeeds. Stores
+  already damaged are repaired automatically, once, the first time a new
+  binary opens them for writing: any store containing a forgotten observation
+  has its search index rebuilt, which takes a few seconds on very large stores
+  (about 6 s for 220,000 observations). Forgotten observations stay out of the
+  index (#321).
 - **Search now returns the true best matches.** Retrieval scored only each type's top text matches before blending in recency, so a recent but weaker match could be left out, and a result's score changed with `maxCandidates`. Every matching observation and summary is now scored first, so results and scores no longer depend on the limit. For queries with more matches than `maxCandidates` (default 10), both the order and the scores themselves may change, so anyone filtering on a score threshold may see different results.
 - Starting kindling from several tools at once can no longer leave two daemons
   writing to the same store. Ownership is now an operating-system lock on

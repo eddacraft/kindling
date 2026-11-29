@@ -106,6 +106,7 @@ at each release; older distribution approaches may now be superseded.
   output (`map_subagent_stop`, capped at 5,000) is a separate path. The old
   `captureResults` gated all PostToolUse capture, and no replacement switch
   exists.
+
 - **Narrow metadata table for the candidate join (PERF-001, #316).** Schema
   revision 8 adds `observation_meta(rowid, id, ts, session_id, repo_id,
   agent_id, user_id, redacted)`, kept in sync with `observations` by AFTER
@@ -127,16 +128,17 @@ at each release; older distribution approaches may now be superseded.
   - **Measured.** On the 220k-row synthetic corpus, with `max_candidates`
     10, best of 6 rounds, in-process `retrieve_at`:
 
-    | Query | Scope | Before | After |
-    | --- | --- | --- | --- |
+    | Query               | Scope    | Before | After  |
+    | ------------------- | -------- | ------ | ------ |
     | Word in 50% of rows | All rows | 219 ms | 104 ms |
-    | Word in 50% of rows | One repo | 158 ms | 46 ms |
-    | Word in 10% of rows | All rows | 67 ms | 23 ms |
-    | Word in 10% of rows | One repo | 51 ms | 12 ms |
+    | Word in 50% of rows | One repo | 158 ms | 46 ms  |
+    | Word in 10% of rows | All rows | 67 ms  | 23 ms  |
+    | Word in 10% of rows | One repo | 51 ms  | 12 ms  |
 
     Rare words and two-word ANDs are unchanged or slightly faster. The
     top-10 results are identical for every query. The first open migrates
     in 1.1 s and grows the file by 3.6%.
+
   - **Benchmark harness.** `kindling-bench` gains the `retrieve_corpus`
     binary used for these numbers.
 - **The daemon reads and writes concurrently per project (PERF-002, #316).**
@@ -177,11 +179,11 @@ at each release; older distribution approaches may now be superseded.
   - **End to end.** `retrieve_corpus` (now with `session=` and `repo=`
     scopes), `max_candidates` 10, best of 3 rounds of 5:
 
-    | Query | Scope | Before | After |
-    | --- | --- | --- | --- |
+    | Query               | Scope       | Before  | After  |
+    | ------------------- | ----------- | ------- | ------ |
     | Word in 50% of rows | One session | 27.5 ms | 4.5 ms |
-    | Word in 10% of rows | One session | 7.6 ms | 1.1 ms |
-    | Word in 1% of rows | One session | 1.1 ms | 0.4 ms |
+    | Word in 10% of rows | One session | 7.6 ms  | 1.1 ms |
+    | Word in 1% of rows  | One session | 1.1 ms  | 0.4 ms |
 
     Repo and unscoped queries are unchanged. Result ids matched in all 40
     comparisons: two sessions, a missing session, one repo and no scope, with
@@ -208,6 +210,34 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **FTS corruption from a repeat forget; schema revision 9 (#321).**
+  `observations_fts` is an external-content FTS5 table that leaves redacted
+  rows out. The `observations_fts_update` and `observations_fts_delete`
+  triggers always sent FTS5 a `'delete'` for the old row, even when it was
+  redacted and so had never been indexed. FTS5 doesn't check `'delete'` values
+  against what it stored, so the stray delete corrupted the index's statistics
+  and `bm25()` returned NULL for terms the row shared; retrieval then failed
+  with `InvalidColumnType(.., "fts_rank", Null)`. A repeat `forget` triggered
+  it, as did any update or delete of a redacted row.
+  - **Triggers:** both now use `INSERT … SELECT 'delete', … WHERE
+    OLD.redacted = 0`.
+  - **Store:** `redact_observation` updates only `WHERE redacted = 0`, so a
+    repeat forget fires no trigger and returns `Ok` (HTTP 204, unchanged).
+    Only an unknown id is `ObservationNotFound`.
+  - **Migration 009 (`009_fts_redacted_guard`, additive, `user_version`
+    stays 6):** drops and recreates the two triggers inside `BEGIN
+    IMMEDIATE`. If row 9 is absent and any row is redacted, it repairs the
+    index with `'delete-all'` plus a re-insert of the non-redacted rows. The
+    issue proposed `'rebuild'`, but that re-indexes every content row,
+    redacted ones included. Damage can't be detected cheaply:
+    `'integrity-check'` flags every selectively indexed table, and vocabulary
+    counts don't change. So every store with a redacted row is repaired once.
+    Legacy test databases without `observations_fts` only record row 9.
+  - **Repair cost:** about 6.4 s on first open of the 220k-row perf corpus
+    (450 MB); later opens are unaffected (4 ms).
+  - **Tests:** `crates/kindling-store/tests/schema_revision_9.rs` compares
+    `observations_fts` with a freshly built reference index term by term
+    (matching rowids and `bm25` scores).
 - **Benchmark resource sampling accuracy (#178).** Three fixes in
   `kindling-bench`'s `/proc` sampler (`crates/kindling-bench/src/resources.rs`):
   - **CPU normalisation.** `cpuCores` divided process jiffies by the host-wide

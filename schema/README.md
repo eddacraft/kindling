@@ -18,7 +18,7 @@ This directory contains the **SQLite schema contract** for kindling: the canonic
 `version.json` separates three distinct version stamps so additive schema revisions do not break already-shipped binaries:
 
 - **`minReader`** (`PRAGMA user_version`): the lowest schema revision a binary must know to open the database safely. Writers stamp `PRAGMA user_version` to `minReader` on fresh databases and never lower an existing database's `user_version`. Any SQLite client can read it with `PRAGMA user_version;`.
-- **`version`** (schema revision): the latest applied schema revision, recorded as `MAX(schema_migrations.version)` (currently `8`). External tools that inspect the exact schema revision MUST read `MAX(schema_migrations.version)`, not `PRAGMA user_version`.
+- **`version`** (schema revision): the latest applied schema revision, recorded as `MAX(schema_migrations.version)` (currently `9`). External tools that inspect the exact schema revision MUST read `MAX(schema_migrations.version)`, not `PRAGMA user_version`.
 - **`wireVersion`**: the HTTP `/v1/health` `schemaVersion` contract stamp (currently `6`). Additive features (advertised via `Capability.features`) never raise `wireVersion`; only a breaking wire-protocol change bumps it.
 
 ### Additive revision rule
@@ -26,6 +26,10 @@ This directory contains the **SQLite schema contract** for kindling: the canonic
 A schema revision is **additive** (and may keep `PRAGMA user_version` at `minReader`) **only if** every older writer's `INSERT`, `UPDATE`, and `DELETE` stays valid on every table, including new ones — for example, a new standalone table with no foreign-key, trigger, or `CHECK` coupling to existing tables. Any change that violates this rule MUST raise `minReader` (and `PRAGMA user_version`).
 
 A trigger on an existing table is additive only when it cannot make an older writer's statement fail. Revision 8's `observation_meta` triggers qualify: each column carries the same nullability as on `observations`, and rows are keyed by `rowid` and written with `INSERT OR REPLACE`, so every valid write to `observations` still succeeds and keeps the copy current. `crates/kindling-store/tests/schema_revision_8.rs` pins this with 0.4.1-style writes.
+
+Revision 9 replaces the `observations_fts` update and delete triggers with guarded ones that send FTS5 a `'delete'` only when `OLD.redacted = 0`. The guard only skips work, so it cannot make an older writer's statement fail. Older binaries writing to a migrated file use the guarded triggers, because triggers live in the database.
+
+**Never repair `observations_fts` with FTS5's `'rebuild'` command.** The table is external-content and selectively indexed (redacted rows are left out). `'rebuild'` re-indexes every row of `observations`, including the redacted ones, so forgotten observations would become searchable again under their `[redacted]` placeholder. Use `'delete-all'`, then re-insert `SELECT rowid, content FROM observations WHERE redacted = 0`, as migration 009 does. For the same reason, FTS5's `'integrity-check'` reports this table as malformed even when it is healthy, so it can't be used to detect damage.
 
 **Writers must not use `REPLACE` conflict resolution on `observations`** (`INSERT OR REPLACE`, `REPLACE INTO`). With SQLite's default `recursive_triggers = OFF`, the implicit delete fires no triggers, so it already leaves a stale `observations_fts` entry, and from revision 8 a stale `observation_meta` row that makes search fail with a row-mismatch error. kindling's own writers use plain `INSERT` or `INSERT OR IGNORE`.
 
@@ -58,6 +62,6 @@ When making a breaking change, bump `minCompatible` (and `minReader` as appropri
    - A fresh database gets `schema.sql` applied (writable open only; read-only fails with `UninitializedDatabase`).
    - An existing database whose `PRAGMA user_version` is `0` or below `minCompatible` is refused (`SchemaTooOld`).
    - A database whose `PRAGMA user_version` exceeds `version` is refused (`SchemaTooNew`).
-   - On writable open, `user_version = 5` runs migration 006 (raising `user_version` to 6), and any database missing `schema_migrations` row 7 runs migration 007, and any database missing row 8 runs migration 008, neither altering `user_version`.
+   - On writable open, `user_version = 5` runs migration 006 (raising `user_version` to 6), any database missing `schema_migrations` row 7 runs migration 007, any database missing row 8 runs migration 008, and any database missing row 9 runs migration 009 (which re-indexes `observations_fts` once if any row is redacted), none of them altering `user_version`.
    - On read-only open, no migration runs.
 3. The daemon reports `wireVersion` as `schemaVersion` and `version` as `schemaRevision` in the `/v1/health` capability handshake. Clients validate `schemaVersion` against their supported wire range.

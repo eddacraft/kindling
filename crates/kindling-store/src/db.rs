@@ -147,6 +147,59 @@ INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
 COMMIT;
 "#;
 
+/// Additive revision 9 (GH-321): the observations FTS update and delete
+/// triggers send FTS5 a `'delete'` only for a row that was indexed. Revision 8
+/// and earlier sent one for redacted rows too, and that stray `'delete'`
+/// silently corrupted the index (`bm25()` returned NULL), for example after a
+/// repeat forget.
+///
+/// `CREATE TRIGGER IF NOT EXISTS` can't replace a trigger, so the two are
+/// dropped and recreated. Existing stores may already be damaged, and FTS5's
+/// `integrity-check` can't tell (it flags every selectively indexed table), so
+/// any store with a redacted row is re-indexed once: `'delete-all'`, then
+/// re-insert the non-redacted rows. Never `'rebuild'`, which would index the
+/// redacted rows too. The repair runs only while row 9 is absent, so a racing
+/// opener that loses the lock does not re-index again. `user_version` is not
+/// written, so older binaries still open the database and use the guarded
+/// triggers.
+const MIGRATION_009_FTS_REDACTED_GUARD: &str = r#"
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS observations_fts_update;
+DROP TRIGGER IF EXISTS observations_fts_delete;
+CREATE TRIGGER observations_fts_update
+AFTER UPDATE ON observations
+BEGIN
+  INSERT INTO observations_fts(observations_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+  INSERT INTO observations_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
+END;
+CREATE TRIGGER observations_fts_delete
+AFTER DELETE ON observations
+BEGIN
+  INSERT INTO observations_fts(observations_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+END;
+CREATE TEMP TABLE IF NOT EXISTS kindling_009_repair AS
+  SELECT NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 9)
+     AND EXISTS (SELECT 1 FROM observations WHERE redacted = 1) AS needed;
+INSERT INTO observations_fts(observations_fts)
+  SELECT 'delete-all' WHERE (SELECT needed FROM temp.kindling_009_repair);
+INSERT INTO observations_fts(rowid, content)
+  SELECT rowid, content FROM observations
+   WHERE redacted = 0 AND (SELECT needed FROM temp.kindling_009_repair);
+DROP TABLE temp.kindling_009_repair;
+INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+  VALUES (9, '009_fts_redacted_guard', unixepoch('subsec') * 1000);
+COMMIT;
+"#;
+
+/// Migration 009 for a legacy database with no `observations_fts` table: there
+/// is no index to guard or repair, so it only records the revision.
+const MIGRATION_009_RECORD_ONLY: &str = r#"
+INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+  VALUES (9, '009_fts_redacted_guard', unixepoch('subsec') * 1000);
+"#;
+
 /// Database open options.
 #[derive(Debug, Clone, Default)]
 pub struct StoreOptions {
@@ -397,6 +450,24 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
         )?;
         if !has_rev_8 {
             conn.execute_batch(MIGRATION_008_OBSERVATION_META)?;
+        }
+        let has_rev_9: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 9)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_rev_9 {
+            let has_fts: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts')",
+                [],
+                |row| row.get(0),
+            )?;
+            // Pre-FTS legacy databases have no index to guard or repair.
+            conn.execute_batch(if has_fts {
+                MIGRATION_009_FTS_REDACTED_GUARD
+            } else {
+                MIGRATION_009_RECORD_ONLY
+            })?;
         }
     }
     Ok(())
