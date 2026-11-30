@@ -81,17 +81,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
 
       const repoId = repoIdForSearch();
-      const kindling = capture.kindlingFor(repoId);
 
       try {
-        const result = await kindling.retrieve({
-          query,
-          scopeIds: {
-            ...(sessionId ? { sessionId } : {}),
-            ...(repoId ? { repoId } : {}),
-          },
-          maxCandidates: 10,
-        });
+        const result = await capture.search(query, repoId);
 
         const lines: string[] = [
           `Query: "${result.provenance.query}"`,

@@ -45,6 +45,19 @@ function createMockKindling(): Kindling {
 
   return {
     getOpenCapsule: vi.fn(async (sessionId: string) => openCapsules.get(sessionId) ?? null),
+    retrieve: vi.fn(async (options) => ({
+      pins: [],
+      currentSummary: null,
+      candidates: [],
+      provenance: {
+        query: options.query,
+        scopeIds: options.scopeIds ?? {},
+        totalCandidates: 0,
+        returnedCandidates: 0,
+        truncatedDueToTokenBudget: false,
+        providerUsed: 'mock',
+      },
+    })),
     openCapsule: vi.fn(async (args) => {
       capsuleCounter += 1;
       const capsule = makeCapsule({
@@ -156,6 +169,29 @@ describe('WorkspaceCapture (mocked Kindling)', () => {
     expect(libClient!.appendObservation).toHaveBeenCalledOnce();
     expect(appClient!.openCapsule).toHaveBeenCalledOnce();
     expect(libClient!.openCapsule).toHaveBeenCalledOnce();
+  });
+
+  it("searches the workspace repo across sessions, without this window's session id", async () => {
+    const app = resolve('/workspace/app');
+    await capture.ensureSession(app);
+
+    await capture.search('tokenizer', app);
+
+    const client = clients.get(app)!;
+    expect(client.retrieve).toHaveBeenCalledOnce();
+    const options = vi.mocked(client.retrieve).mock.calls[0]![0];
+    expect(options.scopeIds).toEqual({ repoId: app });
+    expect(options.scopeIds).not.toHaveProperty('sessionId');
+    expect(options.query).toBe('tokenizer');
+    expect(options.maxCandidates).toBe(10);
+  });
+
+  it('searches unscoped when no workspace folder is open', async () => {
+    await capture.search('tokenizer');
+
+    const client = clients.get('')!;
+    const options = vi.mocked(client.retrieve).mock.calls[0]![0];
+    expect(options.scopeIds).toEqual({});
   });
 
   it('skips files outside the workspace without touching any client', async () => {
