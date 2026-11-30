@@ -68,7 +68,7 @@ All data stays local. The extension talks to the kindling daemon through the `@e
 
 | Command                 | Title                   | Description                                                  |
 | ----------------------- | ----------------------- | ------------------------------------------------------------ |
-| `kindling.search`       | Kindling: Search Memory | Search observations in the current workspace scope           |
+| `kindling.search`       | Kindling: Search Memory | Search the current workspace's memory, across all sessions   |
 | `kindling.logSelection` | Kindling: Log Selection | Append the current editor selection as a message observation |
 | `kindling.status`       | Kindling: Status        | Show daemon health and active session info                   |
 
@@ -105,9 +105,9 @@ Wire it into `tasks.json` so every task run is captured:
       "label": "test (captured)",
       "type": "shell",
       "command": "kindling wrap -- npm test",
-      "problemMatcher": []
-    }
-  ]
+      "problemMatcher": [],
+    },
+  ],
 }
 ```
 

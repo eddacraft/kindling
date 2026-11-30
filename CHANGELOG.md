@@ -51,6 +51,7 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **VS Code "Kindling: Search Memory" now searches the whole workspace (#312).** Before, it only found observations from the current VS Code window since it last started. It missed earlier editor sessions and everything the CLI, Claude Code hooks or OpenCode captured in the same repo. It now searches the workspace's repo across all sessions, the same as `kindling search`.
 - **Search now returns the true best matches.** Retrieval scored only each type's top text matches before blending in recency, so a recent but weaker match could be left out, and a result's score changed with `maxCandidates`. Every matching observation and summary is now scored first, so results and scores no longer depend on the limit. For queries with more matches than `maxCandidates` (default 10), both the order and the scores themselves may change, so anyone filtering on a score threshold may see different results.
 - Starting kindling from several tools at once can no longer leave two daemons
   writing to the same store. Ownership is now an operating-system lock on
