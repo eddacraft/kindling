@@ -87,10 +87,15 @@ impl Daemon {
 
         {
             let mut stdin = child.stdin.take().expect("child stdin");
-            stdin
-                .write_all(stdin_json.as_bytes())
-                .await
-                .expect("write stdin");
+            // A hook may exit without reading stdin (an unknown hook type
+            // returns before the read), so the write can race its exit and
+            // fail with BrokenPipe. That is not a failure: the exit status
+            // and output collected below are what the tests assert (#327).
+            match stdin.write_all(stdin_json.as_bytes()).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(e) => panic!("write stdin: {e:?}"),
+            }
             // Drop closes stdin so the binary's read_to_end completes.
         }
 
