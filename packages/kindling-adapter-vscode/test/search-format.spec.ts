@@ -158,6 +158,22 @@ describe('formatSearchResult', () => {
     expect(output).not.toContain('No results found.');
   });
 
+  it('shows candidates without "No results found." when they are the only tier', () => {
+    const output = formatSearchResult(
+      makeResult({
+        candidates: [
+          { entity: makeObservation({ id: 'obs-only', content: 'only hit' }), score: 0.5 },
+        ],
+      }),
+    );
+
+    expect(output).toContain('Found: 1 candidates (showing 1)\n');
+    expect(output).toContain('Candidates:\n[obs-only] (50%)\nonly hit\n');
+    expect(output).not.toContain('Pins (');
+    expect(output).not.toContain('Current summary:');
+    expect(output).not.toContain('No results found.');
+  });
+
   it('truncates content over 200 characters in every tier', () => {
     const long = (ch: string) => ch.repeat(250);
     const output = formatSearchResult(
