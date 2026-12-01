@@ -9,12 +9,18 @@
 //! implementation is readable by the other.
 
 mod db;
+mod durable;
 mod error;
+#[doc(hidden)]
+pub mod generic;
 mod paths;
 mod schema;
 mod store;
 
 pub use db::{open_database, open_in_memory, validate_db_path, StoreOptions};
+// Keyed durable-write internals for kindling-service; not a semver-covered API.
+#[doc(hidden)]
+pub use durable::{durable_restore_failures, Durable, DurableWriteError};
 pub use error::{StoreError, StoreResult};
 pub use paths::{default_kindling_home, project_db_path, project_id, resolve_db_path};
 pub use schema::{schema_revision, schema_version, wire_version, SchemaVersion, SCHEMA_SQL};

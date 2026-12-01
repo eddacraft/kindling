@@ -5,7 +5,7 @@
 //! FTS index sync happens automatically via the triggers defined in the
 //! schema contract; no method here touches the FTS tables directly.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value as SqlValue;
@@ -34,6 +34,9 @@ pub const DEFAULT_SNIPPET_MAX_CHARS: usize = 200;
 /// SQLite-based kindling store.
 pub struct SqliteKindlingStore {
     conn: Connection,
+    /// Where `conn` was opened from, so a keyed COMMIT-step error can reopen
+    /// in place. `None` for in-memory and caller-supplied connections.
+    reopen: Option<(PathBuf, StoreOptions)>,
 }
 
 impl SqliteKindlingStore {
@@ -46,6 +49,7 @@ impl SqliteKindlingStore {
     pub fn open_with_options(path: &Path, options: &StoreOptions) -> StoreResult<Self> {
         Ok(Self {
             conn: open_database(path, options)?,
+            reopen: Some((path.to_path_buf(), options.clone())),
         })
     }
 
@@ -53,12 +57,51 @@ impl SqliteKindlingStore {
     pub fn open_in_memory() -> StoreResult<Self> {
         Ok(Self {
             conn: open_in_memory()?,
+            reopen: None,
         })
     }
 
     /// Wrap an already-configured connection (advanced use).
     pub fn from_connection(conn: Connection) -> Self {
-        Self { conn }
+        Self { conn, reopen: None }
+    }
+
+    /// Wrap an already-configured connection opened from `path`, so
+    /// [`Self::reopen_in_place`] can replace it (tests that install SQLite
+    /// hooks on the connection first).
+    #[doc(hidden)]
+    pub fn from_connection_at(conn: Connection, path: &Path, options: &StoreOptions) -> Self {
+        Self {
+            conn,
+            reopen: Some((path.to_path_buf(), options.clone())),
+        }
+    }
+
+    /// Replace the connection with a freshly opened and configured one on the
+    /// same file. Used after a keyed COMMIT-step error, so no later request
+    /// runs on a connection whose state the failure may have left unknown.
+    /// On error the old connection is kept.
+    #[doc(hidden)]
+    pub fn reopen_in_place(&mut self) -> StoreResult<()> {
+        let Some((path, options)) = &self.reopen else {
+            return Err(StoreError::Io(std::io::Error::other(
+                "this store has no file path to reopen",
+            )));
+        };
+        self.conn = open_database(path, options)?;
+        Ok(())
+    }
+
+    /// Whether the connection is read-only.
+    #[doc(hidden)]
+    pub fn is_readonly(&self) -> bool {
+        self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(true)
+    }
+
+    /// The file this store was opened from, when known.
+    #[doc(hidden)]
+    pub fn db_path(&self) -> Option<&Path> {
+        self.reopen.as_ref().map(|(path, _)| path.as_path())
     }
 
     /// Borrow the underlying connection (e.g. for the retrieval provider).
