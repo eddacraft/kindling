@@ -333,6 +333,20 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Hook capsule key without a session id (#335).** SessionStart fell back to
+  `session-<epoch ms>` when the payload had no `session_id`, while Stop and the
+  capture mapping fell back to `"unknown"`, so the capsule could never be found
+  again. A per-process timestamp can't be shared between hook processes, and a
+  fixed placeholder would let unrelated id-less sessions open and close each
+  other's capsule, so there is now no fallback for the capsule key:
+  `HookInput::session_key()` returns the trimmed `session_id`, or `None` when
+  it is missing, empty or blank, and the capsule lifecycle hooks skip capsule
+  work on `None`. Trimming matches the daemon's `GET /v1/capsules/open`, which
+  trims the id and rejects a blank one; without it a blank id opened a
+  capsule the close could never look up, and a padded id was opened padded but
+  looked up trimmed. Captured
+  observations still record `scopeIds.sessionId: "unknown"` (unchanged, Node
+  parity). Covered by hook end-to-end tests in `crates/kindling/tests/e2e.rs`.
 - **CLI pins carry the project scope (#338).** `run_pin`
   (`crates/kindling/src/commands/pin.rs`) passed `scope_ids: None` on both the
   embedded and daemon paths, so `pins.repo_id` was `NULL`. Session-start and
