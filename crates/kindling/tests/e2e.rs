@@ -224,6 +224,46 @@ async fn user_prompt_and_subagent_land_observations() {
     daemon.join().await;
 }
 
+/// A SubagentStop payload in Claude Code's documented shape stores the
+/// subagent's final text (`last_assistant_message`) and its `agent_id`.
+#[tokio::test]
+async fn subagent_stop_stores_last_assistant_message() {
+    let daemon = Daemon::start().await;
+
+    let (ok, stdout) = daemon
+        .run_hook(
+            "subagent-stop",
+            &json!({
+                "session_id": SESSION, "cwd": REPO_ROOT,
+                "hook_event_name": "SubagentStop", "stop_hook_active": false,
+                "agent_id": "a1b2c3", "agent_type": "Explore",
+                "agent_transcript_path": "/tmp/agent-a1b2c3.jsonl",
+                "last_assistant_message": "Found the bug in parser.rs"
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(ok);
+    assert!(
+        stdout.is_empty(),
+        "subagent-stop prints nothing: {stdout:?}"
+    );
+
+    let store = daemon.open_store();
+    let obs = store
+        .query_observations(Some(&repo_scope()), None, None, 50)
+        .expect("query observations");
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].kind, ObservationKind::NodeEnd);
+    assert_eq!(
+        obs[0].content,
+        "Subagent: Explore\n\nOutput:\nFound the bug in parser.rs"
+    );
+    assert_eq!(obs[0].provenance["agentId"], json!("a1b2c3"));
+
+    daemon.join().await;
+}
+
 /// (b) session-start emits the injection envelope with the daemon-formatted
 /// markdown (after seeding an observation so there is something to inject).
 #[tokio::test]
@@ -1027,4 +1067,70 @@ async fn post_tool_use_sanitizes_command_assignments_urls_and_provenance_end_to_
     );
 
     daemon.join().await;
+}
+
+/// A daemon that accepts the connection and then never answers must not hold
+/// a capture hook past Claude Code's 5 s hook timeout (#341): the client's
+/// request deadline fires, the hook logs it, and the process still exits 0.
+#[tokio::test]
+async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
+    /// The plugin's `timeout` for capture hooks (`hooks.json`).
+    const CAPTURE_HOOK_BUDGET: Duration = Duration::from_secs(5);
+
+    let home = tempfile::tempdir().unwrap();
+    let socket_path = home.path().join("stalled.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind stalled socket");
+    tokio::spawn(async move {
+        // Accept and hold every connection without ever responding.
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let ctx = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT,
+        "tool_name": "Read", "tool_input": { "file_path": "/x.rs" }
+    })
+    .to_string();
+
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .args(["hook", "post-tool-use"])
+        .env("HOME", home.path())
+        .env("KINDLING_SOCK", &socket_path)
+        .env("KINDLING_REPO_ROOT", REPO_ROOT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn kindling hook");
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(ctx.as_bytes()).await.expect("write stdin");
+    }
+    let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("hook hung on a stalled daemon: no request deadline")
+        .expect("await hook");
+    let elapsed = start.elapsed();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "hook must exit 0; stderr: {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "capture hook prints nothing on failure"
+    );
+    assert!(
+        elapsed < CAPTURE_HOOK_BUDGET,
+        "hook took {elapsed:?}, past Claude Code's {CAPTURE_HOOK_BUDGET:?} capture timeout"
+    );
+    assert!(
+        stderr.contains("timed out after"),
+        "hook should log the request timeout, got: {stderr}"
+    );
 }

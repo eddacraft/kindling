@@ -75,6 +75,7 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
 }
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody};
 use kindling_types::{CapsuleType, ScopeIds};
@@ -164,15 +165,25 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     Ok(())
 }
 
+/// Per-request timeout for hook calls to the daemon.
+///
+/// Claude Code kills a hook after the plugin's `timeout`: 5 s for the capture
+/// hooks (one request each) and 10 s for SessionStart, PreCompact and Stop (at
+/// most two sequential requests). Each request costs at most the 1 s connect
+/// budget plus this timeout, so the worst case is 4 s for a capture hook and
+/// 8 s for a session hook. The hook then logs the timeout and exits 0 on its
+/// own, rather than being killed mid-request.
+const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
-/// socket override when set.
+/// socket override when set, with the hook request budget.
 fn build_client(project_root: String) -> Result<Client, String> {
     let mut config = ClientConfig::defaults().map_err(|e| format!("client config: {e}"))?;
     config.project_root = project_root;
     if let Some(sock) = std::env::var_os("KINDLING_SOCK") {
         config.socket_path = sock.into();
     }
-    Ok(Client::with_config(config))
+    Ok(Client::with_config(config).with_request_timeout(HOOK_REQUEST_TIMEOUT))
 }
 
 /// The hook-event name Claude Code expects in the SessionStart injection
@@ -332,9 +343,8 @@ async fn user_prompt_submit(
 
 /// SubagentStop: append a `node_end` observation.
 ///
-/// The mapping reads `agent_type` and `output` directly (Node maps
-/// `context.agent_type`/`context.output` into the event's
-/// `agentType`/`agentOutput`).
+/// The mapping reads `agent_type`, `agent_id` and the subagent's final text
+/// (`last_assistant_message`, or the legacy `output` key) directly.
 async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     if let Some(observation) = map_capture(HookType::SubagentStop, input) {
         client

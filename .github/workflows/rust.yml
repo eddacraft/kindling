@@ -12,7 +12,7 @@ on:
       - 'packages/kindling-adapter-pocketflow/**'
       - 'packages/kindling-adapter-vscode/**'
       - 'examples/**'
-      # /memory slash-command scripts are exercised against the debug binary
+      # Memory slash-command scripts are exercised against the debug binary
       # by the thin-client job.
       - 'plugins/kindling-claude-code/**'
       # Root dependency/config files the thin-client and ts-generated-copy jobs read.
@@ -43,7 +43,7 @@ on:
       - 'packages/kindling-adapter-pocketflow/**'
       - 'packages/kindling-adapter-vscode/**'
       - 'examples/**'
-      # /memory slash-command scripts are exercised against the debug binary
+      # Memory slash-command scripts are exercised against the debug binary
       # by the thin-client job.
       - 'plugins/kindling-claude-code/**'
       # Root dependency/config files the thin-client and ts-generated-copy jobs read.
@@ -257,7 +257,7 @@ jobs:
           --filter @eddacraft/kindling-adapter-pocketflow
           --filter @eddacraft/kindling-adapter-vscode
           run test
-      # The Claude Code plugin's /memory slash commands shell out to the same
+      # The Claude Code plugin's memory slash commands shell out to the same
       # kindling binary; exercise them against the built debug binary. The suite
       # skips itself when KINDLING_BIN is unset, so it only runs here.
       - name: plugin /memory commands

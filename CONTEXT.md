@@ -216,7 +216,7 @@ built into the binary.
 
 **Plugin**
 : The Claude Code plugin in `plugins/kindling-claude-code/`. It wires the hooks
-and provides slash commands such as `/memory`.
+and provides slash commands such as `/kindling:memory-search`.
 
 ## Contracts
 
