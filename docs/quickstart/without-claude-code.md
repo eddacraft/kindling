@@ -69,6 +69,7 @@ Override the default when you need to:
 kindling search "authentication" --repo ./my-project   # a specific repo ID
 kindling search "authentication" --all-repos           # every repository
 kindling search "authentication" --session session-1   # narrow by session too
+kindling search "authentication" --exclude-session session-2   # everything but a session
 ```
 
 An explicit `--repo` always wins over auto-detection, and `--repo` and

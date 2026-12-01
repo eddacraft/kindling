@@ -58,6 +58,13 @@ pub struct RetrieveOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub query_mode: Option<QueryMode>,
+    /// Session ids whose observations and summaries are left out of the
+    /// provider candidates (tier 3). Pins and the current summary ignore it.
+    /// Rows with no session id are never excluded. Empty (or omitted) means
+    /// no exclusion. Each id is one SQL parameter, so a list past SQLite's
+    /// parameter limit fails the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_session_ids: Vec<Id>,
 }
 
 /// Pin together with the observation or summary it points at.
@@ -127,6 +134,11 @@ pub struct ProviderSearchOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub query_mode: Option<QueryMode>,
+    /// Session ids whose observations and summaries are left out of the
+    /// results. Rows with no session id are never excluded. Empty (or
+    /// omitted) means no exclusion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_session_ids: Vec<Id>,
 }
 
 /// A single result from a retrieval provider.

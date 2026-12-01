@@ -112,6 +112,7 @@ pub fn retrieve_at(
             exclude_ids: Some(pinned_ids),
             include_redacted: Some(include_redacted),
             query_mode: options.query_mode,
+            exclude_session_ids: options.exclude_session_ids.clone(),
         },
         now,
     )?;

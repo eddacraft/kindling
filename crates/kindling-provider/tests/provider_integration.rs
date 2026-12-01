@@ -66,6 +66,7 @@ fn options(query: &str, scope_ids: ScopeIds) -> ProviderSearchOptions {
         exclude_ids: None,
         include_redacted: None,
         query_mode: None,
+        exclude_session_ids: Vec::new(),
     }
 }
 
@@ -1080,6 +1081,7 @@ fn retrieve_returns_top_composite_candidates_within_max_candidates() {
         max_candidates: Some(2),
         include_redacted: None,
         query_mode: None,
+        exclude_session_ids: Vec::new(),
     };
 
     let result = kindling_provider::retrieve_at(&store, &provider, &options, NOW).unwrap();
@@ -1272,4 +1274,146 @@ fn the_recent_window_starts_at_one_thousand_matches() {
             "{recent} recent matches"
         );
     }
+}
+
+// ===== Excluding sessions (GH-347) =====
+
+fn excluding(query: &str, sessions: &[&str]) -> ProviderSearchOptions {
+    ProviderSearchOptions {
+        exclude_session_ids: sessions.iter().map(|s| s.to_string()).collect(),
+        ..options(query, ScopeIds::default())
+    }
+}
+
+/// Observations in sessions `cur` and `old` and one with no session; closed
+/// capsules in `cur` and `old`, and one with no session, each with a matching
+/// summary. Every row matches "parser".
+fn sessions_fixture() -> SqliteKindlingStore {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    let rows = [
+        ("cur-1", "parser error in lookahead", Some("cur"), NOW),
+        ("cur-2", "rg parser error src", Some("cur"), NOW - 1_000),
+        (
+            "old-1",
+            "parser error fixed by bounding lookahead",
+            Some("old"),
+            NOW - 5 * DAY_MS,
+        ),
+        (
+            "old-2",
+            "parser rewrite notes",
+            Some("old"),
+            NOW - 6 * DAY_MS,
+        ),
+        (
+            "none-1",
+            "parser error without a session",
+            None,
+            NOW - 2 * DAY_MS,
+        ),
+    ];
+    for (id, content, session, ts) in rows {
+        store
+            .insert_observation(&observation(id, content, scope(session, None), ts))
+            .unwrap();
+    }
+    for (cap, sum, session) in [
+        ("cap-cur", "sum-cur", Some("cur")),
+        ("cap-old", "sum-old", Some("old")),
+        ("cap-none", "sum-none", None),
+    ] {
+        store
+            .create_capsule(&capsule(cap, scope(session, None)))
+            .unwrap();
+        store
+            .insert_summary(&summary(sum, cap, "parser work summary", NOW - DAY_MS))
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn excluded_session_observations_and_summaries_are_left_out() {
+    let store = sessions_fixture();
+    let all = search(&store, &options("parser", ScopeIds::default()));
+    assert_eq!(all.len(), 8);
+
+    let results = search(&store, &excluding("parser", &["cur"]));
+    assert_eq!(
+        sorted_ids(&results),
+        ["none-1", "old-1", "old-2", "sum-none", "sum-old"]
+    );
+}
+
+#[test]
+fn rows_without_a_session_are_never_excluded() {
+    let store = sessions_fixture();
+    let results = search(&store, &excluding("parser", &["cur", "old"]));
+    assert_eq!(sorted_ids(&results), ["none-1", "sum-none"]);
+}
+
+#[test]
+fn empty_exclusion_matches_no_exclusion() {
+    let store = sessions_fixture();
+    let plain = ids_and_scores(&search(&store, &options("parser", ScopeIds::default())));
+    let empty = ids_and_scores(&search(&store, &excluding("parser", &[])));
+    assert_eq!(empty, plain);
+    let unknown = ids_and_scores(&search(&store, &excluding("parser", &["nobody"])));
+    assert_eq!(unknown, plain);
+}
+
+#[test]
+fn exclusion_keeps_ranking_exact_and_deterministic() {
+    let store = sessions_fixture();
+    let unlimited = excluding("parser", &["cur"]);
+    let full = ids_and_scores(&search(&store, &unlimited));
+
+    // The id set is the unexcluded set minus the excluded session's rows.
+    let mut expected: Vec<String> = search(&store, &options("parser", ScopeIds::default()))
+        .iter()
+        .map(|r| entity_id(r).to_string())
+        .filter(|id| !id.starts_with("cur-") && id != "sum-cur")
+        .collect();
+    expected.sort();
+    let mut got: Vec<String> = full.iter().map(|(id, _)| id.clone()).collect();
+    got.sort();
+    assert_eq!(got, expected);
+
+    // A limited result is a prefix of the unlimited one, and runs repeat.
+    for n in 1..=full.len() as u32 {
+        let limited = ProviderSearchOptions {
+            max_results: Some(n),
+            ..unlimited.clone()
+        };
+        let limited = ids_and_scores(&search(&store, &limited));
+        assert_eq!(limited[..], full[..n as usize], "max_results {n}");
+    }
+    assert_eq!(ids_and_scores(&search(&store, &unlimited)), full);
+}
+
+#[test]
+fn excluding_the_scoped_session_returns_nothing() {
+    let store = sessions_fixture();
+    let opts = ProviderSearchOptions {
+        exclude_session_ids: vec!["cur".to_string()],
+        ..options("parser", scope(Some("cur"), None))
+    };
+    assert!(search(&store, &opts).is_empty());
+}
+
+#[test]
+fn exclusion_also_applies_without_observation_meta() {
+    let store = sessions_fixture();
+    let narrow = ids_and_scores(&search(&store, &excluding("parser", &["cur"])));
+    store
+        .connection()
+        .execute_batch(
+            "DROP TRIGGER observation_meta_insert;
+             DROP TRIGGER observation_meta_update;
+             DROP TRIGGER observation_meta_delete;
+             DROP TABLE observation_meta;",
+        )
+        .unwrap();
+    let wide = ids_and_scores(&search(&store, &excluding("parser", &["cur"])));
+    assert_eq!(wide, narrow);
 }

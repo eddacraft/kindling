@@ -55,6 +55,7 @@ fn retrieve_opts(query: &str) -> RetrieveOptions {
         max_candidates: None,
         include_redacted: None,
         query_mode: None,
+        exclude_session_ids: Vec::new(),
     }
 }
 

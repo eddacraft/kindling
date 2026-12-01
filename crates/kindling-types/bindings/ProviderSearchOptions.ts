@@ -9,4 +9,10 @@ export type ProviderSearchOptions = { query: string, scopeIds: ScopeIds, maxResu
 /**
  * How `query` is interpreted. Absent means [`QueryMode::Literal`].
  */
-queryMode?: QueryMode, };
+queryMode?: QueryMode, 
+/**
+ * Session ids whose observations and summaries are left out of the
+ * results. Rows with no session id are never excluded. Empty (or
+ * omitted) means no exclusion.
+ */
+excludeSessionIds?: Array<string>, };

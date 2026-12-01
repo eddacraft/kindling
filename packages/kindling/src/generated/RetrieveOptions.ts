@@ -14,4 +14,12 @@ tokenBudget?: number, maxCandidates?: number, includeRedacted?: boolean,
 /**
  * How `query` is interpreted. Absent means [`QueryMode::Literal`].
  */
-queryMode?: QueryMode, };
+queryMode?: QueryMode, 
+/**
+ * Session ids whose observations and summaries are left out of the
+ * provider candidates (tier 3). Pins and the current summary ignore it.
+ * Rows with no session id are never excluded. Empty (or omitted) means
+ * no exclusion. Each id is one SQL parameter, so a list past SQLite's
+ * parameter limit fails the request.
+ */
+excludeSessionIds?: Array<string>, };

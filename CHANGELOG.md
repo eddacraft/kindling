@@ -18,6 +18,9 @@ ended with v0.4.0.
 
 - `kindling tui` browses local memory with editable search, pins first, and a wrapped, scrollable preview. Panels adapt to terminal width; press Esc or Ctrl-C to quit. Preview scrolling stops at the final page, and unsupported `--json` mode is rejected.
 - `generic-event@1` wire types, `Capability.features` and `schemaRevision` fields, and golden digest/detector fixtures (not yet advertised; full endpoints ship in 0.5.0).
+- **Search everything except a session (#347).** `kindling search --exclude-session <id>` (repeatable) leaves that session's observations and summaries out of the ranked results, so a search in the middle of a session can return what earlier sessions found instead of the commands just run. `/v1/retrieve` and `RetrieveOptions` accept the same list as `excludeSessionIds`, and the Rust and TypeScript clients pass it through. Pins and the current summary are still returned. Observations and summaries with no session id are never excluded. Without the option, results are unchanged. See [Excluding sessions](docs/retrieval-contract.md#excluding-sessions).
+  - **Upgrade action (Rust crates):** `RetrieveOptions` and `ProviderSearchOptions` gain an `exclude_session_ids` field. Code that builds either with a struct literal must add `exclude_session_ids: Vec::new()`.
+  - **Restart a running daemon after upgrading.** An older daemon ignores `excludeSessionIds` and returns unfiltered results until it is restarted on the new binary.
 
 ### Changed
 

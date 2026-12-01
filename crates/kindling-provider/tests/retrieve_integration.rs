@@ -170,6 +170,7 @@ fn retrieve_options(query: &str) -> RetrieveOptions {
         max_candidates: None,
         include_redacted: None,
         query_mode: None,
+        exclude_session_ids: Vec::new(),
     }
 }
 
@@ -728,4 +729,56 @@ fn current_summary_does_not_change_other_candidates_scores() {
     };
     assert_eq!(ranked(&a), ranked(&b));
     assert_eq!(a.provenance.total_candidates, b.provenance.total_candidates);
+}
+
+/// GH-347: an excluded session's rows leave the ranked candidates, but a pin
+/// on one of its observations and its closed capsule's summary (the current
+/// summary) are still returned.
+#[test]
+fn excluded_session_keeps_pins_and_current_summary() {
+    use kindling_provider::LocalFtsProvider;
+
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    store
+        .create_capsule(&closed_capsule("cap-1", session_scope("s1"), NOW))
+        .unwrap();
+    store
+        .insert_summary(&summary("sum-1", "cap-1", "authentication work summary"))
+        .unwrap();
+    store
+        .insert_observation(&observation(
+            "obs-pinned",
+            "authentication pinned note",
+            false,
+        ))
+        .unwrap();
+    store
+        .insert_pin(&pin(
+            "pin-1",
+            PinTargetType::Observation,
+            "obs-pinned",
+            None,
+        ))
+        .unwrap();
+    store
+        .insert_observation(&observation("obs-hit", "authentication candidate", false))
+        .unwrap();
+
+    let provider = LocalFtsProvider::from_store(&store);
+    let options = RetrieveOptions {
+        exclude_session_ids: vec!["s1".to_string()],
+        ..retrieve_options("authentication")
+    };
+    let result = retrieve_at(&store, &provider, &options, NOW).unwrap();
+
+    assert_eq!(result.pins.len(), 1);
+    assert_eq!(entity_id(&result.pins[0].target), "obs-pinned");
+    assert_eq!(current_summary_id(&result), Some("sum-1"));
+    assert!(result.candidates.is_empty(), "{:?}", result.candidates);
+    assert_eq!(result.provenance.total_candidates, 0);
+
+    // Without the exclusion, obs-hit is the one ranked candidate.
+    let result = retrieve_at(&store, &provider, &retrieve_options("authentication"), NOW).unwrap();
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(entity_id(&result.candidates[0].entity), "obs-hit");
 }
