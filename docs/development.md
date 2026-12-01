@@ -34,7 +34,7 @@ pnpm install && pnpm build && pnpm test         # TS packages (optional)
 | `crates/kindling-store/schema/`   | Vendored copy of `schema/`. Committed and drift-checked.                                       |
 | `packages/kindling/`              | Thin TS HTTP-over-UDS client. `src/generated/` is a copy of the bindings.                      |
 | `packages/kindling-adapter-*`     | OpenCode, PocketFlow, and VS Code adapters (private, not on npm).                              |
-| `plugins/kindling-claude-code/`   | Claude Code plugin: `hooks.json` that calls `kindling hook <type>`, plus `/memory-*` commands. |
+| `plugins/kindling-claude-code/`   | Claude Code plugin: `hooks.json` (`kindling hook <type>`), plus `/kindling:memory-*` commands. |
 | `examples/`                       | Minimal adapter example.                                                                       |
 | `fixtures/`                       | Sample Claude Code hook payloads used by tests and examples.                                   |
 | `packaging/`, `install.sh`        | Homebrew tap and install script.                                                               |

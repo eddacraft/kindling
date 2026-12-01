@@ -36,7 +36,7 @@ all-features = true
 kindling-server = { path = "../kindling-server", version = "0.4.1" }
 kindling-store = { path = "../kindling-store", version = "0.4.1" }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
 
 [lints]
 workspace = true

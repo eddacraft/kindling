@@ -345,13 +345,25 @@ impl SqliteKindlingStore {
 
     /// Redact an observation: replace content with `[redacted]` and set the
     /// redacted flag. The FTS update trigger drops it from the index.
+    ///
+    /// Redacting an already-redacted observation is a no-op that succeeds; it
+    /// does not touch the row, so no trigger fires. Only an id that matches no
+    /// observation is an error ([`StoreError::ObservationNotFound`]).
     pub fn redact_observation(&self, observation_id: &str) -> StoreResult<()> {
         let changes = self.conn.execute(
-            "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = ?1",
+            "UPDATE observations SET content = '[redacted]', redacted = 1
+              WHERE id = ?1 AND redacted = 0",
             [observation_id],
         )?;
         if changes == 0 {
-            return Err(StoreError::ObservationNotFound(observation_id.to_string()));
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE id = ?1)",
+                [observation_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::ObservationNotFound(observation_id.to_string()));
+            }
         }
         Ok(())
     }
@@ -458,6 +470,35 @@ impl SqliteKindlingStore {
             push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
         }
         sql.push_str(" ORDER BY s.created_at DESC LIMIT 1");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_row(params_from_iter(params), RawSummary::from_row)
+            .optional()?
+            .map(RawSummary::into_summary)
+            .transpose()
+    }
+
+    /// Summary of the most recently summarized **closed** capsule in `scope`:
+    /// the retrieval contract's "current summary" tier.
+    ///
+    /// Each scope dimension that is set filters the capsule's denormalized
+    /// scope column, as pins and provider candidates are filtered; an empty
+    /// scope matches every capsule. Open capsules are skipped. The newest
+    /// `created_at` wins, and equal timestamps break on the larger summary
+    /// `id`, so the choice never depends on insertion order.
+    pub fn latest_closed_summary_for_scope(
+        &self,
+        scope: &ScopeIds,
+    ) -> StoreResult<Option<Summary>> {
+        let mut sql = String::from(
+            "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
+             FROM summaries s
+             JOIN capsules c ON s.capsule_id = c.id
+             WHERE c.status = 'closed'",
+        );
+        let mut params: Vec<SqlValue> = Vec::new();
+        push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
+        sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
 
         let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_row(params_from_iter(params), RawSummary::from_row)

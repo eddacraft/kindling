@@ -24,17 +24,17 @@ kindling browse --db ~/.kindling/demo/kindling.db
 
 ## Integrations
 
-| Tool                            | Status    | How                                                                                      |
-| ------------------------------- | --------- | ---------------------------------------------------------------------------------------- |
-| **Plain CLI**                   | Supported | `kindling log`, `search`, `browse`, `demo`                                               |
-| **Claude Code**                 | Supported | Built-in hooks; [plugin](./plugins/kindling-claude-code)                                 |
-| **VS Code / Cursor / Windsurf** | Supported | VSIX: [Cursor and Windsurf quickstart](./docs/quickstart/cursor-windsurf.md)             |
-| **OpenCode**                    | Supported | [`kindling-adapter-opencode`](./packages/kindling-adapter-opencode) (from source)        |
-| **PocketFlow**                  | Supported | [`kindling-adapter-pocketflow`](./packages/kindling-adapter-pocketflow) (from source)    |
-| **Rust SDK**                    | Supported | [`kindling-client`](https://crates.io/crates/kindling-client)                            |
-| **Embedded Rust runtime**       | Supported | [`kindling-runtime`](./crates/kindling-runtime) (daemon in-process, no CLI install)      |
-| **Node client**                 | Supported | [`packages/kindling`](./packages/kindling) (from source)                                 |
-| **Custom adapter**              | Supported | [Cookbook](./docs/adapters/cookbook.md) · [minimal example](./examples/adapter-minimal/) |
+| Tool                            | Status    | How                                                                                                                            |
+| ------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Plain CLI**                   | Supported | `kindling log`, `search`, `browse`, `demo`                                                                                     |
+| **Claude Code**                 | Supported | Built-in hooks; [plugin](./plugins/kindling-claude-code)                                                                       |
+| **VS Code / Cursor / Windsurf** | Supported | VSIX, file saves only (agent activity is not captured): [Cursor and Windsurf quickstart](./docs/quickstart/cursor-windsurf.md) |
+| **OpenCode**                    | Supported | [`kindling-adapter-opencode`](./packages/kindling-adapter-opencode) (from source)                                              |
+| **PocketFlow**                  | Supported | [`kindling-adapter-pocketflow`](./packages/kindling-adapter-pocketflow) (from source)                                          |
+| **Rust SDK**                    | Supported | [`kindling-client`](https://crates.io/crates/kindling-client)                                                                  |
+| **Embedded Rust runtime**       | Supported | [`kindling-runtime`](./crates/kindling-runtime) (daemon in-process, no CLI install)                                            |
+| **Node client**                 | Supported | [`packages/kindling`](./packages/kindling) (from source)                                                                       |
+| **Custom adapter**              | Supported | [Cookbook](./docs/adapters/cookbook.md) · [minimal example](./examples/adapter-minimal/)                                       |
 
 Full matrix: [docs/integrations.md](./docs/integrations.md). No Claude Code? [Quickstart without Claude Code](./docs/quickstart/without-claude-code.md).
 
@@ -60,7 +60,7 @@ Then, inside Claude Code, add this repository's marketplace and install the plug
 /plugin install kindling@kindling-plugins
 ```
 
-`kindling init --claude-code` checks this setup and prints the same commands. kindling captures tool calls, file edits, commands, and errors across sessions. Search with `kindling search` or the plugin's `/memory` commands.
+`kindling init --claude-code` checks this setup and prints the same commands. kindling captures tool calls, file edits, commands, and errors across sessions. Search with `kindling search` or the plugin's memory commands (`/kindling:memory-search` and others).
 
 Plugin: [plugins/kindling-claude-code](./plugins/kindling-claude-code)
 
@@ -233,7 +233,7 @@ pnpm run build
 pnpm run test
 ```
 
-The TS integration tests (thin client, adapters, the `/memory` plugin commands,
+The TS integration tests (thin client, adapters, the plugin's memory commands,
 the minimal adapter example) run against a real daemon only when
 `target/debug/kindling` exists, otherwise they skip. Run `cargo build` before
 `pnpm run test` to exercise them; for the plugin and example suites also set
@@ -274,7 +274,7 @@ crates/
   kindling-types/     shared domain types (+ optional ts-rs bindings)
   kindling-bench/     latency, throughput, and resource benchmarks
 packages/             private TS packages: thin client + OpenCode, PocketFlow, VS Code adapters
-plugins/              Claude Code plugin (hooks + /memory commands)
+plugins/              Claude Code plugin (hooks + /kindling:memory-* commands)
 examples/             minimal custom adapter
 schema/               cross-language schema contract (schema.sql, version.json)
 docs/                 architecture, data model, retrieval contract, guides, ADRs

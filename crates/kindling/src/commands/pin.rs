@@ -8,8 +8,9 @@ use kindling_service::CreatePinOptions;
 use kindling_types::PinTargetType;
 
 use crate::cli::{PinArgs, UnpinArgs};
+use crate::commands::scope_from;
 use crate::output::{format_json, iso8601_utc};
-use crate::{build_client, open_service, runtime, CliError, CliResult};
+use crate::{build_client, current_project_root, open_service, runtime, CliError, CliResult};
 
 fn parse_target_type(value: &str) -> Result<PinTargetType, CliError> {
     match value {
@@ -30,6 +31,16 @@ fn target_type_str(t: PinTargetType) -> &'static str {
 
 pub fn run_pin(args: PinArgs, via_daemon: bool) -> CliResult {
     let target_type = parse_target_type(&args.target_type)?;
+    // Scope the pin to the project root the hooks send as `repoId` when they
+    // ask for session-start and pre-compact context, so the pin is injected
+    // there. An unscoped pin matches no project and is never injected. The
+    // scope is deliberately independent of the target and of the transport:
+    // observation and summary pins, embedded or daemon, are scoped the same.
+    let repo = match &args.repo {
+        Some(repo) => repo.clone(),
+        None => current_project_root()?,
+    };
+    let scope = scope_from(None, Some(&repo));
 
     let pin = if via_daemon {
         let client = build_client(args.common.db.as_deref())?;
@@ -38,7 +49,7 @@ pub fn run_pin(args: PinArgs, via_daemon: bool) -> CliResult {
             target_id: args.id.clone(),
             note: args.note.clone(),
             ttl_ms: args.ttl,
-            scope_ids: None,
+            scope_ids: Some(scope),
         };
         runtime()?.block_on(async { client.pin(body).await })?
     } else {
@@ -48,7 +59,7 @@ pub fn run_pin(args: PinArgs, via_daemon: bool) -> CliResult {
             target_id: args.id.clone(),
             note: args.note.clone(),
             ttl_ms: args.ttl,
-            scope_ids: None,
+            scope_ids: Some(scope),
         })?
     };
 

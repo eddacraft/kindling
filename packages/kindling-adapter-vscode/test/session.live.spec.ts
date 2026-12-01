@@ -5,7 +5,7 @@
  * The extension (`src/extension.ts`) wires editor events into
  * {@link WorkspaceCapture}, which opens a session capsule per workspace folder
  * over the thin {@link Kindling} client: a `file_diff` observation per save,
- * `kindling.search` through `retrieve`, `kindling.status` through `health`, and
+ * `kindling.search` through `WorkspaceCapture.search`, `kindling.status` through `health`, and
  * a capsule close on deactivation. This suite drives that same capture →
  * client → daemon path in a fresh profile (temp kindling home, unique socket,
  * temp project root), so the quickstart's journey is exercised end to end
@@ -195,6 +195,56 @@ describe.skipIf(!HAS_BINARY)('VS Code capture journey (live daemon)', () => {
     await capture.closeAll({ reason: 'window closed' });
     expect(await clientA.getOpenCapsule('vscode-multi-root')).toBeNull();
     expect(await clientB.getOpenCapsule('vscode-multi-root')).toBeNull();
+  });
+
+  it('search finds memory from earlier sessions and other tools in the same repo (#312)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'kindling-vsc-'));
+    const repo = mkdtempSync(join(tmpdir(), 'kindling-vsc-repo-'));
+    tempDirs.push(home, repo);
+    const factory = (projectRoot?: string) =>
+      new Kindling({
+        socketPath: join(home, 'kindling.sock'),
+        ...(projectRoot ? { projectRoot } : {}),
+        binaryPath: BINARY,
+        connectTimeoutMs: 5000,
+      });
+
+    // An earlier VS Code window (a different vscode.env.sessionId) saved a file.
+    const earlier = new WorkspaceCapture({ sessionId: 'vscode-earlier', createKindling: factory });
+    const earlierSave = await earlier.captureSave(
+      join(repo, 'src', 'gammaTokenizer.ts'),
+      [repo],
+      Date.now(),
+    );
+    expect(earlierSave.error).toBeUndefined();
+    await earlier.closeAll({ reason: 'window closed' });
+
+    // Another tool (e.g. Claude Code hooks) wrote into the same repo under its own session.
+    const other = factory(repo);
+    const otherCapsule = await other.openCapsule({
+      kind: 'session',
+      intent: 'claude code session',
+      scopeIds: { sessionId: 'claude-session', repoId: repo },
+    });
+    const otherObs = await other.appendObservation(
+      {
+        kind: 'command',
+        content: 'cargo test gammaTokenizer',
+        scopeIds: { sessionId: 'claude-session', repoId: repo },
+      },
+      { capsuleId: otherCapsule.id },
+    );
+
+    // The current window has its own session and searches.
+    const current = new WorkspaceCapture({ sessionId: 'vscode-current', createKindling: factory });
+    await current.ensureSession(repo);
+    const result = await current.search('gammaTokenizer', repo);
+
+    const ids = result.candidates.map((c) => c.entity.id);
+    expect(ids).toContain(earlierSave.observation?.id);
+    expect(ids).toContain(otherObs.id);
+
+    await current.closeAll({ reason: 'window closed' });
   });
 
   it('records a save after a failed activation start once the daemon is reachable', async () => {

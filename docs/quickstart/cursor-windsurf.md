@@ -3,6 +3,10 @@
 Capture file saves from Cursor or Windsurf into kindling, and search that memory
 from the Command Palette. The same extension runs in VS Code.
 
+The extension records file saves (and terminal commands you run through
+`kindling wrap`). It does not capture the editor's AI agent: tool calls,
+commands and errors from Cursor's agent or Windsurf Cascade are not recorded.
+
 The extension is distributed as a VSIX file. It is not listed on the VS Code
 Marketplace or Open VSX, so you install it with **Install from VSIX**.
 

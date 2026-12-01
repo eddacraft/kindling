@@ -17,6 +17,14 @@
 //! case: TS returned an empty result, and Rust now reports
 //! `ProviderError::InvalidQuery` (GH-311).
 //!
+//! The retrieve cases also diverge on purpose in one place: the TS
+//! orchestrator filled the current-summary tier from the session's *open*
+//! capsule, while the retrieval contract (and now Rust) takes the latest
+//! *closed*-capsule summary in scope. Both fixture capsules are open, so the
+//! session cases expect no current summary, and each session's summary is
+//! ranked as an ordinary candidate instead (GH-339). Two of those case names
+//! were renamed to say so. Search cases are unaffected.
+//!
 //! If ranking changes on purpose, hand-edit the affected expected entries in
 //! `ts-parity.json` in the same PR, explain the diff in the PR description, and
 //! record it in ENGINEERING-HISTORY. Ranking changes are discuss-first (see
