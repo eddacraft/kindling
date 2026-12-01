@@ -40,6 +40,25 @@ The module is Blocked. [GH-215](https://github.com/eddacraft/kindling/issues/215
 owns the restore-or-retire decision and migration guidance. This reconciliation
 neither restores the feature nor treats historical merges as a shipped surface.
 
+### ISS-006: Spec examples pin schema revision 7
+
+| Field      | Value                             |
+| ---------- | --------------------------------- |
+| Status     | Open                              |
+| Severity   | Low                               |
+| Discovered | Bookkeeping pass, 2026-11-29      |
+| Module     | 06-downstream-integration-surface |
+
+**Context:** The KINTEG-015 design spec shows `"schemaRevision": 7` in its
+capability examples, because 015a introduced revision 7. PERF-001 (#319) then
+added `observation_meta` as revision 8, so `main` now reports 8
+(`schema/version.json`: `version` 8, `minReader` 6, `wireVersion` 6). 015b–015d
+add no DDL, so nothing in the design changes.
+
+**Impact:** Tests and docs written for 015c/015d should assert the current
+revision from `schema/version.json`, not a literal 7. The spec's examples can be
+corrected when 015d's docs sweep touches them.
+
 ## Questions
 
 No new product decision is made by the cleanup. The GH-215 and deferred

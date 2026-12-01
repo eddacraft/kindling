@@ -1,10 +1,11 @@
 # Retrieval Performance
 
-| ID   | Owner        | Status | Model           | Reasoning |
-| ---- | ------------ | ------ | --------------- | --------- |
-| PERF | @chrisco-dev | Ready  | claude-opus-5-5 | high      |
+| ID   | Owner        | Status      | Model           | Reasoning |
+| ---- | ------------ | ----------- | --------------- | --------- |
+| PERF | @chrisco-dev | In Progress | claude-opus-5-5 | high      |
 
-**Last reviewed:** 2026-11-23. The investigation behind this module is in
+**Last reviewed:** 2026-11-29. PERF-001 to PERF-003 merged on 2026-11-23 and
+PERF-004 on 2026-11-29; none is released yet. The investigation behind this module is in
 [#316](https://github.com/eddacraft/kindling/issues/316). The full report is a
 comment on that issue. The order and scope were agreed with Josh on 2026-11-23,
 after the query-syntax fix ([#311](https://github.com/eddacraft/kindling/issues/311),
@@ -19,18 +20,26 @@ other request for that project waits behind it in the daemon.
 ## Current truth
 
 - After #306, the score is `0.7 · minmax(BM25 over the whole filtered match set)
-  + 0.3 · recency`. So every filtered match is read and scored, and cost is
-  O(matches).
+  - 0.3 · recency`. So every filtered match is read and scored, and cost is
+    O(matches).
 - The largest single SQLite cost is the join from each FTS match to the wide
   `observations` row. `id`, `ts`, the scope ids and `redacted` sit after
   `content`, behind its overflow pages (experiment 7).
-- A prototype of a narrow metadata table and a 30-day window exists on a local
-  experiment branch. It isn't shippable: both changes sit behind environment
-  toggles, and the migration isn't versioned.
-- The daemon holds one `Mutex<KindlingService>` per project
-  (`crates/kindling-server/src/state.rs`). Handlers take that lock inside async
-  functions, so a slow search blocks every write for that project and one
-  runtime worker thread.
+- Since #319 the candidate join reads the narrow `observation_meta` table
+  (schema revision 8). Results are unchanged; broad searches are 2.1–4.3×
+  faster on the 220k-row corpus.
+- Since #320 the daemon serves reads on pooled read-only connections off the
+  async runtime, alongside one write connection. Append p95 under concurrent
+  broad searches fell about 15×. The advisory follow-ups (WAL retention,
+  silent reader fallback, read-only enforcement test) are listed in #320 and
+  are not work items here.
+- Since #322 a session-scoped search is bounded to the session's rowid span:
+  2.7–7.2× faster with identical results. Repo scope showed no win, so it was
+  left unchanged.
+- Since #323 a search whose last 30 days hold at least
+  `max(1,000, max_results)` in-scope matches ranks only that window. This is
+  the one documented relaxation of the #306 ranking contract; below the
+  threshold results are exact.
 
 ## In Scope
 
@@ -81,7 +90,8 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-001: Narrow metadata table for the candidate join
 
-- **Status:** Ready
+- **Status:** Merged — [#319](https://github.com/eddacraft/kindling/pull/319)
+  (`521cdeb`, 2026-11-23); not yet released.
 - **Intent:** Make broad searches 2–4× faster without changing any result.
 - **Expected Outcome:** The provider's observation candidate join reads a narrow
   per-observation metadata table instead of the wide `observations` row. The
@@ -107,7 +117,8 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-002: Concurrent reads and writes in the daemon
 
-- **Status:** Ready
+- **Status:** Merged — [#320](https://github.com/eddacraft/kindling/pull/320)
+  (`7488556`, 2026-11-23); not yet released.
 - **Intent:** Stop a slow search from blocking capture and other requests for
   the same project.
 - **Expected Outcome:**
@@ -135,7 +146,9 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-003: Filter by scope before scoring the full match set
 
-- **Status:** Ready
+- **Status:** Merged — [#322](https://github.com/eddacraft/kindling/pull/322)
+  (`d70a18d`, 2026-11-23); not yet released. Session scope only; repo scope
+  missed the 1.5× gate and was left unchanged.
 - **Intent:** Make a scoped search pay for matches in its own scope, not for
   matches across the whole store.
 - **Expected Outcome:**
@@ -157,7 +170,8 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-004: Search the last 30 days first, only for large match sets
 
-- **Status:** Ready
+- **Status:** Merged — [#323](https://github.com/eddacraft/kindling/pull/323)
+  (`3a3de49`, 2026-11-29); not yet released.
 - **Intent:** Bound the cost of the most expensive queries while keeping
   today's exact results for everything else.
 - **Expected Outcome:**
