@@ -4,7 +4,7 @@
 | ------ | ------ | ----------- |
 | KINTEG | @aneki | In Progress |
 
-**Last reviewed:** 2026-11-19.
+**Last reviewed:** 2026-11-29.
 
 ## Purpose
 
@@ -169,7 +169,9 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   spec's open questions 1–2, resolved by anvil on 2026-11-19
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** high
-- **Status:** Ready
+- **Status:** Merged — [#297](https://github.com/eddacraft/kindling/pull/297)
+  (`ebf8b55`, 2026-11-20); not yet released. The release freeze up to the
+  015d merge is in effect.
 
 ### KINTEG-015b: Keyed durable write path, durability barrier, forget tombstone and export/import
 
@@ -214,10 +216,12 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   `cargo clippy --all-targets --all-features -- -D warnings` and
   `python3 scripts/check-release-docs.py` also pass.
 
-- **Dependencies:** KINTEG-015a
+- **Dependencies:** KINTEG-015a (merged, #297)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Draft
+- **Status:** Ready
+- **Note:** `main` stamps schema revision 8 since #319, not the 7 shown in the
+  spec's examples. See [ISS-006](../issues.md#iss-006-spec-examples-pin-schema-revision-7).
 
 ### KINTEG-015c: Daemon append and lookup routes, concurrency and client recovery
 

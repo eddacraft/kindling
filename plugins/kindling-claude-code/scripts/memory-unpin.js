@@ -6,8 +6,8 @@ const db = dbPath(cwd);
 const pinId = process.argv[2] || '';
 
 if (!pinId) {
-  console.log('Usage: /memory unpin <id>');
-  console.log('Get pin IDs from /memory pins');
+  console.log('Usage: /kindling:memory-unpin <id>');
+  console.log('Get pin IDs from /kindling:memory-pins');
   process.exit(0);
 }
 
@@ -18,7 +18,7 @@ const matches = (pins || []).filter((p) => String(p.id).startsWith(pinId));
 
 if (matches.length === 0) {
   console.log('Pin not found: ' + pinId);
-  console.log('Use /memory pins to see all pin IDs.');
+  console.log('Use /kindling:memory-pins to see all pin IDs.');
   process.exit(0);
 }
 

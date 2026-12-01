@@ -91,6 +91,7 @@ pub fn run_export(args: ExportArgs, via_daemon: bool) -> CliResult {
         limit: None,
         metadata: Some(metadata),
         exported_at: timestamp,
+        omit_generic_events: false,
     })?;
     let stats = bundle.stats()?;
 

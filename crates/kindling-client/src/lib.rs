@@ -37,6 +37,28 @@
 //! disagreement. See [`Spawner`] and the `config` notes for the `cargo publish`
 //! copy-step caveat.
 //!
+//! # Timeouts
+//!
+//! Every call is bounded in two stages:
+//!
+//! - [`ClientConfig::connect_timeout`] (default 1 s) covers reaching the daemon,
+//!   including an auto-spawn.
+//! - The request timeout ([`Client::with_request_timeout`], default
+//!   [`DEFAULT_REQUEST_TIMEOUT`], 30 s) covers the HTTP exchange once
+//!   connected: sending the request and reading the whole response.
+//!
+//! So a call returns within `connect_timeout + request_timeout`. A daemon that
+//! accepts the connection but never answers yields [`ClientError::Http`], which
+//! `SpooledClient` (feature `spool`) treats as a connectivity failure and
+//! spools. Hot-path callers should set a tighter budget; the Claude Code hooks
+//! use 3 s.
+//!
+//! A short budget can give up before the daemon finishes. Under SQLite lock
+//! contention the daemon may wait up to its 5 s busy timeout, so a 3 s client
+//! budget can time out while the write still commits afterwards. Callers that
+//! need confirmation that a write landed should use a longer budget or
+//! `SpooledClient`, whose replay is deduplicated by id.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -74,6 +96,8 @@ pub use config::{
 pub use error::ClientError;
 #[cfg(feature = "spool")]
 pub use spool::{SpoolConfig, SpoolError, SpoolStatus, SpooledClient};
+
+use std::time::Duration;
 
 use hyper::StatusCode;
 use serde::de::DeserializeOwned;
@@ -117,6 +141,16 @@ pub struct AppendResult {
     /// Redaction evidence for the request's incoming content (KINTEG-006).
     pub redaction: RedactionEvidence,
 }
+
+/// Default per-request timeout for [`Client`]: 30 seconds.
+///
+/// It bounds the HTTP exchange after the connection is made (see
+/// [Timeouts](crate#timeouts)). It is a backstop against a stalled daemon, not a
+/// latency budget: it is six times the daemon's 5 s SQLite busy timeout, and
+/// leaves room for a slow first open of a project database (migrations) or a
+/// large retrieval. Callers on a latency-sensitive path should set their own
+/// budget with [`Client::with_request_timeout`].
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Header carrying the project root string for per-project DB routing. Mirrors
 /// `kindling_server::PROJECT_HEADER`.
@@ -182,22 +216,55 @@ struct ContextBody {
 #[derive(Debug, Clone)]
 pub struct Client {
     config: ClientConfig,
+    request_timeout: Duration,
 }
 
 impl Client {
     /// Build a client from the default [`ClientConfig`]: socket at
     /// `~/.kindling/kindling.sock`, project root from the current directory,
-    /// the compiled schema version, a 1s connect budget, and the real binary
-    /// spawner.
+    /// the compiled schema version, a 1s connect budget, the real binary
+    /// spawner, and the [`DEFAULT_REQUEST_TIMEOUT`].
     pub fn new() -> Result<Self, ClientError> {
-        Ok(Self {
-            config: ClientConfig::defaults()?,
-        })
+        Ok(Self::with_config(ClientConfig::defaults()?))
     }
 
-    /// Build a client from an explicit [`ClientConfig`].
+    /// Build a client from an explicit [`ClientConfig`], with the
+    /// [`DEFAULT_REQUEST_TIMEOUT`].
     pub fn with_config(config: ClientConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+
+    /// Set the per-request timeout: the longest one call may spend on the HTTP
+    /// exchange after connecting (sending the request and reading the whole
+    /// response). Connecting and auto-spawning are bounded separately by
+    /// [`ClientConfig::connect_timeout`].
+    ///
+    /// On expiry the call returns [`ClientError::Http`]. The request may already
+    /// have reached the daemon, so a timed-out write can still be applied; an
+    /// append retried with the same observation id is deduplicated.
+    ///
+    /// ```
+    /// # fn run() -> Result<(), kindling_client::ClientError> {
+    /// use std::time::Duration;
+    ///
+    /// let client = kindling_client::Client::new()?
+    ///     .with_request_timeout(Duration::from_secs(3));
+    /// assert_eq!(client.request_timeout(), Duration::from_secs(3));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// The per-request timeout (see [`with_request_timeout`](Self::with_request_timeout)).
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// The configuration this client was built with.
@@ -268,7 +335,7 @@ impl Client {
     /// `session_id`, or `None` when none is open.
     ///
     /// Each Claude Code hook is a fresh process holding only the session id, so
-    /// the Stop hook resolves the capsule it must close through this endpoint
+    /// the SessionEnd hook resolves the capsule it must close through this endpoint
     /// rather than tracking it in-process.
     pub async fn get_open_capsule(&self, session_id: &str) -> Result<Option<Capsule>, ClientError> {
         let path = format!("/v1/capsules/open?sessionId={}", percent_encode(session_id));
@@ -505,6 +572,7 @@ impl Client {
         };
         transport::request(
             &self.config,
+            self.request_timeout,
             transport::OutgoingRequest {
                 method,
                 path,

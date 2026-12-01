@@ -112,6 +112,7 @@ fn export_bundle_json_matches_ts_shape() {
             limit: None,
             metadata: None,
             exported_at: 1_700_000_000_000,
+            omit_generic_events: false,
         })
         .unwrap();
 
@@ -152,6 +153,7 @@ fn export_with_metadata_places_it_after_dataset() {
             limit: None,
             metadata: Some(metadata),
             exported_at: 42,
+            omit_generic_events: false,
         })
         .unwrap();
 
@@ -176,6 +178,7 @@ fn bundle_round_trips_through_from_json() {
             limit: None,
             metadata: None,
             exported_at: 7,
+            omit_generic_events: false,
         })
         .unwrap();
 

@@ -175,6 +175,176 @@ fn hook_subcommand_malformed_stdin_exits_zero_and_logs() {
     );
 }
 
+/// A known field with an unexpected type costs only that field, not the event:
+/// the prompt is still captured, the hook exits 0, and stderr names the
+/// ignored field. `null` reads as absent, so it is captured without a warning.
+#[test]
+fn hook_subcommand_wrong_typed_field_still_captures() {
+    let daemon = Daemon::start();
+
+    let wrong_type = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "hello",
+        "tool_error": { "message": VALUE_MARKER },
+    })
+    .to_string();
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &wrong_type);
+    assert!(out.status.success(), "hook should exit 0");
+    assert!(
+        out.stdout.is_empty(),
+        "nothing on the hook protocol channel"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[kindling] UserPromptSubmit warning:") && stderr.contains("tool_error"),
+        "expected a warning naming the ignored field, got {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("error:"),
+        "no error expected, got {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(VALUE_MARKER),
+        "the warning names fields, never their values: {stderr:?}"
+    );
+
+    let null_cwd =
+        json!({ "session_id": SESSION, "cwd": null, "prompt": "hello again" }).to_string();
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &null_cwd);
+    assert!(out.status.success(), "hook should exit 0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.is_empty(),
+        "null cwd is absent, not ignored: {stderr:?}"
+    );
+
+    // The wrong-typed payload routes to `REPO_ROOT`. With `cwd` absent the
+    // hook falls back to its process cwd (inherited from this test) and
+    // routes to that directory's project instead.
+    let fallback_cwd = std::env::current_dir().unwrap();
+    let fallback_root = kindling::hook::project_root(&fallback_cwd.to_string_lossy());
+    for (root, content) in [
+        (REPO_ROOT, "hello"),
+        (fallback_root.as_str(), "hello again"),
+    ] {
+        let path = project_db_path(&daemon.kindling_home, root);
+        let obs = SqliteKindlingStore::open(&path)
+            .expect("open project db")
+            .query_observations(None, None, None, 50)
+            .expect("query observations");
+        assert_eq!(obs.len(), 1, "one observation in the {root} project");
+        assert_eq!(obs[0].kind, ObservationKind::Message);
+        assert_eq!(obs[0].content, content);
+        assert_eq!(obs[0].scope_ids.session_id.as_deref(), Some(SESSION));
+    }
+}
+
+/// A distinctive payload value that must never be echoed to stderr.
+const VALUE_MARKER: &str = "LEAKPROBE-7f3a";
+
+/// Stdin that is a JSON array, not an object, is rejected on the live hook
+/// path: exit 0, nothing on stdout, nothing stored, and the parse error on
+/// stderr.
+#[test]
+fn hook_subcommand_array_stdin_is_rejected() {
+    let daemon = Daemon::start();
+    let array = json!([SESSION, REPO_ROOT, "Read"]).to_string();
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &array);
+    assert!(out.status.success(), "array stdin must still exit 0");
+    assert!(
+        out.stdout.is_empty(),
+        "nothing on the hook protocol channel"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[kindling] UserPromptSubmit error: failed to parse stdin:"),
+        "expected the parse error on stderr, got {stderr:?}"
+    );
+    let path = project_db_path(&daemon.kindling_home, REPO_ROOT);
+    let stored = if path.exists() {
+        SqliteKindlingStore::open(&path)
+            .expect("open project db")
+            .query_observations(None, None, None, 50)
+            .expect("query observations")
+            .len()
+    } else {
+        0
+    };
+    assert_eq!(stored, 0, "array stdin must store nothing");
+}
+
+/// Trailing input after the JSON object is rejected on the live hook path:
+/// exit 0, nothing on stdout, nothing stored, and the parse error on stderr.
+#[test]
+fn hook_subcommand_trailing_input_is_rejected() {
+    let daemon = Daemon::start();
+    let payload = format!(
+        "{} x",
+        json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "hello" })
+    );
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &payload);
+    assert!(out.status.success(), "trailing input must still exit 0");
+    assert!(
+        out.stdout.is_empty(),
+        "nothing on the hook protocol channel"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[kindling] UserPromptSubmit error: failed to parse stdin:"),
+        "expected the parse error on stderr, got {stderr:?}"
+    );
+    let path = project_db_path(&daemon.kindling_home, REPO_ROOT);
+    let stored = if path.exists() {
+        SqliteKindlingStore::open(&path)
+            .expect("open project db")
+            .query_observations(None, None, None, 50)
+            .expect("query observations")
+            .len()
+    } else {
+        0
+    };
+    assert_eq!(stored, 0, "trailing input must store nothing");
+}
+
+/// A value under a key the hook does not know is skipped unread, as the old
+/// derived parser did, so content `serde_json::Value` cannot hold (a lone
+/// surrogate, invalid UTF-8, an out-of-range number, very deep nesting) does
+/// not cost the event.
+#[test]
+fn hook_subcommand_skips_unrepresentable_unknown_values() {
+    let daemon = Daemon::start();
+    let mut invalid_utf8 = br#""h_i""#.to_vec();
+    invalid_utf8[2] = 0xFF;
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("lone surrogate", br#""\ud800""#.to_vec()),
+        ("invalid UTF-8", invalid_utf8),
+        ("out-of-range number", b"1e999".to_vec()),
+        ("nesting 200 deep", deep.into_bytes()),
+    ];
+    for (i, (case, unknown)) in cases.iter().enumerate() {
+        let mut payload =
+            format!(r#"{{"session_id":"{SESSION}","cwd":"{REPO_ROOT}","prompt":"case-{i}","zzz":"#)
+                .into_bytes();
+        payload.extend_from_slice(unknown);
+        payload.push(b'}');
+        let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &payload);
+        assert!(out.status.success(), "{case}: hook should exit 0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.is_empty(), "{case}: unexpected stderr {stderr:?}");
+    }
+
+    let path = project_db_path(&daemon.kindling_home, REPO_ROOT);
+    let mut stored: Vec<String> = SqliteKindlingStore::open(&path)
+        .expect("open project db")
+        .query_observations(None, None, None, 50)
+        .expect("query observations")
+        .into_iter()
+        .map(|obs| obs.content)
+        .collect();
+    stored.sort();
+    assert_eq!(stored, ["case-0", "case-1", "case-2", "case-3"]);
+}
+
 /// Non-UTF-8 `argv[2]` must not panic in `std::env::args()` before the hook
 /// always-zero handler. Unix-only: Windows `OsString` is WTF-8 and this
 /// byte sequence is not a representable process argument there.
@@ -467,7 +637,12 @@ impl Daemon {
 
     /// Run `bin` with `args` and `stdin_json` piped in, with the hook env
     /// (socket override + pinned repo root + TZ) set. Returns the full output.
-    fn run_umbrella(&self, bin: &str, args: &[&str], stdin_json: &str) -> std::process::Output {
+    fn run_umbrella(
+        &self,
+        bin: &str,
+        args: &[&str],
+        stdin_json: impl AsRef<[u8]>,
+    ) -> std::process::Output {
         use std::io::Write;
         let mut child = Command::new(bin)
             .args(args)
@@ -483,7 +658,7 @@ impl Daemon {
         if let Some(mut stdin) = child.stdin.take() {
             // A hook type that returns early (e.g. an unknown type) may exit
             // before reading stdin; a broken pipe here is not a test failure.
-            let _ = stdin.write_all(stdin_json.as_bytes());
+            let _ = stdin.write_all(stdin_json.as_ref());
         }
         wait_with_output_timeout(&mut child, HOOK_TIMEOUT).unwrap_or_else(|| {
             panic!("umbrella hook {bin} {args:?} timed out after {HOOK_TIMEOUT:?}")

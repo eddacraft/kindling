@@ -5,7 +5,7 @@
 //! FTS index sync happens automatically via the triggers defined in the
 //! schema contract; no method here touches the FTS tables directly.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value as SqlValue;
@@ -34,6 +34,9 @@ pub const DEFAULT_SNIPPET_MAX_CHARS: usize = 200;
 /// SQLite-based kindling store.
 pub struct SqliteKindlingStore {
     conn: Connection,
+    /// Where `conn` was opened from, so a keyed COMMIT-step error can reopen
+    /// in place. `None` for in-memory and caller-supplied connections.
+    reopen: Option<(PathBuf, StoreOptions)>,
 }
 
 impl SqliteKindlingStore {
@@ -46,6 +49,7 @@ impl SqliteKindlingStore {
     pub fn open_with_options(path: &Path, options: &StoreOptions) -> StoreResult<Self> {
         Ok(Self {
             conn: open_database(path, options)?,
+            reopen: Some((path.to_path_buf(), options.clone())),
         })
     }
 
@@ -53,12 +57,51 @@ impl SqliteKindlingStore {
     pub fn open_in_memory() -> StoreResult<Self> {
         Ok(Self {
             conn: open_in_memory()?,
+            reopen: None,
         })
     }
 
     /// Wrap an already-configured connection (advanced use).
     pub fn from_connection(conn: Connection) -> Self {
-        Self { conn }
+        Self { conn, reopen: None }
+    }
+
+    /// Wrap an already-configured connection opened from `path`, so
+    /// [`Self::reopen_in_place`] can replace it (tests that install SQLite
+    /// hooks on the connection first).
+    #[doc(hidden)]
+    pub fn from_connection_at(conn: Connection, path: &Path, options: &StoreOptions) -> Self {
+        Self {
+            conn,
+            reopen: Some((path.to_path_buf(), options.clone())),
+        }
+    }
+
+    /// Replace the connection with a freshly opened and configured one on the
+    /// same file. Used after a keyed COMMIT-step error, so no later request
+    /// runs on a connection whose state the failure may have left unknown.
+    /// On error the old connection is kept.
+    #[doc(hidden)]
+    pub fn reopen_in_place(&mut self) -> StoreResult<()> {
+        let Some((path, options)) = &self.reopen else {
+            return Err(StoreError::Io(std::io::Error::other(
+                "this store has no file path to reopen",
+            )));
+        };
+        self.conn = open_database(path, options)?;
+        Ok(())
+    }
+
+    /// Whether the connection is read-only.
+    #[doc(hidden)]
+    pub fn is_readonly(&self) -> bool {
+        self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(true)
+    }
+
+    /// The file this store was opened from, when known.
+    #[doc(hidden)]
+    pub fn db_path(&self) -> Option<&Path> {
+        self.reopen.as_ref().map(|(path, _)| path.as_path())
     }
 
     /// Borrow the underlying connection (e.g. for the retrieval provider).
@@ -302,13 +345,25 @@ impl SqliteKindlingStore {
 
     /// Redact an observation: replace content with `[redacted]` and set the
     /// redacted flag. The FTS update trigger drops it from the index.
+    ///
+    /// Redacting an already-redacted observation is a no-op that succeeds; it
+    /// does not touch the row, so no trigger fires. Only an id that matches no
+    /// observation is an error ([`StoreError::ObservationNotFound`]).
     pub fn redact_observation(&self, observation_id: &str) -> StoreResult<()> {
         let changes = self.conn.execute(
-            "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = ?1",
+            "UPDATE observations SET content = '[redacted]', redacted = 1
+              WHERE id = ?1 AND redacted = 0",
             [observation_id],
         )?;
         if changes == 0 {
-            return Err(StoreError::ObservationNotFound(observation_id.to_string()));
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE id = ?1)",
+                [observation_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::ObservationNotFound(observation_id.to_string()));
+            }
         }
         Ok(())
     }
@@ -415,6 +470,35 @@ impl SqliteKindlingStore {
             push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
         }
         sql.push_str(" ORDER BY s.created_at DESC LIMIT 1");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_row(params_from_iter(params), RawSummary::from_row)
+            .optional()?
+            .map(RawSummary::into_summary)
+            .transpose()
+    }
+
+    /// Summary of the most recently summarized **closed** capsule in `scope`:
+    /// the retrieval contract's "current summary" tier.
+    ///
+    /// Each scope dimension that is set filters the capsule's denormalized
+    /// scope column, as pins and provider candidates are filtered; an empty
+    /// scope matches every capsule. Open capsules are skipped. The newest
+    /// `created_at` wins, and equal timestamps break on the larger summary
+    /// `id`, so the choice never depends on insertion order.
+    pub fn latest_closed_summary_for_scope(
+        &self,
+        scope: &ScopeIds,
+    ) -> StoreResult<Option<Summary>> {
+        let mut sql = String::from(
+            "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
+             FROM summaries s
+             JOIN capsules c ON s.capsule_id = c.id
+             WHERE c.status = 'closed'",
+        );
+        let mut params: Vec<SqlValue> = Vec::new();
+        push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
+        sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
 
         let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_row(params_from_iter(params), RawSummary::from_row)

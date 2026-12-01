@@ -27,7 +27,7 @@ pub const MAX_WIRE_VERSION: u32 = EXPECTED_SCHEMA_VERSION;
 pub const KNOWN_SCHEMA_REVISION: u32 = parse_schema_revision(SCHEMA_VERSION_JSON);
 
 const _: () = assert!(EXPECTED_SCHEMA_VERSION == 6);
-const _: () = assert!(KNOWN_SCHEMA_REVISION == 8);
+const _: () = assert!(KNOWN_SCHEMA_REVISION == 9);
 
 const SCHEMA_VERSION_JSON: &str = include_str!("../schema/version.json");
 
@@ -270,7 +270,8 @@ pub struct ClientConfig {
     /// `/v1/health`. Defaults to [`EXPECTED_SCHEMA_VERSION`].
     pub expected_schema_version: u32,
     /// Total budget for the auto-spawn connect poll (connect + spawn + retry).
-    /// Defaults to 1 second.
+    /// Defaults to 1 second. The exchange after connecting is bounded
+    /// separately by [`Client::with_request_timeout`](crate::Client::with_request_timeout).
     pub connect_timeout: Duration,
     /// Interval between socket-connect attempts while polling for the daemon.
     /// Defaults to 10ms.
@@ -405,10 +406,10 @@ mod tests {
     }
 
     #[test]
-    fn expected_schema_version_parses_to_six_and_revision_to_eight() {
+    fn expected_schema_version_parses_to_six_and_revision_to_nine() {
         assert_eq!(EXPECTED_SCHEMA_VERSION, 6);
         assert_eq!(MAX_WIRE_VERSION, 6);
-        assert_eq!(KNOWN_SCHEMA_REVISION, 8);
+        assert_eq!(KNOWN_SCHEMA_REVISION, 9);
     }
 
     #[test]

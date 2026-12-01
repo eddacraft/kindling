@@ -107,10 +107,11 @@ pub fn map_user_prompt(hook: &HookInput, user_content: &str) -> ObservationInput
 
 /// Map a SubagentStop event to a `node_end` observation. Ports
 /// `mapSubagentStopEvent` + `formatSubagentContent` +
-/// `extractSubagentProvenance`.
+/// `extractSubagentProvenance`, reading the subagent's final text through
+/// [`HookInput::subagent_output`] and recording Claude Code's `agent_id`.
 pub fn map_subagent_stop(hook: &HookInput) -> ObservationInput {
     let agent_type = hook.agent_type.as_deref().map(sanitize_field);
-    let agent_output = hook.output.as_deref();
+    let agent_output = hook.subagent_output();
 
     // formatSubagentContent: `Subagent: <type||'unknown'>` then, if output,
     // `Output:\n<filtered(5000)>`, joined by "\n\n".
@@ -124,47 +125,24 @@ pub fn map_subagent_stop(hook: &HookInput) -> ObservationInput {
     }
     let content = parts.join("\n\n");
 
-    // extractSubagentProvenance.
+    // extractSubagentProvenance. Absent `agentType`/`agentId` keys are
+    // omitted, never serialized as null.
     let mut provenance = Map::new();
-    provenance.insert(
-        "agentType".to_string(),
-        match agent_type {
-            Some(t) => Value::String(t),
-            // JS `event.agentType` would be `undefined` → JSON.stringify drops
-            // the key. We omit it too (never serialize null).
-            None => return finish_subagent(content, provenance, hook),
-        },
-    );
-    provenance.insert("hasOutput".to_string(), Value::Bool(agent_output.is_some()));
-    provenance.insert(
-        "outputLength".to_string(),
-        Value::from(agent_output.map(utf16_len).unwrap_or(0) as u64),
-    );
-
-    ObservationInput {
-        id: None,
-        kind: ObservationKind::NodeEnd,
-        content,
-        provenance: Some(provenance),
-        ts: None,
-        scope_ids: capture_scope(hook),
-        redacted: None,
+    if let Some(agent_type) = agent_type {
+        provenance.insert("agentType".to_string(), Value::String(agent_type));
     }
-}
-
-/// Finish a subagent observation when `agentType` is absent (key omitted) but
-/// the remaining provenance keys still apply.
-fn finish_subagent(
-    content: String,
-    mut provenance: Map<String, Value>,
-    hook: &HookInput,
-) -> ObservationInput {
-    let agent_output = hook.output.as_deref();
+    if let Some(agent_id) = hook.agent_id.as_deref() {
+        provenance.insert(
+            "agentId".to_string(),
+            Value::String(sanitize_field(agent_id)),
+        );
+    }
     provenance.insert("hasOutput".to_string(), Value::Bool(agent_output.is_some()));
     provenance.insert(
         "outputLength".to_string(),
         Value::from(agent_output.map(utf16_len).unwrap_or(0) as u64),
     );
+
     ObservationInput {
         id: None,
         kind: ObservationKind::NodeEnd,
@@ -772,5 +750,137 @@ mod tests {
             );
             assert_eq!(obs.provenance.unwrap()["hasError"], json!(true));
         }
+    }
+
+    /// A SubagentStop payload in Claude Code's documented shape.
+    fn subagent_stop(message: &str) -> HookInput {
+        serde_json::from_value(json!({
+            "session_id": "s1",
+            "cwd": "/repo",
+            "hook_event_name": "SubagentStop",
+            "stop_hook_active": false,
+            "agent_id": "a1b2c3",
+            "agent_type": "Explore",
+            "agent_transcript_path": "/tmp/agent-a1b2c3.jsonl",
+            "last_assistant_message": message,
+        }))
+        .expect("documented SubagentStop payload deserializes")
+    }
+
+    #[test]
+    fn subagent_last_assistant_message_is_captured_with_agent_id() {
+        let obs = map_subagent_stop(&subagent_stop("Found the bug in parser.rs"));
+        assert_eq!(obs.kind, ObservationKind::NodeEnd);
+        assert_eq!(
+            obs.content,
+            "Subagent: Explore\n\nOutput:\nFound the bug in parser.rs"
+        );
+        assert_eq!(
+            Value::Object(obs.provenance.unwrap()),
+            json!({
+                "agentType": "Explore",
+                "agentId": "a1b2c3",
+                "hasOutput": true,
+                "outputLength": 26
+            })
+        );
+    }
+
+    #[test]
+    fn subagent_last_assistant_message_wins_over_legacy_output() {
+        let hook = HookInput {
+            output: Some("legacy text".to_string()),
+            ..subagent_stop("current text")
+        };
+        let obs = map_subagent_stop(&hook);
+        assert!(
+            obs.content.ends_with("Output:\ncurrent text"),
+            "{}",
+            obs.content
+        );
+        assert!(!obs.content.contains("legacy text"));
+        assert_eq!(obs.provenance.unwrap()["outputLength"], json!(12));
+    }
+
+    #[test]
+    fn subagent_payload_with_both_keys_still_deserializes() {
+        let hook: HookInput = serde_json::from_value(json!({
+            "agent_type": "Explore",
+            "output": "legacy text",
+            "last_assistant_message": "current text",
+        }))
+        .expect("both keys deserialize");
+        assert_eq!(hook.subagent_output(), Some("current text"));
+    }
+
+    #[test]
+    fn subagent_empty_last_assistant_message_falls_back_to_output() {
+        let hook = HookInput {
+            output: Some("legacy text".to_string()),
+            ..subagent_stop("  \n")
+        };
+        let obs = map_subagent_stop(&hook);
+        assert_eq!(obs.content, "Subagent: Explore\n\nOutput:\nlegacy text");
+        assert_eq!(obs.provenance.unwrap()["outputLength"], json!(11));
+    }
+
+    #[test]
+    fn subagent_empty_messages_record_no_output() {
+        let hook = HookInput {
+            output: Some(" ".to_string()),
+            ..subagent_stop("")
+        };
+        let obs = map_subagent_stop(&hook);
+        assert_eq!(obs.content, "Subagent: Explore");
+        let provenance = obs.provenance.unwrap();
+        assert_eq!(provenance["hasOutput"], json!(false));
+        assert_eq!(provenance["outputLength"], json!(0));
+    }
+
+    #[test]
+    fn subagent_last_assistant_message_is_masked_and_capped() {
+        let message = format!("Saw api_key=abcdef123456789\n{}", "x".repeat(6_000));
+        let obs = map_subagent_stop(&subagent_stop(&message));
+        assert!(
+            !obs.content.contains("abcdef123456789"),
+            "secret kept in subagent output"
+        );
+        assert!(
+            obs.content.contains("[Truncated "),
+            "subagent output not capped"
+        );
+        // Provenance reports the original length, as it does for `output`.
+        assert_eq!(
+            obs.provenance.unwrap()["outputLength"],
+            json!(utf16_len(&message) as u64)
+        );
+    }
+
+    #[test]
+    fn subagent_agent_id_is_sanitized() {
+        let hook = HookInput {
+            agent_id: Some("api_key=abcdef123456789".to_string()),
+            ..subagent_stop("done")
+        };
+        let obs = map_subagent_stop(&hook);
+        let agent_id = obs.provenance.unwrap()["agentId"].clone();
+        assert!(
+            !agent_id.as_str().unwrap().contains("abcdef123456789"),
+            "agentId kept a secret: {agent_id}"
+        );
+    }
+
+    #[test]
+    fn subagent_without_type_keeps_agent_id_and_message() {
+        let hook = HookInput {
+            agent_type: None,
+            ..subagent_stop("done")
+        };
+        let obs = map_subagent_stop(&hook);
+        assert_eq!(obs.content, "Subagent: unknown\n\nOutput:\ndone");
+        assert_eq!(
+            Value::Object(obs.provenance.unwrap()),
+            json!({ "agentId": "a1b2c3", "hasOutput": true, "outputLength": 4 })
+        );
     }
 }

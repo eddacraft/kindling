@@ -11,6 +11,11 @@
 //! The HTTP/1 exchange itself ([`send_http`]) is transport-agnostic: it wraps
 //! any tokio `AsyncRead + AsyncWrite` in [`TokioIo`], so the UDS and TCP paths
 //! share it verbatim. The transport is selected per [`ClientConfig::transport`].
+//!
+//! Once connected, the whole exchange (handshake, request, response body) is
+//! bounded by the client's request timeout, so a daemon that accepts the
+//! connection and then stalls fails the call instead of hanging it. A call
+//! therefore takes at most `connect_timeout + request_timeout`.
 
 use std::future::Future;
 use std::io;
@@ -48,9 +53,11 @@ pub(crate) struct OutgoingRequest<'a> {
 }
 
 /// Connect to the daemon (spawning + polling per `cfg` if necessary) over the
-/// configured transport, then send one request and collect the response.
+/// configured transport, then send one request and collect the response within
+/// `request_timeout`.
 pub(crate) async fn request(
     cfg: &ClientConfig,
+    request_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, ClientError> {
     // Reject permanently invalid local headers before connect/spawn so a
@@ -68,7 +75,7 @@ pub(crate) async fn request(
             )
             .await?;
             // UDS authenticates by filesystem permissions; no bearer token.
-            send_http(stream, req, None).await
+            send_http(stream, req, None, request_timeout).await
         }
         Transport::Tcp => {
             let stream = ensure_connected_tcp(
@@ -88,7 +95,7 @@ pub(crate) async fn request(
             let token = std::fs::read_to_string(token_path_for(&cfg.port_path))
                 .ok()
                 .map(|s| s.trim().to_string());
-            send_http(stream, req, token.as_deref()).await
+            send_http(stream, req, token.as_deref(), request_timeout).await
         }
     }
 }
@@ -117,8 +124,37 @@ fn validate_outgoing(req: &OutgoingRequest<'_>) -> Result<(), ClientError> {
 }
 
 /// Send one HTTP/1 request over an established byte stream and collect the
-/// response. Transport-agnostic: works over any `AsyncRead + AsyncWrite`.
+/// response, failing with [`ClientError::Http`] if the exchange does not finish
+/// within `request_timeout`. Transport-agnostic: works over any
+/// `AsyncRead + AsyncWrite`.
+///
+/// The timeout maps to `Http`, not `Unavailable`: the daemon was reached and the
+/// request may already have been sent (and even committed), so this is a
+/// mid-exchange transport failure. Both variants are connectivity failures for
+/// the spool.
 async fn send_http<S>(
+    stream: S,
+    req: OutgoingRequest<'_>,
+    auth_token: Option<&str>,
+    request_timeout: Duration,
+) -> Result<RawResponse, ClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (method, path) = (req.method, req.path);
+    // Dropping the exchange on timeout drops its connection guard, which aborts
+    // the connection task and closes the socket.
+    tokio::time::timeout(request_timeout, exchange(stream, req, auth_token))
+        .await
+        .unwrap_or_else(|_| {
+            Err(ClientError::Http(format!(
+                "{method} {path} timed out after {request_timeout:?} waiting for the daemon"
+            )))
+        })
+}
+
+/// The unbounded HTTP/1 exchange behind [`send_http`].
+async fn exchange<S>(
     stream: S,
     req: OutgoingRequest<'_>,
     auth_token: Option<&str>,
@@ -139,9 +175,10 @@ where
         .map_err(|e| ClientError::Http(format!("handshake failed: {e}")))?;
 
     // Drive the connection in the background for the lifetime of this request.
-    let conn_task = tokio::spawn(async move {
+    // The guard aborts it on every exit path, including a timeout or an error.
+    let _conn_task = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
-    });
+    }));
 
     let mut builder = Request::builder()
         .method(method)
@@ -172,8 +209,16 @@ where
         .map_err(|e| ClientError::Http(format!("reading body: {e}")))?
         .to_bytes();
 
-    conn_task.abort();
     Ok(RawResponse { status, body })
+}
+
+/// Aborts the wrapped task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Ensure the daemon is reachable over UDS, auto-spawning once if needed.
