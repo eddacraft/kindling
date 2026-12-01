@@ -106,6 +106,44 @@ at each release; older distribution approaches may now be superseded.
   only visible result rows are rendered. Scroll bounds use ratatui's rendered
   line count (the `unstable-rendered-line-info` feature) and are refreshed on
   resize. JSON output is rejected before opening the database.
+- **Daemon recovery of abandoned session capsules (#358).** Nothing closed a
+  Claude Code session capsule whose session ended without `SessionEnd`. The
+  daemon now closes an open `session` capsule once its last activity is older
+  than the threshold (24 h, or `KINDLING_ABANDONED_CAPSULE_HOURS` in whole
+  hours; an invalid value logs one stderr line and uses 24). Last activity is
+  the newest of `opened_at`, the newest observation with the capsule's
+  `session_id` (one seek on `idx_obs_session_ts`) and the newest observation
+  attached to the capsule (a seek on the `capsule_observations` primary key),
+  so capsules without a session id are covered too. Idle time is the only
+  rule; a new session never closes another. No schema change.
+  - **Store:** `abandoned_session_capsules(cutoff, limit)`,
+    `open_session_capsule_last_activity(id)` and
+    `recent_observations_for_context(scope, limit)` (additive;
+    `query_observations` is unchanged).
+  - **Service** (`kindling-service/src/recovery.rs`):
+    `recover_abandoned_capsules_at`, and its halves
+    `abandoned_session_capsules_at` and `recover_abandoned_capsule_at`. Each
+    capsule is closed in its own transaction that re-checks it is still open
+    and idle, appends a `message` observation scoped like the capsule with
+    provenance `{"sourceEvent":"recovery-close","evidence":"inferred",
+    "lastActivityAt":…,"idleThresholdHours":…}`, attaches it, and closes the
+    capsule at the recovery time with no summary. A pass with nothing to close
+    writes nothing. `RECOVERY_CLOSE_SOURCE_EVENT` is exported, and
+    `session_start_context` skips observations carrying it.
+  - **Daemon:** the request that first opens a project runs one pass after the
+    registry lock is released. `serve` also spawns a task that runs a pass over
+    every open project each `RECOVERY_PERIOD` (1 h) and is aborted when `serve`
+    returns. That task runs on the blocking pool without a `RequestGuard`, so
+    it never touches the idle-shutdown clock: with the default 30-minute idle
+    timeout the first-open pass does most of the work, and a daemon with a
+    longer timeout still shuts down. A pass closes at most 500 capsules, oldest
+    first, and takes the writer lock per capsule rather than for the whole
+    pass, so hook writes interleave with it. The threshold is read from the
+    environment into a private `AppState` field because `ServerConfig` is not
+    `#[non_exhaustive]`. `kindling-runtime`'s in-process daemon gets the same
+    behaviour; embedded CLI paths do not sweep.
+  - The recovery note is an FTS-indexed `message`, so a search for words in it
+    can match it. That is intended: it explains the close.
 
 ### Changed
 

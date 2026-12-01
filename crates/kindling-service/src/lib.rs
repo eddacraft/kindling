@@ -28,6 +28,7 @@ pub mod filter;
 #[doc(hidden)]
 pub mod generic_event;
 mod keyed;
+mod recovery;
 mod service;
 mod validation;
 
@@ -49,6 +50,7 @@ pub use kindling_provider::ProviderError;
 // Statistics types are defined by the store; re-exported so service consumers
 // (CLI `stats`, the planned TUI) need not depend on `kindling-store` directly.
 pub use kindling_store::{CapsuleStats, MemoryStats, ObservationStats, PinStats};
+pub use recovery::RECOVERY_CLOSE_SOURCE_EVENT;
 pub use service::{
     AppendObservationOptions, AppendOutcome, CloseCapsuleOptions, CreatePinOptions,
     KindlingService, OpenCapsuleOptions,

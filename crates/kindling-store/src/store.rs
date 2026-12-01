@@ -31,6 +31,23 @@ pub struct EvidenceSnippet {
 /// callers that have no opinion (matches the TS default parameter).
 pub const DEFAULT_SNIPPET_MAX_CHARS: usize = 200;
 
+/// Open `session` capsules with their last-activity time: the newest of
+/// `opened_at`, the newest observation in the capsule's session, and the
+/// newest observation attached to the capsule. Scalar `MAX` returns NULL when
+/// any argument is NULL, so each subquery falls back to `opened_at`.
+const SESSION_CAPSULE_ACTIVITY_SQL: &str = "
+    SELECT c.id AS id,
+           MAX(
+             c.opened_at,
+             COALESCE((SELECT MAX(o.ts) FROM observations o
+                       WHERE o.session_id = c.session_id), c.opened_at),
+             COALESCE((SELECT MAX(o.ts) FROM capsule_observations co
+                       JOIN observations o ON o.id = co.observation_id
+                       WHERE co.capsule_id = c.id), c.opened_at)
+           ) AS last_activity
+    FROM capsules c
+    WHERE c.status = 'open' AND c.type = 'session'";
+
 /// SQLite-based kindling store.
 pub struct SqliteKindlingStore {
     conn: Connection,
@@ -573,6 +590,80 @@ impl SqliteKindlingStore {
                 .and_then(RawObservation::into_observation)
         })
         .collect()
+    }
+
+    /// Non-redacted observations for `scope`, newest first, capped at `limit`,
+    /// for injected recent-activity context.
+    ///
+    /// The same as [`Self::query_observations`] without time bounds, except
+    /// that observations whose provenance `sourceEvent` is `recovery-close`
+    /// (the notes written when the daemon closes an abandoned session capsule)
+    /// are skipped, so they never crowd out real activity.
+    pub fn recent_observations_for_context(
+        &self,
+        scope: &ScopeIds,
+        limit: u32,
+    ) -> StoreResult<Vec<Observation>> {
+        let mut sql = String::from(
+            "SELECT id, kind, content, provenance, ts, scope_ids, redacted
+             FROM observations
+             WHERE redacted = 0
+               AND COALESCE(json_extract(provenance, '$.sourceEvent'), '') <> 'recovery-close'",
+        );
+        let mut params: Vec<SqlValue> = Vec::new();
+        push_scope_filters(&mut sql, &mut params, scope);
+        sql.push_str(" ORDER BY ts DESC LIMIT ?");
+        params.push(SqlValue::Integer(i64::from(limit)));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), RawObservation::from_row)?;
+        rows.map(|row| {
+            row.map_err(StoreError::from)
+                .and_then(RawObservation::into_observation)
+        })
+        .collect()
+    }
+
+    /// Open `session` capsules whose last activity is before `cutoff`, oldest
+    /// activity first (ties by id), at most `limit` of them. Each entry is the
+    /// capsule id and its last-activity time.
+    ///
+    /// Last activity is the newest of the capsule's `opened_at`, the newest
+    /// observation carrying the capsule's `session_id` (one seek on
+    /// `idx_obs_session_ts`), and the newest observation attached to the
+    /// capsule (a seek on the `capsule_observations` key). Redacted observations
+    /// still count as activity.
+    pub fn abandoned_session_capsules(
+        &self,
+        cutoff: Timestamp,
+        limit: u32,
+    ) -> StoreResult<Vec<(String, Timestamp)>> {
+        let sql = format!(
+            "SELECT id, last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL})
+             WHERE last_activity < ?1
+             ORDER BY last_activity ASC, id ASC
+             LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map((cutoff, i64::from(limit)), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Timestamp>(1)?))
+        })?;
+        rows.map(|row| row.map_err(StoreError::from)).collect()
+    }
+
+    /// Last-activity time of an **open `session`** capsule, computed as in
+    /// [`Self::abandoned_session_capsules`]. `None` when the capsule does not
+    /// exist, is closed, or is not a session capsule.
+    pub fn open_session_capsule_last_activity(
+        &self,
+        capsule_id: &str,
+    ) -> StoreResult<Option<Timestamp>> {
+        let sql =
+            format!("SELECT last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL}) WHERE id = ?1");
+        Ok(self
+            .conn
+            .query_row(&sql, [capsule_id], |row| row.get(0))
+            .optional()?)
     }
 
     /// Exhaustive, deterministically-paginated observation list.
@@ -1449,4 +1540,126 @@ fn decode_stored_scope_ids(raw: &str) -> serde_json::Result<ScopeIds> {
             Err(_) => Err(err),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_capsule(id: &str, session: Option<&str>, opened_at: Timestamp) -> Capsule {
+        Capsule {
+            id: id.to_string(),
+            kind: CapsuleType::Session,
+            intent: "work".to_string(),
+            status: CapsuleStatus::Open,
+            opened_at,
+            closed_at: None,
+            scope_ids: ScopeIds {
+                session_id: session.map(str::to_string),
+                ..Default::default()
+            },
+            observation_ids: Vec::new(),
+            summary_id: None,
+        }
+    }
+
+    fn observation(id: &str, session: Option<&str>, ts: Timestamp) -> Observation {
+        Observation {
+            id: id.to_string(),
+            kind: ObservationKind::Message,
+            content: "work".to_string(),
+            provenance: serde_json::Map::new(),
+            ts,
+            scope_ids: ScopeIds {
+                session_id: session.map(str::to_string),
+                ..Default::default()
+            },
+            redacted: false,
+        }
+    }
+
+    #[test]
+    fn abandoned_session_capsules_seek_the_session_and_attachment_indexes() {
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT id, last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL})
+             WHERE last_activity < ?1 ORDER BY last_activity ASC, id ASC LIMIT ?2"
+        );
+        let mut stmt = store.connection().prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map((0_i64, 500_i64), |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let plan = plan.join("\n");
+        // Newest session observation: a seek on the session index.
+        assert!(
+            plan.contains("SEARCH o USING COVERING INDEX idx_obs_session_ts (session_id=?)"),
+            "{plan}"
+        );
+        // Newest attached observation: a seek on the capsule's links.
+        assert!(
+            plan.lines()
+                .any(|l| l.starts_with("SEARCH co ") && l.ends_with("(capsule_id=?)")),
+            "{plan}"
+        );
+        // Observations are never scanned.
+        assert!(!plan.contains("SCAN o"), "{plan}");
+    }
+
+    #[test]
+    fn abandoned_session_capsules_report_last_activity() {
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        // Session activity newer than opened_at.
+        store
+            .create_capsule(&session_capsule("by-session", Some("s1"), 100))
+            .unwrap();
+        store
+            .insert_observation(&observation("o1", Some("s1"), 400))
+            .unwrap();
+        // No observations: opened_at.
+        store
+            .create_capsule(&session_capsule("bare", Some("s2"), 200))
+            .unwrap();
+        // No session: attached observations.
+        store
+            .create_capsule(&session_capsule("attached", None, 50))
+            .unwrap();
+        store
+            .insert_observation(&observation("o2", None, 300))
+            .unwrap();
+        store
+            .attach_observation_to_capsule("attached", "o2")
+            .unwrap();
+        // Recent activity: not abandoned.
+        store
+            .create_capsule(&session_capsule("recent", Some("s3"), 100))
+            .unwrap();
+        store
+            .insert_observation(&observation("o3", Some("s3"), 900))
+            .unwrap();
+
+        assert_eq!(
+            store.abandoned_session_capsules(500, 10).unwrap(),
+            vec![
+                ("bare".to_string(), 200),
+                ("attached".to_string(), 300),
+                ("by-session".to_string(), 400),
+            ]
+        );
+        assert_eq!(
+            store.abandoned_session_capsules(500, 2).unwrap().len(),
+            2,
+            "the limit caps the result"
+        );
+        assert_eq!(
+            store.open_session_capsule_last_activity("recent").unwrap(),
+            Some(900)
+        );
+        store.close_capsule("bare", Some(600), None).unwrap();
+        assert_eq!(
+            store.open_session_capsule_last_activity("bare").unwrap(),
+            None
+        );
+    }
 }

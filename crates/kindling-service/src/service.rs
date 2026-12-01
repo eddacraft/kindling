@@ -564,6 +564,8 @@ impl KindlingService {
     /// `plugins/kindling-claude-code/hooks/session-start.js`:
     /// active pins for the scope (resolved to target content) plus the most
     /// recent non-redacted observations for the scope, capped at `max_results`.
+    /// Observations with provenance `sourceEvent: "recovery-close"` (see
+    /// [`crate::RECOVERY_CLOSE_SOURCE_EVENT`]) are not recent activity.
     pub fn session_start_context_at(
         &self,
         scope: &ScopeIds,
@@ -572,10 +574,11 @@ impl KindlingService {
     ) -> ServiceResult<SessionStartContext> {
         let pins = self.resolved_active_pins(scope, now)?;
         // The Node hook orders by `ts DESC LIMIT maxResults`, excluding
-        // redacted rows — exactly `query_observations` with no time bounds.
+        // redacted rows — `query_observations` with no time bounds — and the
+        // notes left by abandoned-capsule recovery are skipped too.
         let recent = self
             .store
-            .query_observations(Some(scope), None, None, max_results)?;
+            .recent_observations_for_context(scope, max_results)?;
         Ok(SessionStartContext { pins, recent })
     }
 

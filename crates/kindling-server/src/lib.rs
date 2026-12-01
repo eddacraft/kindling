@@ -44,6 +44,16 @@
 //! idle. The daemon shuts down after [`ServerConfig::idle_timeout`] of no
 //! in-flight and no recent requests, then removes the socket and PID file and
 //! releases the lock. The lock file itself is never deleted.
+//!
+//! # Abandoned session capsules
+//!
+//! A `session` capsule left open by a session that ended without a
+//! `SessionEnd` hook is closed once it has been idle for longer than 24 hours
+//! (`KINDLING_ABANDONED_CAPSULE_HOURS` overrides it). The check runs when the
+//! daemon first opens a project's database, and then every
+//! [`RECOVERY_PERIOD`] for each open project. The periodic pass is not
+//! request activity, so it never keeps an idle daemon alive. Each close
+//! appends a `recovery-close` note to the capsule first.
 
 mod config;
 mod dto;
@@ -69,6 +79,36 @@ use axum::Router;
 /// Side-channel file holding the per-daemon TCP auth secret. Lives next to the
 /// port file ([`ServerConfig::port_path`]); written owner-only on the TCP path.
 const TOKEN_FILE: &str = "kindling.token";
+
+/// How often a running daemon re-checks its open projects for abandoned
+/// `session` capsules (besides the check when a project is first opened).
+pub const RECOVERY_PERIOD: Duration = Duration::from_secs(3600);
+
+/// Spawn the periodic abandoned-capsule recovery task. The first pass runs one
+/// `period` after the call (opening a project already ran one). Passes do not
+/// touch the activity tracker.
+fn spawn_recovery_task(state: AppState, period: Duration) -> tokio::task::JoinHandle<()> {
+    // Built before spawning so the schedule starts at the call, not at the
+    // task's first poll.
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::spawn(async move {
+        loop {
+            ticker.tick().await;
+            state.recover_all_projects().await;
+        }
+    })
+}
+
+/// Aborts the wrapped task when dropped, so background work stops with
+/// [`serve`] on every exit path.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Generate a 256-bit per-daemon secret, hex-encoded (64 chars). Used to
 /// authenticate non-health requests over the loopback-TCP transport, which —
@@ -205,6 +245,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         Transport::Uds => None,
     };
     let app = build_router(state.clone(), tcp_secret.clone());
+    let _recovery = AbortOnDrop(spawn_recovery_task(state.clone(), RECOVERY_PERIOD));
 
     match config.transport {
         #[cfg(unix)]
@@ -379,4 +420,143 @@ fn remove_unix_socket(path: &std::path::Path, bound: Option<BoundSocket>) -> std
         Some(_) | None => return Ok(()),
     }
     remove_path_if_exists(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kindling_service::{AppendObservationOptions, OpenCapsuleOptions};
+    use kindling_types::{CapsuleStatus, CapsuleType, ObservationInput, ObservationKind, ScopeIds};
+
+    const HOUR_MS: i64 = 3_600_000;
+    const PROJECT: &str = "/tmp/kindling-test/recovery-periodic";
+
+    fn wall_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    /// Seed a session capsule opened 30 h ago whose last observation is 25 h old.
+    fn seed_abandoned(state: &AppState, session: &str) -> String {
+        let writer = state.service_for(PROJECT).unwrap();
+        let svc = writer.lock().unwrap();
+        let scope = ScopeIds {
+            session_id: Some(session.to_string()),
+            ..Default::default()
+        };
+        let now = wall_now();
+        let capsule = svc
+            .open_capsule_at(
+                OpenCapsuleOptions {
+                    kind: CapsuleType::Session,
+                    intent: "seeded".to_string(),
+                    scope_ids: scope.clone(),
+                    id: None,
+                },
+                now - 30 * HOUR_MS,
+            )
+            .unwrap();
+        svc.append_observation_at(
+            ObservationInput {
+                id: None,
+                kind: ObservationKind::Message,
+                content: "last words".to_string(),
+                provenance: None,
+                ts: Some(now - 25 * HOUR_MS),
+                scope_ids: scope,
+                redacted: None,
+            },
+            AppendObservationOptions::default(),
+            now - 25 * HOUR_MS,
+        )
+        .unwrap();
+        capsule.id
+    }
+
+    fn status(state: &AppState, capsule_id: &str) -> CapsuleStatus {
+        let writer = state.service_for(PROJECT).unwrap();
+        let svc = writer.lock().unwrap();
+        svc.get_capsule(capsule_id).unwrap().unwrap().status
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_pass_closes_capsules_abandoned_after_first_open() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf())
+            .with_abandoned_after(Duration::from_secs(24 * 3600));
+        // First open runs its own pass on an empty project; the capsule below
+        // is seeded afterwards, so only the periodic pass can close it.
+        let capsule = seed_abandoned(&state, "s-after-open");
+        assert_eq!(status(&state, &capsule), CapsuleStatus::Open);
+
+        // A real request guard would stamp last-activity with a nonzero time.
+        std::thread::sleep(Duration::from_millis(5));
+        let activity = Arc::clone(state.activity());
+        let last_active_before = activity.last_active_ms();
+
+        let task = AbortOnDrop(spawn_recovery_task(state.clone(), RECOVERY_PERIOD));
+
+        tokio::time::advance(RECOVERY_PERIOD - Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            status(&state, &capsule),
+            CapsuleStatus::Open,
+            "no pass before the period elapses"
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while status(&state, &capsule) == CapsuleStatus::Open {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "periodic pass never closed the abandoned capsule"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(task);
+
+        assert_eq!(
+            activity.last_active_ms(),
+            last_active_before,
+            "a background pass must not reset the idle-shutdown clock"
+        );
+        assert_eq!(activity.in_flight(), 0);
+        assert!(activity.is_idle_for(Duration::from_millis(5)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_pass_leaves_active_capsules_open() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf())
+            .with_abandoned_after(Duration::from_secs(24 * 3600));
+        let writer = state.service_for(PROJECT).unwrap();
+        let live = writer
+            .lock()
+            .unwrap()
+            .open_capsule(OpenCapsuleOptions {
+                kind: CapsuleType::Session,
+                intent: "live".to_string(),
+                scope_ids: ScopeIds {
+                    session_id: Some("s-live".to_string()),
+                    ..Default::default()
+                },
+                id: None,
+            })
+            .unwrap()
+            .id;
+        let abandoned = seed_abandoned(&state, "s-gone");
+
+        let _task = AbortOnDrop(spawn_recovery_task(state.clone(), RECOVERY_PERIOD));
+        tokio::time::advance(RECOVERY_PERIOD).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while status(&state, &abandoned) == CapsuleStatus::Open {
+            assert!(std::time::Instant::now() < deadline, "pass never ran");
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(status(&state, &live), CapsuleStatus::Open);
+    }
 }

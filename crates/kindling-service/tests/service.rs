@@ -1453,3 +1453,341 @@ fn concurrent_closers_persist_only_the_winning_summary() {
     drop(svc);
     std::fs::remove_file(path).unwrap();
 }
+
+// ===== abandoned session capsule recovery =====
+
+const HOUR: i64 = 3_600_000;
+const NOW: i64 = 1_800_000_000_000;
+const DAY: i64 = 24 * HOUR;
+
+fn open_at(svc: &KindlingService, kind: CapsuleType, scope: ScopeIds, opened_at: i64) -> String {
+    svc.open_capsule_at(
+        OpenCapsuleOptions {
+            kind,
+            intent: "work".to_string(),
+            scope_ids: scope,
+            id: None,
+        },
+        opened_at,
+    )
+    .expect("open capsule")
+    .id
+}
+
+fn observe_at(svc: &KindlingService, scope: ScopeIds, ts: i64, capsule_id: Option<&str>) {
+    let mut input = obs_input("did some work", scope);
+    input.ts = Some(ts);
+    svc.append_observation_at(
+        input,
+        AppendObservationOptions {
+            capsule_id: capsule_id.map(str::to_string),
+            validate: true,
+        },
+        ts,
+    )
+    .expect("append observation");
+}
+
+fn status_of(svc: &KindlingService, capsule_id: &str) -> CapsuleStatus {
+    svc.get_capsule(capsule_id)
+        .expect("get capsule")
+        .expect("capsule exists")
+        .status
+}
+
+#[test]
+fn recovery_closes_session_capsule_idle_past_threshold_with_note() {
+    let svc = service();
+    let scope = ScopeIds {
+        session_id: Some("s-old".to_string()),
+        repo_id: Some("repo-1".to_string()),
+        ..Default::default()
+    };
+    let id = open_at(&svc, CapsuleType::Session, scope.clone(), NOW - 30 * HOUR);
+    observe_at(&svc, scope.clone(), NOW - 25 * HOUR, None);
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![id.clone()]);
+
+    let capsule = svc.get_capsule(&id).unwrap().unwrap();
+    assert_eq!(capsule.status, CapsuleStatus::Closed);
+    assert_eq!(capsule.closed_at, Some(NOW));
+    assert!(
+        svc.get_latest_summary(&id).unwrap().is_none(),
+        "a recovery close writes no summary"
+    );
+
+    // The recovery note is the capsule's attached observation.
+    assert_eq!(capsule.observation_ids.len(), 1);
+    let note = svc
+        .get_observation(&capsule.observation_ids[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.kind, ObservationKind::Message);
+    assert_eq!(note.ts, NOW);
+    assert_eq!(note.scope_ids, scope);
+    assert_eq!(
+        note.provenance.get("sourceEvent"),
+        Some(&serde_json::json!("recovery-close"))
+    );
+    assert_eq!(
+        note.provenance.get("evidence"),
+        Some(&serde_json::json!("inferred"))
+    );
+    assert_eq!(
+        note.provenance.get("lastActivityAt"),
+        Some(&serde_json::json!(NOW - 25 * HOUR))
+    );
+    assert_eq!(
+        note.provenance.get("idleThresholdHours"),
+        Some(&serde_json::json!(24))
+    );
+    assert!(
+        note.content.contains("closed by kindling recovery"),
+        "note explains the close: {}",
+        note.content
+    );
+    assert_eq!(
+        kindling_service::RECOVERY_CLOSE_SOURCE_EVENT,
+        "recovery-close"
+    );
+}
+
+#[test]
+fn recovery_keeps_capsule_with_recent_session_activity() {
+    let svc = service();
+    let scope = session_scope("s-active");
+    let id = open_at(&svc, CapsuleType::Session, scope.clone(), NOW - 30 * HOUR);
+    observe_at(&svc, scope, NOW - 23 * HOUR, None);
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert!(closed.is_empty());
+    assert_eq!(status_of(&svc, &id), CapsuleStatus::Open);
+}
+
+#[test]
+fn recovery_uses_opened_at_when_capsule_has_no_observations() {
+    let svc = service();
+    let stale = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s-stale"),
+        NOW - 25 * HOUR,
+    );
+    let fresh = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s-fresh"),
+        NOW - 2 * HOUR,
+    );
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![stale.clone()]);
+    assert_eq!(status_of(&svc, &stale), CapsuleStatus::Closed);
+    assert_eq!(status_of(&svc, &fresh), CapsuleStatus::Open);
+}
+
+#[test]
+fn recovery_uses_attached_observations_when_capsule_has_no_session() {
+    let svc = service();
+    let repo_scope = |repo: &str| ScopeIds {
+        repo_id: Some(repo.to_string()),
+        ..Default::default()
+    };
+    let recent = open_at(
+        &svc,
+        CapsuleType::Session,
+        repo_scope("r1"),
+        NOW - 30 * HOUR,
+    );
+    observe_at(&svc, repo_scope("r1"), NOW - 2 * HOUR, Some(&recent));
+    let idle = open_at(
+        &svc,
+        CapsuleType::Session,
+        repo_scope("r2"),
+        NOW - 30 * HOUR,
+    );
+    observe_at(&svc, repo_scope("r2"), NOW - 25 * HOUR, Some(&idle));
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![idle.clone()]);
+    assert_eq!(status_of(&svc, &recent), CapsuleStatus::Open);
+    assert_eq!(status_of(&svc, &idle), CapsuleStatus::Closed);
+}
+
+#[test]
+fn recovery_never_closes_a_live_session_alongside_an_idle_one() {
+    let svc = service();
+    let idle = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s-idle"),
+        NOW - 26 * HOUR,
+    );
+    observe_at(&svc, session_scope("s-idle"), NOW - 25 * HOUR, None);
+    // A session that started long ago but is still active a minute ago.
+    let live = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s-live"),
+        NOW - 48 * HOUR,
+    );
+    observe_at(&svc, session_scope("s-live"), NOW - 60_000, None);
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![idle.clone()]);
+    assert_eq!(status_of(&svc, &live), CapsuleStatus::Open);
+}
+
+#[test]
+fn recovery_skips_non_session_and_closed_capsules_but_closes_legacy_ids() {
+    let svc = service();
+    let node = open_at(
+        &svc,
+        CapsuleType::PocketflowNode,
+        session_scope("s-node"),
+        NOW - 48 * HOUR,
+    );
+    let done = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s-done"),
+        NOW - 48 * HOUR,
+    );
+    svc.close_capsule_at(&done, CloseCapsuleOptions::default(), NOW - 47 * HOUR)
+        .expect("close");
+    let legacy = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("session-1700000000000"),
+        NOW - 48 * HOUR,
+    );
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![legacy.clone()]);
+    assert_eq!(status_of(&svc, &node), CapsuleStatus::Open);
+    let done_capsule = svc.get_capsule(&done).unwrap().unwrap();
+    assert_eq!(done_capsule.closed_at, Some(NOW - 47 * HOUR));
+    assert!(done_capsule.observation_ids.is_empty());
+    assert_eq!(status_of(&svc, &legacy), CapsuleStatus::Closed);
+}
+
+#[test]
+fn recovery_pass_is_capped_oldest_first_and_converges() {
+    let svc = service();
+    let oldest = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("a"),
+        NOW - 50 * HOUR,
+    );
+    let middle = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("b"),
+        NOW - 40 * HOUR,
+    );
+    let newest = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("c"),
+        NOW - 30 * HOUR,
+    );
+
+    let first = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 2)
+        .expect("pass 1");
+    assert_eq!(first, vec![oldest, middle]);
+    assert_eq!(status_of(&svc, &newest), CapsuleStatus::Open);
+
+    let second = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 2)
+        .expect("pass 2");
+    assert_eq!(second, vec![newest]);
+}
+
+#[test]
+fn recovery_pass_with_nothing_to_do_writes_nothing() {
+    let svc = service();
+    open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s1"),
+        NOW - 30 * HOUR,
+    );
+    svc.recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("first pass");
+    let before = svc.stats_at(NOW).expect("stats");
+    let changes_before = svc.store().connection().total_changes();
+
+    let again = svc
+        .recover_abandoned_capsules_at(NOW + 1, DAY, 500)
+        .expect("second pass");
+    assert!(again.is_empty());
+    assert_eq!(svc.stats_at(NOW).expect("stats"), before);
+    assert_eq!(
+        svc.store().connection().total_changes(),
+        changes_before,
+        "an idle pass must not write"
+    );
+}
+
+#[test]
+fn recover_one_capsule_rechecks_activity_since_it_was_listed() {
+    let svc = service();
+    let scope = session_scope("s-race");
+    let id = open_at(&svc, CapsuleType::Session, scope.clone(), NOW - 30 * HOUR);
+    let listed = svc
+        .abandoned_session_capsules_at(NOW, DAY, 500)
+        .expect("list");
+    assert_eq!(listed, vec![id.clone()]);
+
+    // A hook writes to the session between the listing and the close.
+    observe_at(&svc, scope, NOW - 1_000, None);
+    assert!(!svc
+        .recover_abandoned_capsule_at(&id, NOW, DAY)
+        .expect("recover one"));
+    assert_eq!(status_of(&svc, &id), CapsuleStatus::Open);
+    // Already-closed or unknown capsules are a no-op, not an error.
+    assert!(!svc
+        .recover_abandoned_capsule_at("no-such-capsule", NOW, DAY)
+        .expect("unknown id"));
+}
+
+#[test]
+fn session_start_context_skips_recovery_notes() {
+    let svc = service();
+    let scope = session_scope("s-ctx");
+    let id = open_at(&svc, CapsuleType::Session, scope.clone(), NOW - 30 * HOUR);
+    observe_at(&svc, scope.clone(), NOW - 27 * HOUR, None);
+    observe_at(&svc, scope.clone(), NOW - 26 * HOUR, None);
+    observe_at(&svc, scope.clone(), NOW - 25 * HOUR, None);
+    svc.recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(status_of(&svc, &id), CapsuleStatus::Closed);
+
+    // The note is the newest observation in scope, yet recent activity skips
+    // it and still fills `max_results` from real observations.
+    let context = svc
+        .session_start_context_at(&scope, 2, NOW)
+        .expect("context");
+    assert_eq!(context.recent.len(), 2);
+    assert!(context
+        .recent
+        .iter()
+        .all(|o| o.provenance.get("sourceEvent") != Some(&serde_json::json!("recovery-close"))));
+    assert_eq!(context.recent[0].ts, NOW - 25 * HOUR);
+    assert_eq!(context.recent[1].ts, NOW - 26 * HOUR);
+}

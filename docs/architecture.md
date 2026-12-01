@@ -163,6 +163,7 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 - Per-project routing via the `X-Kindling-Project` header; one service instance cached per project. The header is routing only, never authorization.
 - Per-project concurrency (PERF-002): one read-write connection per project serializes every write (WAL single writer); endpoints that only read (`retrieve`, `observations/list`, `capsules/open`, `context/*`) run on a small pool of read-only connections (at most 4 per project, opened lazily after the writer has created and migrated the database), each inside one read transaction so a request sees a single consistent snapshot. A slow search therefore never blocks capture, and a read sees every write committed before it started. All database work runs on tokio's blocking pool, never on the async runtime thread (`kindling serve` uses a current-thread runtime), and a request stays counted as in flight until its database work finishes.
 - Single-owner OS file lock (`kindling.lock`, released by the OS if the daemon dies) with the PID in `kindling.pid` for display, socket mode `0600`, idle shutdown (default 30 minutes), cancellation-safe activity tracking.
+- Closes abandoned `session` capsules (idle for more than 24 hours) when it first opens a project, then hourly, without counting that work as activity (see [Capsule Lifecycle](#capsule-lifecycle)).
 - Formats injection-context markdown (`inject.rs`) byte-for-byte compatible with the original Node hooks.
 
 **Dependencies:** `kindling-types`, `kindling-store`, `kindling-service`.
@@ -306,6 +307,8 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
 7. Service marks the Capsule as closed (status=closed)
 ```
 
+A session can end without step 5: a crash, a killed process, or a `SessionEnd` hook that ran out of time. The daemon closes such capsules itself. When it first opens a project's database, and then hourly, it closes every open `session` capsule whose last activity is more than 24 hours old (`KINDLING_ABANDONED_CAPSULE_HOURS` overrides it). Last activity is the newest of the capsule's `opened_at`, the newest observation in its session, and the newest observation attached to it. Before closing, it attaches a `message` observation with provenance `sourceEvent: "recovery-close"`, `evidence: "inferred"`, so the close is explained. Idle time is the only rule, so a session is never closed because another one started. A pass closes at most 500 capsules, oldest first, and the hourly pass does not count as activity for idle shutdown. SessionStart recent activity skips the recovery notes.
+
 ## Domain Model
 
 **ObservationKind** (9): `tool_call`, `command`, `file_diff`, `error`, `message`, `node_start`, `node_end`, `node_output`, `node_error`.
@@ -405,6 +408,7 @@ kindling reads its home directory and daemon settings from the environment and t
 | Daemon binary (clients)  | `kindling` on `PATH`                      | `KINDLING_BIN` (Rust and TS clients; empty = unset)         |
 | Session-start recent cap | `10` observations                         | `KINDLING_MAX_CONTEXT` (hooks)                              |
 | Idle timeout             | `1800` seconds (30 min)                   | `kindling serve --idle-timeout`                             |
+| Abandoned capsule idle   | `24` hours                                | `KINDLING_ABANDONED_CAPSULE_HOURS` (daemon, whole hours)    |
 | Daemonize                | off                                       | `kindling serve --daemonize`                                |
 
 On Windows the daemon falls back to TCP loopback in place of the UDS.
