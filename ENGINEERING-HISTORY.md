@@ -312,6 +312,30 @@ at each release; older distribution approaches may now be superseded.
     span combined with the window; and prefix stability inside the window. The
     #306 ranking-contract tests pass unchanged.
 
+- **Deterministic ids for Claude Code tool events (#345).** `map_tool_use`
+  (`crates/kindling/src/hook/mapping.rs`) sets the observation id to
+  `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`
+  when the raw payload carries both values non-empty; otherwise the id stays
+  `None` and the server assigns a random v4 id. The namespace is the fixed
+  constant `763d83a8-fae6-4fde-b246-2454b1e374d2`; changing it would re-key
+  every hook id and break dedup across versions. `HookInput` reads
+  `tool_use_id` through the lenient known-field list. The key uses the raw
+  `session_id`, not the sanitised scope value or the `"unknown"` default, so an
+  event without a session never collapses with another. Dedup is the existing
+  service path: `INSERT OR IGNORE` keeps the first row, and a re-send returns it
+  with `deduplicated: true` without re-masking or replacing it. No service,
+  store, schema or wire change; existing rows keep their ids. The binary crate
+  gains `uuid` with the `v5` feature (pulling `sha1_smol`), used only for id
+  derivation. User prompts and subagent stops keep server ids (no content
+  hashing).
+  - **Divergence from AGENT-7.** The 2026-11-15 multi-agent hook capture design
+    keyed on `(session, tool_use_id)` without the harness, so a second harness
+    copying Claude Code events would collapse with it. The 2026-12-01 decision
+    puts the harness in the key: a future harness wiring the same events dedups
+    against this one only if it uses the same `claude-code` key.
+  - Makes hook replay idempotent, which unblocks spooling hook events on daemon
+    failure (#346).
+
 ### Security
 
 - **Vite test tooling upgraded (PR #278).** The workspace uses Vite 8.3.8

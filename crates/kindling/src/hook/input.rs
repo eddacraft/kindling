@@ -110,6 +110,9 @@ pub struct HookInput {
     /// it in PostToolUse. Read through [`HookInput::result`], which prefers
     /// `tool_result` when both are present.
     pub tool_response: Option<Value>,
+    /// `context.tool_use_id` — Claude Code's id for one tool call
+    /// (PostToolUse, PostToolUseFailure).
+    pub tool_use_id: Option<String>,
     /// `context.tool_error` — error string (failure case).
     pub tool_error: Option<String>,
     /// `context.error` — alternate error field read by the failure hook.
@@ -150,13 +153,14 @@ impl<'de> Deserialize<'de> for HookInput {
 
 /// The payload keys `HookInput` reads. Every other key is skipped unread. The
 /// tests check that each field is read through this list from its own key.
-const KNOWN_KEYS: [&str; 19] = [
+const KNOWN_KEYS: [&str; 20] = [
     "session_id",
     "cwd",
     "tool_name",
     "tool_input",
     "tool_result",
     "tool_response",
+    "tool_use_id",
     "tool_error",
     "error",
     "content",
@@ -224,6 +228,7 @@ impl HookInput {
             tool_input: fields.take_value("tool_input"),
             tool_result: fields.take_value("tool_result"),
             tool_response: fields.take_value("tool_response"),
+            tool_use_id: fields.take("tool_use_id"),
             tool_error: fields.take("tool_error"),
             error: fields.take("error"),
             content: fields.take("content"),

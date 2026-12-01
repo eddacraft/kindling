@@ -1159,6 +1159,129 @@ async fn post_tool_use_failure_lands_claude_code_error() {
     daemon.join().await;
 }
 
+/// A Claude Code PostToolUse payload for one Bash call with `stdout`.
+fn tool_event(session_id: &str, tool_use_id: Option<&str>, stdout: &str) -> Value {
+    let mut ctx = json!({
+        "session_id": session_id,
+        "cwd": REPO_ROOT,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "tool_response": { "stdout": stdout, "stderr": "" },
+    });
+    if let Some(id) = tool_use_id {
+        ctx["tool_use_id"] = json!(id);
+    }
+    ctx
+}
+
+/// Every observation in the test project, any session.
+fn all_observations(daemon: &Daemon) -> Vec<Observation> {
+    daemon
+        .open_store()
+        .query_observations(None, None, None, 50)
+        .expect("query observations")
+}
+
+/// #345: the same PostToolUse event delivered twice (a retried hook, or hooks
+/// wired twice) is stored once, under its deterministic id.
+#[tokio::test]
+async fn duplicate_tool_event_is_stored_once() {
+    let daemon = Daemon::start().await;
+
+    let ctx = tool_event("s1", Some("toolu_01"), "ok").to_string();
+    for _ in 0..2 {
+        let (ok, _) = daemon.run_hook("post-tool-use", &ctx).await;
+        assert!(ok, "hook should exit 0");
+    }
+
+    let obs = all_observations(&daemon);
+    assert_eq!(obs.len(), 1, "a re-delivered tool event is stored once");
+    // UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:s1:toolu_01").
+    assert_eq!(obs[0].id, "9058e31e-e2c9-5749-8ecc-f8d33cd4b31d");
+
+    daemon.join().await;
+}
+
+/// #345: events with different `tool_use_id`s in one session, or the same
+/// `tool_use_id` in different sessions, are distinct rows.
+#[tokio::test]
+async fn distinct_tool_events_are_stored_separately() {
+    let daemon = Daemon::start().await;
+
+    for (session, tool_use) in [("s1", "toolu_01"), ("s1", "toolu_02"), ("s2", "toolu_01")] {
+        let ctx = tool_event(session, Some(tool_use), "ok").to_string();
+        let (ok, _) = daemon.run_hook("post-tool-use", &ctx).await;
+        assert!(ok, "hook should exit 0");
+    }
+
+    let mut ids: Vec<String> = all_observations(&daemon)
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "13d0b892-40fe-561b-81ba-7a1ff0b59e11",
+            "9058e31e-e2c9-5749-8ecc-f8d33cd4b31d",
+            "9edbfb99-977e-56d9-a8da-f91d7269992f",
+        ]
+    );
+
+    daemon.join().await;
+}
+
+/// #345: a tool event without `tool_use_id`, or without `session_id`, keeps a
+/// random id, so sending it twice stores two rows.
+#[tokio::test]
+async fn tool_event_without_ids_keeps_random_ids() {
+    let daemon = Daemon::start().await;
+
+    let no_tool_use = tool_event("s1", None, "ok");
+    let mut no_session = tool_event("s1", Some("toolu_01"), "ok");
+    no_session.as_object_mut().unwrap().remove("session_id");
+    let empty_session = tool_event("", Some("toolu_02"), "ok");
+    for ctx in [&no_tool_use, &no_session, &empty_session] {
+        for _ in 0..2 {
+            let (ok, _) = daemon.run_hook("post-tool-use", &ctx.to_string()).await;
+            assert!(ok, "hook should exit 0");
+        }
+    }
+
+    let obs = all_observations(&daemon);
+    assert_eq!(obs.len(), 6, "each delivery is its own row");
+    for o in &obs {
+        assert!(
+            !o.id.starts_with("9058e31e") && !o.id.starts_with("9edbfb99"),
+            "no derived id without both values: {}",
+            o.id
+        );
+    }
+
+    daemon.join().await;
+}
+
+/// #345: the first stored row wins. A re-send with the same ids but different
+/// tool output leaves the first row's content unchanged.
+#[tokio::test]
+async fn first_stored_tool_event_wins() {
+    let daemon = Daemon::start().await;
+
+    let first = tool_event("s1", Some("toolu_01"), "first output").to_string();
+    let second = tool_event("s1", Some("toolu_01"), "second output").to_string();
+    for ctx in [&first, &second] {
+        let (ok, _) = daemon.run_hook("post-tool-use", ctx).await;
+        assert!(ok, "hook should exit 0");
+    }
+
+    let obs = all_observations(&daemon);
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].content, "Tool: Bash\n\n$ cargo test\n\nfirst output");
+
+    daemon.join().await;
+}
+
 /// GH-169: padded Basic and Bearer credentials must be wholly redacted on the
 /// capture path. The service masker ignores tokens shorter than 20 characters,
 /// so a hook that keeps the text before a base64 `=` would persist the secret.

@@ -262,6 +262,14 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
 
 **Hook types:** `session-start`, `post-tool-use`, `post-tool-use-failure`, `user-prompt-submit`, `subagent-stop`, `stop`, `pre-compact`.
 
+**Hook observation ids:** `post-tool-use` and `post-tool-use-failure` set the
+observation id to `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`
+(namespace `763d83a8-fae6-4fde-b246-2454b1e374d2`, fixed) when the payload
+carries both values. The service's id dedup keeps the first stored row, so a
+re-delivered event is stored once and a re-send cannot replace it. Every other
+hook observation gets a server-assigned random id. Rows stored before this rule
+keep their ids.
+
 ## Data Flow
 
 ### Ingestion (Write Path)
