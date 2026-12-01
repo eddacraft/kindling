@@ -286,7 +286,7 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
      - embedded path:  kindling-service retrieve
 3. Service orchestrates:
    a. Fetch pins from the store (non-evictable)
-   b. Fetch the latest summary for the open capsule (non-evictable)
+   b. Fetch the latest closed-capsule summary in scope (non-evictable; omitted when it is already returned as a pin)
    c. Query the provider for FTS5 + recency candidates
    d. Combine + tier results (pins/summary at top)
    e. Bound the candidate set with `max_candidates` (token-budget assembly is a downstream responsibility)

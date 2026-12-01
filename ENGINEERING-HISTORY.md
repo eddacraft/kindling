@@ -269,6 +269,30 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Current-summary tier reads closed capsules (#339).** The orchestrator
+  (`crates/kindling-provider/src/orchestrator.rs`) filled tier 2 only when
+  `scopeIds.sessionId` was set, from `get_open_capsule_for_session` and that
+  capsule's latest summary. `close_capsule` writes summaries in the same
+  transaction that closes the capsule, so the tier was empty outside imported
+  data. This port of the TS orchestrator contradicted
+  `docs/retrieval-contract.md`, which specifies the latest closed-capsule
+  summary scoped by `scopeIds`. New
+  `SqliteKindlingStore::latest_closed_summary_for_scope` joins `summaries` to
+  `capsules`, keeps `status = 'closed'`, applies each set scope dimension to
+  the capsule's columns (as pins and the provider do), and orders by
+  `created_at DESC, id DESC`, so ties never depend on insertion order. The
+  orchestrator calls it for every scope and still passes the summary id in
+  `exclude_ids`, so it is excluded before normalisation, as the contract
+  states. The provider is unchanged and every search parity case is
+  byte-identical. A summary that is already pinned in the request's scope
+  (matched on target type and id) is returned only as a pin and tier 2 is
+  left empty, so no entity appears in two tiers. In the frozen
+  TS parity goldens both capsules are open, so the three session retrieve
+  cases now expect no current summary. The session's summary joins the
+  candidates: it is ranked in two cases and cut off by `maxCandidates: 2` in
+  the third. In the `sess-2` case it also joins normalisation, and `obs-8`
+  scores 0.29 instead of 0.64. PreCompact's `latest_summary_for_scope` is
+  untouched (#337).
 - **Request deadline in `kindling-client` (#341).** `transport::send_http`
   awaited the HTTP/1 handshake, `send_request` and the body `collect()` with
   no timeout; only `ensure_connected{,_tcp}` was bounded, by
