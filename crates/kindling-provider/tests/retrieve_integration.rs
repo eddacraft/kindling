@@ -432,6 +432,29 @@ fn pinned_latest_summary_is_returned_as_a_pin_not_as_current_summary() {
 }
 
 #[test]
+fn pinned_older_summary_does_not_suppress_the_latest() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    insert_closed_with_summary(
+        &store,
+        "cap-old",
+        session_scope("s1"),
+        "sum-old",
+        NOW - 60_000,
+    );
+    insert_closed_with_summary(&store, "cap-new", session_scope("s1"), "sum-new", NOW);
+    store
+        .insert_pin(&pin("pin-1", PinTargetType::Summary, "sum-old", None))
+        .unwrap();
+    let provider = MockProvider { results: vec![] };
+
+    let result = retrieve_at(&store, &provider, &retrieve_options("test"), NOW).unwrap();
+
+    assert_eq!(result.pins.len(), 1);
+    assert_eq!(entity_id(&result.pins[0].target), "sum-old");
+    assert_eq!(current_summary_id(&result), Some("sum-new"));
+}
+
+#[test]
 fn observation_pin_with_colliding_id_does_not_suppress_current_summary() {
     let store = SqliteKindlingStore::open_in_memory().unwrap();
     insert_closed_with_summary(&store, "cap-1", session_scope("s1"), "shared-id", NOW);
