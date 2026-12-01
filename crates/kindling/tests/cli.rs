@@ -476,6 +476,49 @@ fn export_then_import_dry_run_then_import_roundtrip() {
 }
 
 #[test]
+fn import_skips_a_future_dated_summary_and_reports_it() {
+    let src = CliEnv::new();
+    src.run_db(&["log", "exported observation", "--session", "s"]);
+    let open = src.run_db(&["capsule", "open", "--intent", "exported capsule", "--json"]);
+    let cap_id = json_stdout(&open)["id"].as_str().unwrap().to_string();
+    src.run_db(&[
+        "capsule",
+        "close",
+        &cap_id,
+        "--summary",
+        "a summary",
+        "--json",
+    ]);
+
+    let bundle_path = src.path("bundle.json");
+    let bundle_str = bundle_path.to_string_lossy().into_owned();
+    assert_success(&src.run_db(&["export", &bundle_str, "--json"]));
+
+    // Hand-edit the bundle: push the summary's createdAt far into the future.
+    let mut bundle: serde_json::Value = serde_json::from_str(&read(&bundle_path)).unwrap();
+    let summary = &mut bundle["dataset"]["summaries"][0];
+    let summary_id = summary["id"].as_str().unwrap().to_string();
+    summary["createdAt"] = json!(4_102_444_800_000i64); // 2100-01-01
+    std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+
+    let dest = CliEnv::new();
+    let imp = dest.run_db(&["import", &bundle_str, "--json"]);
+    assert_success(&imp);
+    let v = json_stdout(&imp);
+    assert_eq!(v["observations"], json!(1));
+    assert_eq!(v["capsules"], json!(1));
+    assert_eq!(v["summaries"], json!(0));
+    let errors = v["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = errors[0].as_str().unwrap();
+    assert!(error.contains(&summary_id), "{error}");
+    assert!(error.contains("more than 5 minutes"), "{error}");
+
+    let status = dest.run_db(&["status", "--json"]);
+    assert_eq!(json_stdout(&status)["counts"]["summaries"], json!(0));
+}
+
+#[test]
 fn import_via_daemon_is_rejected() {
     let env = CliEnv::new();
     // Build any bundle file first.
