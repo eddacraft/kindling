@@ -95,11 +95,14 @@ Redacts an observation from search results while preserving referential integrit
 
 Environment variables:
 
-| Variable                  | Default | Description                               |
-| ------------------------- | ------- | ----------------------------------------- |
-| `KINDLING_INJECT_CONTEXT` | `true`  | Enable context injection on session start |
-| `KINDLING_MAX_CONTEXT`    | `10`    | Maximum results for context injection     |
-| `KINDLING_DB_PATH`        | auto    | Override database path                    |
+| Variable               | Default        | Description                                                              |
+| ---------------------- | -------------- | ------------------------------------------------------------------------ |
+| `KINDLING_MAX_CONTEXT` | `10`           | Maximum recent observations injected on session start                    |
+| `KINDLING_REPO_ROOT`   | unset          | Project-root override, used only when the working directory is inside it |
+| `KINDLING_SOCK`        | default socket | Daemon socket path override                                              |
+
+The hooks read only these variables. Context injection is always on, and the
+database is chosen from the project root (see Data Storage below).
 
 ## Data Storage
 

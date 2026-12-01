@@ -300,7 +300,7 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
 1. Session/workflow starts -> open a capsule (POST /v1/capsules or service open)
 2. Service creates the Capsule record in the store (status=open)
 3. Events occur -> append observations (POST /v1/observations or service append)
-4. Service attaches observations to the open capsule
+4. Service attaches each observation to the capsule named by its `capsuleId`
 5. Session/workflow ends -> close the capsule (PATCH /v1/capsules/:id/close)
 6. Service optionally generates a summary
 7. Service marks the Capsule as closed (status=closed)
