@@ -60,7 +60,7 @@ Then, inside Claude Code, add this repository's marketplace and install the plug
 /plugin install kindling@kindling-plugins
 ```
 
-`kindling init --claude-code` checks this setup and prints the same commands. kindling captures tool calls, file edits, commands, and errors across sessions. Search with `kindling search` or the plugin's `/memory` commands.
+`kindling init --claude-code` checks this setup and prints the same commands. kindling captures tool calls, file edits, commands, and errors across sessions. Search with `kindling search` or the plugin's `/kindling:memory-search` command.
 
 Plugin: [plugins/kindling-claude-code](./plugins/kindling-claude-code)
 
@@ -233,7 +233,7 @@ pnpm run build
 pnpm run test
 ```
 
-The TS integration tests (thin client, adapters, the `/memory` plugin commands,
+The TS integration tests (thin client, adapters, the plugin's memory commands,
 the minimal adapter example) run against a real daemon only when
 `target/debug/kindling` exists, otherwise they skip. Run `cargo build` before
 `pnpm run test` to exercise them; for the plugin and example suites also set
@@ -274,7 +274,7 @@ crates/
   kindling-types/     shared domain types (+ optional ts-rs bindings)
   kindling-bench/     latency, throughput, and resource benchmarks
 packages/             private TS packages: thin client + OpenCode, PocketFlow, VS Code adapters
-plugins/              Claude Code plugin (hooks + /memory commands)
+plugins/              Claude Code plugin (hooks + /kindling:memory-* commands)
 examples/             minimal custom adapter
 schema/               cross-language schema contract (schema.sql, version.json)
 docs/                 architecture, data model, retrieval contract, guides, ADRs
