@@ -148,7 +148,9 @@ fn git_init(path: &Path) -> PathBuf {
         .output()
         .expect("git is installed");
     assert!(out.status.success());
-    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end())
+    // Strip only Git's trailing newline: the path itself may end in spaces.
+    let root = String::from_utf8(out.stdout).unwrap();
+    PathBuf::from(root.strip_suffix('\n').unwrap_or(&root))
 }
 
 fn root_str(path: &Path) -> String {
@@ -699,4 +701,74 @@ fn whitespace_repo_is_rejected() {
         !Path::new(db).exists(),
         "argument errors must not open the database"
     );
+}
+
+/// A project root containing spaces is stored exactly as Git reports it, so
+/// it still equals the root the hooks send.
+#[test]
+fn embedded_pin_keeps_a_spaced_project_root_verbatim() {
+    let ws = Workspace::new();
+    let spaced = git_init(&ws.home.join(" my project "));
+    assert!(root_str(&spaced).contains(" my project "));
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let log = ws.run(&spaced, &["log", "spaced", "--db", db, "--json"]);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+    let pin = ws.run(
+        &spaced,
+        &["pin", "observation", &obs_id, "--db", db, "--json"],
+    );
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&spaced))
+    );
+}
+
+/// An explicit `--repo` with interior, leading or trailing spaces is stored
+/// as typed, not trimmed or rejected.
+#[test]
+fn explicit_repo_with_spaces_is_stored_verbatim() {
+    let ws = Workspace::new();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let log = ws.run(&ws.alpha, &["log", "spaced", "--db", db, "--json"]);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+
+    for repo in ["a b", " a", "a ", " a b "] {
+        let pin = ws.run(
+            &ws.alpha,
+            &[
+                "pin",
+                "observation",
+                &obs_id,
+                "--repo",
+                repo,
+                "--db",
+                db,
+                "--json",
+            ],
+        );
+        assert_success(&pin);
+        assert_eq!(
+            json_stdout(&pin)["scopeIds"]["repoId"],
+            json!(repo),
+            "--repo {repo:?} must be stored verbatim"
+        );
+
+        let list = ws.run(
+            &ws.alpha,
+            &["list", "pins", "--repo", repo, "--db", db, "--json"],
+        );
+        assert_success(&list);
+        assert_eq!(
+            json_stdout(&list).as_array().expect("pins array").len(),
+            1,
+            "exactly one pin is scoped to {repo:?}"
+        );
+    }
 }
