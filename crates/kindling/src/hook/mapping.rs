@@ -814,6 +814,30 @@ mod tests {
     }
 
     #[test]
+    fn subagent_empty_last_assistant_message_falls_back_to_output() {
+        let hook = HookInput {
+            output: Some("legacy text".to_string()),
+            ..subagent_stop("  \n")
+        };
+        let obs = map_subagent_stop(&hook);
+        assert_eq!(obs.content, "Subagent: Explore\n\nOutput:\nlegacy text");
+        assert_eq!(obs.provenance.unwrap()["outputLength"], json!(11));
+    }
+
+    #[test]
+    fn subagent_empty_messages_record_no_output() {
+        let hook = HookInput {
+            output: Some(" ".to_string()),
+            ..subagent_stop("")
+        };
+        let obs = map_subagent_stop(&hook);
+        assert_eq!(obs.content, "Subagent: Explore");
+        let provenance = obs.provenance.unwrap();
+        assert_eq!(provenance["hasOutput"], json!(false));
+        assert_eq!(provenance["outputLength"], json!(0));
+    }
+
+    #[test]
     fn subagent_last_assistant_message_is_masked_and_capped() {
         let message = format!("Saw api_key=abcdef123456789\n{}", "x".repeat(6_000));
         let obs = map_subagent_stop(&subagent_stop(&message));

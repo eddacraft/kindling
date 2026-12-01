@@ -135,15 +135,18 @@ impl HookInput {
     }
 
     /// The subagent's final output: Claude Code's `last_assistant_message`
-    /// when present, otherwise the legacy `output` key.
+    /// when it has text, otherwise the legacy `output` key. An empty or
+    /// whitespace-only value counts as absent.
     ///
     /// These are separate fields rather than a serde alias so that a payload
     /// carrying both keys still deserializes (an alias would reject it as a
     /// duplicate field, and the hook would drop the event).
     pub fn subagent_output(&self) -> Option<&str> {
+        let non_blank = |s: &&str| !s.trim().is_empty();
         self.last_assistant_message
             .as_deref()
-            .or(self.output.as_deref())
+            .filter(non_blank)
+            .or_else(|| self.output.as_deref().filter(non_blank))
     }
 
     /// `session_id`, defaulting to `"unknown"`.
