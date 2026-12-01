@@ -14,7 +14,9 @@ pub enum ClientError {
     #[error("kindling daemon unavailable: {0}")]
     Unavailable(String),
 
-    /// A transport-level failure talking HTTP/1 over the socket (hyper).
+    /// A transport-level failure talking HTTP/1 over the socket (hyper),
+    /// including the request timeout expiring after the daemon accepted the
+    /// connection (see [`Client::with_request_timeout`](crate::Client::with_request_timeout)).
     #[error("http transport error: {0}")]
     Http(String),
 

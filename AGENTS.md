@@ -83,7 +83,7 @@ The adapters depend only on `@eddacraft/kindling`. Claude Code integration is bu
 **Retrieval** is three-tiered:
 
 1. Pins (user-controlled, non-evictable)
-2. Current Summary (active session context)
+2. Current Summary (latest closed-capsule summary in scope)
 3. Provider Hits (ranked FTS results)
 
 ### Key Abstractions
