@@ -592,6 +592,201 @@ async fn session_end_without_session_id_closes_no_capsule() {
     daemon.join().await;
 }
 
+/// Run `hook_type` for `session_id` with `extra` merged into the payload.
+async fn run_for(daemon: &Daemon, hook_type: &str, session_id: &str, extra: Value) {
+    let mut payload = json!({ "session_id": session_id, "cwd": REPO_ROOT });
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let (ok, stdout) = daemon.run_hook(hook_type, &payload.to_string()).await;
+    assert!(ok, "{hook_type} exits 0");
+    assert!(stdout.is_empty() || hook_type == "session-start");
+}
+
+/// One payload for each capture hook.
+fn capture_events() -> [(&'static str, Value); 4] {
+    [
+        (
+            "post-tool-use",
+            json!({ "tool_name": "Read", "tool_input": { "file_path": "/a.rs" } }),
+        ),
+        (
+            "post-tool-use-failure",
+            json!({ "tool_name": "Bash", "tool_input": { "command": "false" }, "error": "exit 1" }),
+        ),
+        ("user-prompt-submit", json!({ "prompt": "fix the parser" })),
+        (
+            "subagent-stop",
+            json!({ "agent_type": "code-reviewer", "output": "LGTM" }),
+        ),
+    ]
+}
+
+/// Ids of the observations stored for `session_id`, sorted.
+fn observation_ids_for(store: &SqliteKindlingStore, session_id: &str) -> Vec<String> {
+    let scope = ScopeIds {
+        session_id: Some(session_id.to_string()),
+        ..Default::default()
+    };
+    let mut ids: Vec<String> = store
+        .query_observations(Some(&scope), None, None, 50)
+        .expect("query observations")
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A capsule's attached observation ids, sorted.
+fn attached(capsule: &Capsule) -> Vec<String> {
+    let mut ids = capsule.observation_ids.clone();
+    ids.sort();
+    ids
+}
+
+/// Every capture hook attaches its observation to the session's open capsule,
+/// across turns.
+#[tokio::test]
+async fn capture_hooks_attach_to_the_session_capsule() {
+    let daemon = Daemon::start().await;
+    run_for(
+        &daemon,
+        "session-start",
+        SESSION,
+        json!({ "source": "startup" }),
+    )
+    .await;
+    for (hook_type, extra) in capture_events() {
+        run_for(&daemon, hook_type, SESSION, extra).await;
+        run_for(&daemon, "stop", SESSION, json!({})).await;
+    }
+    run_for(
+        &daemon,
+        "session-end",
+        SESSION,
+        json!({ "reason": "other" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    let observations = observation_ids_for(&store, SESSION);
+    assert_eq!(observations.len(), 4, "one observation per capture hook");
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(capsules.len(), 1);
+    assert_eq!(capsules[0].status, CapsuleStatus::Closed);
+    assert_eq!(
+        attached(&capsules[0]),
+        observations,
+        "every observation is attached"
+    );
+
+    daemon.join().await;
+}
+
+/// With no open capsule for the session (it never started under this
+/// version, or its capsule was already closed), capture still stores the
+/// observation, unattached, and opens no capsule.
+#[tokio::test]
+async fn capture_without_an_open_capsule_appends_unattached() {
+    let daemon = Daemon::start().await;
+
+    // Never started.
+    run_for(
+        &daemon,
+        "post-tool-use",
+        "never-started",
+        capture_events()[0].1.clone(),
+    )
+    .await;
+    // Already ended: a late event must not reopen or attach to anything.
+    run_for(&daemon, "session-start", SESSION, json!({})).await;
+    run_for(
+        &daemon,
+        "session-end",
+        SESSION,
+        json!({ "reason": "other" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "late" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    assert_eq!(observation_ids_for(&store, "never-started").len(), 1);
+    assert!(capsules_for(&store, "never-started").is_empty());
+    assert_eq!(observation_ids_for(&store, SESSION).len(), 1);
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(capsules.len(), 1, "no capsule opened for the late event");
+    assert!(capsules[0].observation_ids.is_empty());
+
+    daemon.join().await;
+}
+
+/// Observations attach only to their own session's capsule when sessions
+/// overlap in one project.
+#[tokio::test]
+async fn capture_attaches_only_to_its_own_session() {
+    let daemon = Daemon::start().await;
+    for session in ["sess-a", "sess-b"] {
+        run_for(&daemon, "session-start", session, json!({})).await;
+    }
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        "sess-a",
+        json!({ "prompt": "a" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        "sess-b",
+        json!({ "prompt": "b" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    for session in ["sess-a", "sess-b"] {
+        assert_eq!(
+            attached(&capsules_for(&store, session)[0]),
+            observation_ids_for(&store, session),
+            "{session}"
+        );
+    }
+
+    daemon.join().await;
+}
+
+/// A capture without a session id is stored under the `unknown` placeholder
+/// but never attached to a capsule, not even a real session named `unknown`.
+#[tokio::test]
+async fn capture_without_session_id_attaches_to_no_capsule() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", "unknown", json!({})).await;
+
+    let (ok, _) = daemon
+        .run_hook(
+            "user-prompt-submit",
+            &json!({ "cwd": REPO_ROOT, "prompt": "no session id" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    assert_eq!(observation_ids_for(&store, "unknown").len(), 1);
+    assert!(capsules_for(&store, "unknown")[0]
+        .observation_ids
+        .is_empty());
+
+    daemon.join().await;
+}
+
 /// pre-compact forwards the daemon envelope (or nothing). Empty project → no
 /// envelope, exit 0.
 #[tokio::test]

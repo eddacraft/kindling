@@ -17,13 +17,18 @@
 //! `packages/kindling-adapter-claude-code/src/claude-code/{mapping,provenance,
 //! events}.ts`, using the adapter filter port in [`mod@filter`] (see that module
 //! for why it does **not** reuse `kindling-filter`). Known fidelity gaps vs the
-//! Node path are documented on the relevant functions and in the task report:
-//!   - captured observations are **not** attached to the session capsule (the
-//!     daemon model appends with `capsuleId: None`);
+//! Node path are documented on the relevant functions:
 //!   - `scopeIds.repoId` is the **raw cwd** (the Node `mapping.ts` quirk),
 //!     while the *database* is routed by the git-toplevel project root;
 //!   - `Input keys` / `inputKeys` ordering follows the deserialized JSON object
 //!     key order.
+//!
+//! # Session capsule lifecycle
+//!
+//! `session-start` opens the session's capsule, every captured observation is
+//! attached to it while it is open, and `session-end` closes it. `stop` (a turn
+//! end) leaves it alone. Every step keys the capsule by
+//! [`HookInput::session_key`]; a payload without a session id has no capsule.
 
 mod error;
 mod filter;
@@ -79,7 +84,7 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
 use std::process::ExitCode;
 
 use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody};
-use kindling_types::{CapsuleType, ScopeIds};
+use kindling_types::{CapsuleType, Id, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Run a Claude Code hook end-to-end, owning a current-thread Tokio runtime.
@@ -270,11 +275,9 @@ async fn post_tool_use(
     client: &Client,
 ) -> Result<Option<String>, HookError> {
     if let Some(observation) = map_capture(hook_type, input) {
-        // capsuleId None: observations are not attached to the session capsule
-        // in the daemon model (known fidelity gap vs Node's attach). validate
-        // true.
+        let capsule_id = open_capsule_id(hook_type, input, client).await;
         client
-            .append_observation(observation, None, Some(true))
+            .append_observation(observation, capsule_id, Some(true))
             .await?;
     }
     Ok(None)
@@ -288,8 +291,9 @@ async fn user_prompt_submit(
 ) -> Result<Option<String>, HookError> {
     // Empty/whitespace prompts append nothing (Node's early return).
     if let Some(observation) = map_capture(HookType::UserPromptSubmit, input) {
+        let capsule_id = open_capsule_id(HookType::UserPromptSubmit, input, client).await;
         client
-            .append_observation(observation, None, Some(true))
+            .append_observation(observation, capsule_id, Some(true))
             .await?;
     }
     Ok(None)
@@ -302,11 +306,36 @@ async fn user_prompt_submit(
 /// `agentType`/`agentOutput`).
 async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     if let Some(observation) = map_capture(HookType::SubagentStop, input) {
+        let capsule_id = open_capsule_id(HookType::SubagentStop, input, client).await;
         client
-            .append_observation(observation, None, Some(true))
+            .append_observation(observation, capsule_id, Some(true))
             .await?;
     }
     Ok(None)
+}
+
+/// The id of the session's open capsule, for attaching a captured observation.
+///
+/// `None` when the payload has no session id, or when no capsule is open for
+/// it (the session started before an upgrade, or has already ended). The
+/// observation is then stored unattached: a capture hook never opens a
+/// capsule, because nothing would close one opened after `session-end`, and
+/// parallel tool hooks would race to open it.
+///
+/// A failed lookup is logged and also yields `None`, so attaching can never
+/// cost the observation itself.
+async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client) -> Option<Id> {
+    let session_id = input.session_key()?;
+    match client.get_open_capsule(session_id).await {
+        Ok(capsule) => capsule.map(|c| c.id),
+        Err(e) => {
+            eprintln!(
+                "[kindling] {} warning: looking up the session capsule: {e}",
+                hook_type.log_label()
+            );
+            None
+        }
+    }
 }
 
 /// SessionEnd: close the session's open capsule. No-op (success) when the
