@@ -248,12 +248,16 @@ describe.skipIf(!HAS_BINARY)('SessionManager (live daemon)', () => {
 
       // The daemon links the summary via summaries.capsule_id rather than
       // threading summaryId onto the closed capsule, so verify the summary
-      // landed by retrieving its content.
+      // landed by retrieving it. As the session's latest closed-capsule
+      // summary it is the current summary, not a ranked candidate.
       const hits = await client.retrieve({
         query: 'authsummarytoken',
         scopeIds: { sessionId: 's1', repoId: PROJECT_ROOT },
       });
-      expect(hits.candidates.some((c) => c.entity.content.includes('authsummarytoken'))).toBe(true);
+      expect(hits.currentSummary?.content).toContain('authsummarytoken');
+      expect(hits.candidates.some((c) => c.entity.content.includes('authsummarytoken'))).toBe(
+        false,
+      );
     });
 
     it('masks secrets in the summary before persisting', async () => {
@@ -271,12 +275,10 @@ describe.skipIf(!HAS_BINARY)('SessionManager (live daemon)', () => {
         query: 'masksummaryneedle',
         scopeIds: { sessionId: 's1', repoId: PROJECT_ROOT },
       });
-      const summaryHit = hits.candidates.find((c) =>
-        c.entity.content.includes('masksummaryneedle'),
-      );
-      expect(summaryHit).toBeDefined();
-      expect(summaryHit!.entity.content).not.toContain('SECRET123abc');
-      expect(summaryHit!.entity.content).toContain('[REDACTED]');
+      const summary = hits.currentSummary;
+      expect(summary?.content).toContain('masksummaryneedle');
+      expect(summary!.content).not.toContain('SECRET123abc');
+      expect(summary!.content).toContain('[REDACTED]');
     });
 
     it('throws for an unknown session', async () => {

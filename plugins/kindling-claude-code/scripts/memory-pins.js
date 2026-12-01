@@ -11,7 +11,7 @@ const db = dbPath(cwd);
 const pins = runJson(['list', 'pins', '--db', db, '--json']);
 
 if (!pins || pins.length === 0) {
-  console.log('No pins yet. Use /memory pin to pin important observations.');
+  console.log('No pins yet. Use /kindling:memory-pin to pin important observations.');
   process.exit(0);
 }
 
@@ -30,4 +30,4 @@ pins.forEach((pin, i) => {
   console.log('');
 });
 
-console.log('Use /memory unpin <id> to remove a pin.');
+console.log('Use /kindling:memory-unpin <id> to remove a pin.');

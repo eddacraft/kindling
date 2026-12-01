@@ -106,6 +106,7 @@ at each release; older distribution approaches may now be superseded.
   output (`map_subagent_stop`, capped at 5,000) is a separate path. The old
   `captureResults` gated all PostToolUse capture, and no replacement switch
   exists.
+
 - **Narrow metadata table for the candidate join (PERF-001, #316).** Schema
   revision 8 adds `observation_meta(rowid, id, ts, session_id, repo_id,
   agent_id, user_id, redacted)`, kept in sync with `observations` by AFTER
@@ -127,16 +128,17 @@ at each release; older distribution approaches may now be superseded.
   - **Measured.** On the 220k-row synthetic corpus, with `max_candidates`
     10, best of 6 rounds, in-process `retrieve_at`:
 
-    | Query | Scope | Before | After |
-    | --- | --- | --- | --- |
+    | Query               | Scope    | Before | After  |
+    | ------------------- | -------- | ------ | ------ |
     | Word in 50% of rows | All rows | 219 ms | 104 ms |
-    | Word in 50% of rows | One repo | 158 ms | 46 ms |
-    | Word in 10% of rows | All rows | 67 ms | 23 ms |
-    | Word in 10% of rows | One repo | 51 ms | 12 ms |
+    | Word in 50% of rows | One repo | 158 ms | 46 ms  |
+    | Word in 10% of rows | All rows | 67 ms  | 23 ms  |
+    | Word in 10% of rows | One repo | 51 ms  | 12 ms  |
 
     Rare words and two-word ANDs are unchanged or slightly faster. The
     top-10 results are identical for every query. The first open migrates
     in 1.1 s and grows the file by 3.6%.
+
   - **Benchmark harness.** `kindling-bench` gains the `retrieve_corpus`
     binary used for these numbers.
 - **The daemon reads and writes concurrently per project (PERF-002, #316).**
@@ -177,15 +179,74 @@ at each release; older distribution approaches may now be superseded.
   - **End to end.** `retrieve_corpus` (now with `session=` and `repo=`
     scopes), `max_candidates` 10, best of 3 rounds of 5:
 
-    | Query | Scope | Before | After |
-    | --- | --- | --- | --- |
+    | Query               | Scope       | Before  | After  |
+    | ------------------- | ----------- | ------- | ------ |
     | Word in 50% of rows | One session | 27.5 ms | 4.5 ms |
-    | Word in 10% of rows | One session | 7.6 ms | 1.1 ms |
-    | Word in 1% of rows | One session | 1.1 ms | 0.4 ms |
+    | Word in 10% of rows | One session | 7.6 ms  | 1.1 ms |
+    | Word in 1% of rows  | One session | 1.1 ms  | 0.4 ms |
 
     Repo and unscoped queries are unchanged. Result ids matched in all 40
     comparisons: two sessions, a missing session, one repo and no scope, with
     `max_candidates` 10 and 1,000.
+- **Very broad searches rank only the last 30 days (PERF-004, #316).** This
+  relaxes #306's exact ranking above a threshold, as agreed with the
+  maintainer. Observation candidates come from observations with `ts` in the
+  last 30 days, only when that window alone holds at least
+  `max(1000, max_results)` in-scope matches. Otherwise the search is exact.
+  - **Exact about time.** The FTS scan is bounded from the lowest rowid of any
+    row in the window, found with a covering scan of `idx_observations_ts`
+    (forced with `INDEXED BY`; the planner otherwise walks the table in rowid
+    order, 83 ms against 4.8 ms for 73k recent rows). Rows are then filtered on
+    `ts`, so rows out of time order are windowed by `ts`, never by position.
+    The experiment's prototype took the earliest row by `ts` instead, which
+    could drop low-rowid recent rows.
+  - **Cheap checks first.** That bound costs one index entry per recent row,
+    so it runs only after two checks that can only choose the exact path:
+    - an FTS-only match count capped at the threshold;
+    - the same count from an anchor, the lowest rowid among the window's 256
+      earliest rows by `ts`.
+
+    Without them, queries with 1,000–3,000 matches paid the bound and then
+    fell back, 3–5× slower (1.5 → 6 ms). With them, the overhead on queries
+    that stay exact is 0.06–0.4 ms.
+
+  - **Measured.** On the 220k-row synthetic corpus spanning 90 days, with
+    `retrieve_corpus`, best of 3 rounds, against PERF-001 and PERF-003 alone:
+
+    | Query                                    | Scope                | Exact      | Window         | Top 10 / top 50 vs exact |
+    | ---------------------------------------- | -------------------- | ---------- | -------------- | ------------------------ |
+    | Word in 50% of rows                      | All rows             | 102 ms     | 41 ms (2.5×)   | 10/10, 50/50             |
+    | Word in 10% of rows                      | All rows             | 22.7 ms    | 12.1 ms (1.9×) | 10/10, 50/50             |
+    | Word in 50% of rows                      | One repo             | 46 ms      | 22 ms (2.1×)   | 10/10, 50/50             |
+    | Word in 10% of rows                      | One repo             | 11.5 ms    | 8.2 ms (1.4×)  | 10/10, 49/50             |
+    | 1,100–2,700 matches                      | All rows or one repo | 0.9–3.6 ms | +0.2–0.4 ms    | identical                |
+    | Fewer than 1,000 matches, or one session | Any                  | 0.2–4.5 ms | +0.06–0.1 ms   | identical                |
+
+    The synthetic corpus spans only 90 days, so the window is a third of it.
+    On longer-lived stores, the window is a smaller share and the gain is
+    larger.
+
+  - **Scoped searches with a thin window pay a fixed cost.** The cheap checks
+    count store-wide, so a repo with few recent matches in a busy store passes
+    them, scans the window, and then ranks exactly. That fallback reuses the
+    window's scan and reads only the rowid range below the window, since every
+    row there is older than the cutoff, so no match is read twice. It still
+    pays the checks and the window bound. On a copy of the corpus with a
+    4,000-row repo (1,334 recent rows; best of 4 rounds, results identical to
+    exact):
+
+    | Query in the small repo                        | Exact   | This change     | Reading the window twice |
+    | ---------------------------------------------- | ------- | --------------- | ------------------------ |
+    | Word in 50% of rows (661 recent matches)       | 31.3 ms | 42.1 ms (1.35×) | 49.7 ms                  |
+    | Word in 10% of rows (130 recent matches)       | 8.4 ms  | 13.8 ms (1.64×) | 16.1 ms                  |
+    | Word in 1% of rows (stops at the cheap checks) | 1.15 ms | 1.60 ms         | 1.57 ms                  |
+
+  - **Tests.** These cover the threshold boundary (unit tests, and an
+    integration test at the real 1,000); the fallbacks for a window thin
+    against the threshold, `max_results` or the scope; rows out of time order
+    in both directions; a disordered window falling back to exact; the session
+    span combined with the window; and prefix stability inside the window. The
+    #306 ranking-contract tests pass unchanged.
 
 ### Security
 
@@ -207,6 +268,64 @@ at each release; older distribution approaches may now be superseded.
   by the Dependabot vitest 5.1 bump.
 
 ### Fixed
+
+- **Current-summary tier reads closed capsules (#339).** The orchestrator
+  (`crates/kindling-provider/src/orchestrator.rs`) filled tier 2 only when
+  `scopeIds.sessionId` was set, from `get_open_capsule_for_session` and that
+  capsule's latest summary. `close_capsule` writes summaries in the same
+  transaction that closes the capsule, so the tier was empty outside imported
+  data. This port of the TS orchestrator contradicted
+  `docs/retrieval-contract.md`, which specifies the latest closed-capsule
+  summary scoped by `scopeIds`. New
+  `SqliteKindlingStore::latest_closed_summary_for_scope` joins `summaries` to
+  `capsules`, keeps `status = 'closed'`, applies each set scope dimension to
+  the capsule's columns (as pins and the provider do), and orders by
+  `created_at DESC, id DESC`, so ties never depend on insertion order. The
+  orchestrator calls it for every scope and still passes the summary id in
+  `exclude_ids`, so it is excluded before normalisation, as the contract
+  states. The provider is unchanged and every search parity case is
+  byte-identical. A summary that is already pinned in the request's scope
+  (matched on target type and id) is returned only as a pin and tier 2 is
+  left empty, so no entity appears in two tiers. In the frozen
+  TS parity goldens both capsules are open, so the three session retrieve
+  cases now expect no current summary. The session's summary joins the
+  candidates: it is ranked in two cases and cut off by `maxCandidates: 2` in
+  the third. In the `sess-2` case it also joins normalisation, and `obs-8`
+  scores 0.29 instead of 0.64. PreCompact's `latest_summary_for_scope` is
+  untouched (#337).
+- **Request deadline in `kindling-client` (#341).** `transport::send_http`
+  awaited the HTTP/1 handshake, `send_request` and the body `collect()` with
+  no timeout; only `ensure_connected{,_tcp}` was bounded, by
+  `connect_timeout`. The exchange now runs under `tokio::time::timeout`, so a
+  call takes at most `connect_timeout + request_timeout`. The connection
+  driver task is aborted through a drop guard on every exit path, including
+  the timeout.
+  - **API (additive).** `Client::with_request_timeout(Duration)`,
+    `Client::request_timeout()` and `DEFAULT_REQUEST_TIMEOUT` (30 s). The
+    setting lives on `Client`, not `ClientConfig`: `ClientConfig` has only
+    public fields and is not `#[non_exhaustive]`, so a new field would break
+    struct-literal construction.
+  - **Error mapping.** A timeout is `ClientError::Http` with a message naming
+    the method, path and budget. A new variant would break exhaustive matches,
+    because `ClientError` is not `#[non_exhaustive]` either. `Http` rather
+    than `Unavailable`, because the daemon was reached and the request may
+    already have been sent or committed. `SpooledClient` already treats `Http`
+    as a connectivity failure, so a timed-out append is spooled; its replay
+    carries the same id and the daemon deduplicates it.
+  - **Defaults.** 30 s for the SDK: a backstop, six times the store's 5 s
+    busy timeout, with room for a first-open migration or a large retrieval.
+    3 s for the Claude Code hooks (`HOOK_REQUEST_TIMEOUT`): 1 s connect + 3 s
+    = 4 s per request, under the 5 s capture-hook timeout (one request) and
+    the 10 s SessionStart/PreCompact/Stop timeout (at most two requests).
+    `kindling-runtime` builds its client with `Client::with_config` and
+    inherits the 30 s default.
+  - **Tests.** `crates/kindling-client/tests/request_timeout.rs` runs
+    listeners that accept and never reply (UDS and TCP), checks the error
+    fires between the budget and budget + 2 s, checks a live daemon is
+    unaffected under a 2 s budget, and checks a timed-out `SpooledClient`
+    append is spooled. `crates/kindling/tests/e2e.rs` runs the
+    `post-tool-use` hook against a stalled socket. It exits 0 in about 3 s
+    and logs the timeout; before the fix it hung until the test's 30 s guard.
 
 - **Benchmark resource sampling accuracy (#178).** Three fixes in
   `kindling-bench`'s `/proc` sampler (`crates/kindling-bench/src/resources.rs`):

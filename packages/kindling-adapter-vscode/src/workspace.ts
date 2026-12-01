@@ -8,7 +8,7 @@
 
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
-import type { Kindling } from '@eddacraft/kindling';
+import type { Kindling, RetrieveResult } from '@eddacraft/kindling';
 
 import {
   EditorSessionManager,
@@ -92,6 +92,23 @@ export class WorkspaceCapture {
   /** Kindling client for `repoId`, creating one if needed. */
   kindlingFor(repoId?: string): Kindling {
     return this.handle(repoId).kindling;
+  }
+
+  /**
+   * Search memory for the workspace folder `repoId`, across every session.
+   *
+   * The scope is the repo only. This window's session id is deliberately
+   * left out: it changes on every VS Code start, and scope filters are
+   * ANDed, so including it would hide earlier editor sessions and anything
+   * the CLI, Claude Code hooks or OpenCode captured in the same repo (#312).
+   * This matches `kindling search`, which defaults to the repo scope.
+   */
+  async search(query: string, repoId?: string, maxCandidates = 10): Promise<RetrieveResult> {
+    return this.kindlingFor(repoId).retrieve({
+      query,
+      scopeIds: repoId ? { repoId } : {},
+      maxCandidates,
+    });
   }
 
   /**
