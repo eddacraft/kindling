@@ -302,13 +302,25 @@ impl SqliteKindlingStore {
 
     /// Redact an observation: replace content with `[redacted]` and set the
     /// redacted flag. The FTS update trigger drops it from the index.
+    ///
+    /// Redacting an already-redacted observation is a no-op that succeeds; it
+    /// does not touch the row, so no trigger fires. Only an id that matches no
+    /// observation is an error ([`StoreError::ObservationNotFound`]).
     pub fn redact_observation(&self, observation_id: &str) -> StoreResult<()> {
         let changes = self.conn.execute(
-            "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = ?1",
+            "UPDATE observations SET content = '[redacted]', redacted = 1
+              WHERE id = ?1 AND redacted = 0",
             [observation_id],
         )?;
         if changes == 0 {
-            return Err(StoreError::ObservationNotFound(observation_id.to_string()));
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM observations WHERE id = ?1)",
+                [observation_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(StoreError::ObservationNotFound(observation_id.to_string()));
+            }
         }
         Ok(())
     }

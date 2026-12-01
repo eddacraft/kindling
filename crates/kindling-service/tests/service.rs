@@ -840,6 +840,42 @@ fn forget_redacts_observation() {
     assert_eq!(stored.content, "[redacted]");
 }
 
+/// GH-321: a second forget of the same observation must not corrupt the FTS
+/// index. Before the fix, retrieval then failed with `fts_rank` NULL.
+#[test]
+fn forget_twice_keeps_retrieval_working() {
+    let svc = service();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let obs = svc
+            .append_observation(
+                obs_input(&format!("alpha beta redacted {i}"), session_scope("s1")),
+                AppendObservationOptions::default(),
+            )
+            .expect("append")
+            .observation;
+        ids.push(obs.id);
+    }
+
+    svc.forget(&ids[0]).expect("first forget");
+    svc.forget(&ids[0])
+        .expect("repeat forget is a no-op, not an error");
+
+    for query in ["alpha", "redacted"] {
+        let result = svc
+            .retrieve(RetrieveOptions {
+                query: query.to_string(),
+                scope_ids: session_scope("s1"),
+                token_budget: None,
+                max_candidates: None,
+                include_redacted: None,
+                query_mode: None,
+            })
+            .unwrap_or_else(|e| panic!("retrieve {query:?} after double forget: {e:?}"));
+        assert_eq!(result.candidates.len(), 4, "query {query:?}");
+    }
+}
+
 #[test]
 fn forget_missing_observation_errors() {
     let svc = service();

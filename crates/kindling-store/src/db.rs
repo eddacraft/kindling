@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
@@ -146,6 +146,132 @@ INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
   VALUES (8, '008_observation_meta', unixepoch('subsec') * 1000);
 COMMIT;
 "#;
+
+/// Additive revision 9 (GH-321): the observations FTS update and delete
+/// triggers send FTS5 a `'delete'` only for a row that was indexed. Revision 8
+/// and earlier sent one for redacted rows too, and that stray `'delete'`
+/// silently corrupted the index (`bm25()` returned NULL), for example after a
+/// repeat forget.
+///
+/// `CREATE TRIGGER IF NOT EXISTS` can't replace a trigger, so the two are
+/// dropped and recreated. [`migrate_009`] runs this, then repairs the index
+/// only if [`observations_fts_damaged`] says it needs it. `user_version` is not
+/// written, so older binaries still open the database and use the guarded
+/// triggers.
+const MIGRATION_009_GUARDED_TRIGGERS: &str = r#"
+DROP TRIGGER IF EXISTS observations_fts_update;
+DROP TRIGGER IF EXISTS observations_fts_delete;
+CREATE TRIGGER observations_fts_update
+AFTER UPDATE ON observations
+BEGIN
+  INSERT INTO observations_fts(observations_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+  INSERT INTO observations_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
+END;
+CREATE TRIGGER observations_fts_delete
+AFTER DELETE ON observations
+BEGIN
+  INSERT INTO observations_fts(observations_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+END;
+"#;
+
+/// Rebuild `observations_fts` from the non-redacted rows only. Never use FTS5's
+/// `'rebuild'` here: it re-indexes every content row, redacted ones included.
+const MIGRATION_009_REPAIR_FTS: &str = r#"
+INSERT INTO observations_fts(observations_fts) VALUES ('delete-all');
+INSERT INTO observations_fts(rowid, content)
+  SELECT rowid, content FROM observations WHERE redacted = 0;
+"#;
+
+const MIGRATION_009_RECORD: &str = r#"
+INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+  VALUES (9, '009_fts_redacted_guard', unixepoch('subsec') * 1000);
+"#;
+
+/// Apply migration 009 inside one immediate transaction: swap in the guarded
+/// triggers, repair the index if it is damaged, and record row 9. Re-checks
+/// row 9 under the lock, so a racing opener that loses does nothing. Legacy
+/// databases without `observations_fts` only record the row.
+fn migrate_009(conn: &Connection) -> StoreResult<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 9)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !already {
+        let has_fts: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_fts {
+            tx.execute_batch(MIGRATION_009_GUARDED_TRIGGERS)?;
+            if observations_fts_damaged(&tx)? {
+                tx.execute_batch(MIGRATION_009_REPAIR_FTS)?;
+            }
+        }
+        tx.execute_batch(MIGRATION_009_RECORD)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Whether `observations_fts` disagrees with the rows it should index.
+///
+/// FTS5's `'integrity-check'` can't answer this: it reports every selectively
+/// indexed external-content table as malformed. Instead, compare FTS5's
+/// averages record (block 1 of `observations_fts_data`, whose first varint is
+/// the number of indexed rows) with the number of non-redacted observations.
+/// Every stray `'delete'` the old triggers sent lowered that count by one, so
+/// a GH-321 store always differs. A store with no redacted row can't have been
+/// damaged that way, and is never re-indexed. A missing or unreadable record
+/// counts as damaged, the safe direction: the repair is always correct, only
+/// slower.
+fn observations_fts_damaged(conn: &Connection) -> StoreResult<bool> {
+    let any_redacted: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM observations WHERE redacted = 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !any_redacted {
+        return Ok(false);
+    }
+    let averages: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT block FROM observations_fts_data WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(indexed_rows) = averages.as_deref().and_then(read_sqlite_varint) else {
+        return Ok(true);
+    };
+    let live_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM observations WHERE redacted = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(i64::try_from(indexed_rows).ok() != Some(live_rows))
+}
+
+/// Decode the SQLite varint at the start of `buf` (big-endian, 7 bits per byte
+/// with a continuation bit, the ninth byte contributing all 8 bits), as FTS5
+/// uses for its averages record. `None` if `buf` ends mid-varint.
+fn read_sqlite_varint(buf: &[u8]) -> Option<u64> {
+    let mut value: u64 = 0;
+    for (i, &byte) in buf.iter().enumerate().take(9) {
+        if i == 8 {
+            return Some((value << 8) | u64::from(byte));
+        }
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
 
 /// Database open options.
 #[derive(Debug, Clone, Default)]
@@ -398,6 +524,14 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
         if !has_rev_8 {
             conn.execute_batch(MIGRATION_008_OBSERVATION_META)?;
         }
+        let has_rev_9: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 9)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_rev_9 {
+            migrate_009(conn)?;
+        }
     }
     Ok(())
 }
@@ -405,6 +539,19 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_sqlite_varint_decodes_known_encodings() {
+        assert_eq!(read_sqlite_varint(&[0x00]), Some(0));
+        assert_eq!(read_sqlite_varint(&[0x7f, 0xff]), Some(127));
+        assert_eq!(read_sqlite_varint(&[0x81, 0x00]), Some(128));
+        // 220_000 → 7-bit groups 13, 54, 96.
+        assert_eq!(read_sqlite_varint(&[0x8d, 0xb6, 0x60]), Some(220_000));
+        // Nine bytes: the last contributes all 8 bits.
+        assert_eq!(read_sqlite_varint(&[0xff; 9]), Some(u64::MAX));
+        assert_eq!(read_sqlite_varint(&[]), None);
+        assert_eq!(read_sqlite_varint(&[0x80]), None);
+    }
 
     #[test]
     fn validate_db_path_accepts_harmless_adjacent_dots() {
