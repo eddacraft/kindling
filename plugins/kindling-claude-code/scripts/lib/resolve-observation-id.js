@@ -1,5 +1,5 @@
 /**
- * Resolve a `/memory forget` id against `kindling list observations`.
+ * Resolve a `/kindling:memory-forget` id against `kindling list observations`.
  *
  * The CLI list is newest-first and `--limit` has no offset, so the plugin used
  * to scan only the first 500 rows. Exact ids older than that window were
