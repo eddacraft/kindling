@@ -33,7 +33,9 @@ pub fn run_pin(args: PinArgs, via_daemon: bool) -> CliResult {
     let target_type = parse_target_type(&args.target_type)?;
     // Scope the pin to the project root the hooks send as `repoId` when they
     // ask for session-start and pre-compact context, so the pin is injected
-    // there. An unscoped pin matches no project and is never injected.
+    // there. An unscoped pin matches no project and is never injected. The
+    // scope is deliberately independent of the target and of the transport:
+    // observation and summary pins, embedded or daemon, are scoped the same.
     let repo = match &args.repo {
         Some(repo) => repo.clone(),
         None => current_project_root()?,

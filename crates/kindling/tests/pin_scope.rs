@@ -70,6 +70,14 @@ impl Workspace {
         self.command(cwd, args).output().expect("run kindling")
     }
 
+    fn run_with_env(&self, cwd: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+        let mut cmd = self.command(cwd, args);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("run kindling")
+    }
+
     /// `kindling hook session-start` for `project`, returning the injected
     /// `additionalContext` (empty when nothing is injected).
     fn session_start_context(&self, project: &Path, session_id: &str) -> String {
@@ -151,14 +159,14 @@ fn injected_pin_notes(service: &KindlingService, root: &Path) -> Vec<String> {
     notes
 }
 
-/// Over the daemon: a pin made in `alpha` carries alpha's root, appears in
-/// alpha's session-start injection, and not in beta's.
+/// Start an in-process daemon on the workspace's default socket (what both the
+/// CLI and the hooks resolve from the temp `HOME`).
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn via_daemon_pin_is_injected_for_its_project_only() {
+async fn start_daemon(
+    ws: &Workspace,
+) -> tokio::task::JoinHandle<Result<(), kindling_server::ServerError>> {
     use std::time::Duration;
 
-    let ws = Workspace::new();
     let kindling_home = ws.kindling_home();
     std::fs::create_dir_all(&kindling_home).unwrap();
     let socket = kindling_home.join("kindling.sock");
@@ -178,6 +186,16 @@ async fn via_daemon_pin_is_injected_for_its_project_only() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(socket.exists(), "daemon socket never appeared");
+    handle
+}
+
+/// Over the daemon: a pin made in `alpha` carries alpha's root, appears in
+/// alpha's session-start injection, and not in beta's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_pin_is_injected_for_its_project_only() {
+    let ws = Workspace::new();
+    let daemon = start_daemon(&ws).await;
 
     let ws = std::sync::Arc::new(ws);
     let (pin, alpha_ctx, beta_ctx) = tokio::task::spawn_blocking({
@@ -212,8 +230,8 @@ async fn via_daemon_pin_is_injected_for_its_project_only() {
     })
     .await
     .unwrap();
-    handle.abort();
-    let _ = handle.await;
+    daemon.abort();
+    let _ = daemon.await;
 
     assert_success(&pin);
     let pinned = json_stdout(&pin);
@@ -340,5 +358,162 @@ fn embedded_pin_with_explicit_db_is_scoped_to_the_project() {
     assert_eq!(
         injected_pin_notes(&service, &ws.beta),
         vec!["explicit repo".to_string()]
+    );
+}
+
+/// Over the daemon from a subdirectory: the pin is scoped to the repository
+/// root, not the subdirectory, so the root's session start injects it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_pin_from_a_subdir_is_injected_at_the_repo_root() {
+    let ws = Workspace::new();
+    let daemon = start_daemon(&ws).await;
+    let nested = ws.alpha.join("src").join("deep");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let ws = std::sync::Arc::new(ws);
+    let (pin, ctx) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        move || {
+            let log = ws.run(&nested, &["--via-daemon", "log", "deep work", "--json"]);
+            assert_success(&log);
+            let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+            let pin = ws.run(
+                &nested,
+                &[
+                    "--via-daemon",
+                    "pin",
+                    "observation",
+                    &obs_id,
+                    "--note",
+                    "pinned from a subdir",
+                    "--json",
+                ],
+            );
+            let ctx = ws.session_start_context(&ws.alpha, "alpha-next");
+            (pin, ctx)
+        }
+    })
+    .await
+    .unwrap();
+    daemon.abort();
+    let _ = daemon.await;
+
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&ws.alpha))
+    );
+    assert!(
+        ctx.contains("## Pinned Items") && ctx.contains("pinned from a subdir"),
+        "the repo root's session start should inject the pin, got: {ctx:?}"
+    );
+}
+
+/// `KINDLING_REPO_ROOT` decides the project root when the command runs inside
+/// it, exactly as it does for the hooks, so the pin's `repoId` is the override
+/// value session-start queries with.
+#[test]
+fn embedded_pin_honours_kindling_repo_root_from_a_subdir() {
+    let ws = Workspace::new();
+    // A non-Git tree, so the override (not Git) decides the root.
+    let outer = ws.home.join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+    let envs: &[(&str, &Path)] = &[("KINDLING_REPO_ROOT", &outer)];
+
+    let log = ws.run_with_env(&inner, &["log", "override", "--db", db, "--json"], envs);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+    let pin = ws.run_with_env(
+        &inner,
+        &[
+            "pin",
+            "observation",
+            &obs_id,
+            "--note",
+            "override root",
+            "--db",
+            db,
+            "--json",
+        ],
+        envs,
+    );
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&outer))
+    );
+
+    let service = KindlingService::open(Path::new(db)).unwrap();
+    assert_eq!(
+        injected_pin_notes(&service, &outer),
+        vec!["override root".to_string()]
+    );
+    assert!(injected_pin_notes(&service, &inner).is_empty());
+}
+
+/// Outside any Git repository, the project root falls back to the working
+/// directory, as it does for the hooks.
+#[test]
+fn embedded_pin_outside_git_is_scoped_to_the_cwd() {
+    let ws = Workspace::new();
+    let plain = ws.home.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let log = ws.run(&plain, &["log", "plain dir", "--db", db, "--json"]);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+    let pin = ws.run(
+        &plain,
+        &[
+            "pin",
+            "observation",
+            &obs_id,
+            "--note",
+            "cwd root",
+            "--db",
+            db,
+            "--json",
+        ],
+    );
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&plain))
+    );
+
+    let service = KindlingService::open(Path::new(db)).unwrap();
+    assert_eq!(
+        injected_pin_notes(&service, &plain),
+        vec!["cwd root".to_string()]
+    );
+}
+
+/// An empty `--repo` is rejected rather than stored as a scope no project
+/// root can match.
+#[test]
+fn empty_repo_is_rejected() {
+    let ws = Workspace::new();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let out = ws.run(
+        &ws.alpha,
+        &["pin", "observation", "obs_x", "--repo", "", "--db", db],
+    );
+    assert!(!out.status.success(), "empty --repo must be rejected");
+    assert!(
+        support::stderr(&out).contains("--repo"),
+        "error should name the flag, got: {}",
+        support::stderr(&out)
+    );
+    assert!(
+        !Path::new(db).exists(),
+        "argument errors must not open the database"
     );
 }

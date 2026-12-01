@@ -297,7 +297,11 @@ pub struct PinArgs {
 
     /// Repository scope ID (default: the project root, the scope session-start
     /// context is read from).
-    #[arg(long, value_name = "id")]
+    #[arg(
+        long,
+        value_name = "id",
+        value_parser = clap::builder::NonEmptyStringValueParser::new()
+    )]
     pub repo: Option<String>,
 
     #[command(flatten)]
