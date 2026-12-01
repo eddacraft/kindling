@@ -94,6 +94,19 @@ impl Workspace {
         session_id: &str,
         envs: &[(&str, &Path)],
     ) -> String {
+        self.hook_context_with_source(hook, project, session_id, envs, "startup")
+    }
+
+    /// [`Self::hook_context`] with an explicit SessionStart `source`
+    /// (`startup`, `compact`, `resume`, ...).
+    fn hook_context_with_source(
+        &self,
+        hook: &str,
+        project: &Path,
+        session_id: &str,
+        envs: &[(&str, &Path)],
+        source: &str,
+    ) -> String {
         let mut cmd = self.command(project, &["hook", hook]);
         for (key, value) in envs {
             cmd.env(key, value);
@@ -107,7 +120,7 @@ impl Workspace {
         let payload = json!({
             "session_id": session_id,
             "cwd": project,
-            "source": "startup",
+            "source": source,
         });
         child
             .stdin
@@ -576,11 +589,12 @@ fn list_pins_filters_by_the_pin_scope() {
     assert_eq!(notes(&["--repo", &beta]), vec!["beta pin"]);
 }
 
-/// Pre-compact context selects pins by the same project scope, so a CLI pin
-/// is preserved across compaction in its project and not in another.
+/// The post-compaction context (SessionStart with `source: "compact"`, which
+/// carries the pre-compact block) selects pins by the same project scope, so a
+/// CLI pin is preserved across compaction in its project and not in another.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn via_daemon_pin_is_in_pre_compact_context_for_its_project_only() {
+async fn via_daemon_pin_is_in_post_compaction_context_for_its_project_only() {
     let ws = Workspace::new();
     let daemon = start_daemon(&ws).await;
 
@@ -605,8 +619,10 @@ async fn via_daemon_pin_is_in_pre_compact_context_for_its_project_only() {
                     "survive compaction",
                 ],
             );
-            let alpha_ctx = ws.hook_context("pre-compact", &ws.alpha, "alpha-s", &[]);
-            let beta_ctx = ws.hook_context("pre-compact", &ws.beta, "beta-s", &[]);
+            let alpha_ctx =
+                ws.hook_context_with_source("session-start", &ws.alpha, "alpha-s", &[], "compact");
+            let beta_ctx =
+                ws.hook_context_with_source("session-start", &ws.beta, "beta-s", &[], "compact");
             (pin, alpha_ctx, beta_ctx)
         }
     })
@@ -617,12 +633,13 @@ async fn via_daemon_pin_is_in_pre_compact_context_for_its_project_only() {
 
     assert_success(&pin);
     assert!(
-        alpha_ctx.contains("Pinned Items") && alpha_ctx.contains("survive compaction"),
-        "alpha's pre-compact context should include the pin, got: {alpha_ctx:?}"
+        alpha_ctx.contains("## Pinned Items (preserve across compaction)")
+            && alpha_ctx.contains("survive compaction"),
+        "alpha's post-compaction context should include the pin, got: {alpha_ctx:?}"
     );
     assert!(
         !beta_ctx.contains("survive compaction"),
-        "beta's pre-compact context must not include alpha's pin, got: {beta_ctx:?}"
+        "beta's post-compaction context must not include alpha's pin, got: {beta_ctx:?}"
     );
 }
 
