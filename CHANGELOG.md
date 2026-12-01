@@ -51,6 +51,8 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **Retrieval now returns the current summary (#339).** The `currentSummary` tier was always empty, because it read the summary of the session's open capsule and summaries are only written when a capsule closes. It now holds the latest summary of a closed capsule in the requested scope, as the [retrieval contract](docs/retrieval-contract.md#tier-2-current-summary-non-evictable) describes. It applies to any scope, including repo-only and unscoped searches, so a new session can see the previous session's summary.
+  - That summary moves out of `candidates` into `currentSummary`. Because it no longer takes part in score normalisation, the scores of the remaining candidates can change when it matched the query. Their ranking formula is unchanged.
 - **VS Code "Kindling: Search Memory" now searches the whole workspace (#312).** Before, it only found observations from the current VS Code window since it last started. It missed earlier editor sessions and everything the CLI, Claude Code hooks or OpenCode captured in the same repo. It now searches the workspace's repo across all sessions, the same as `kindling search`.
 - **Search now returns the true best matches.** Retrieval scored only each type's top text matches before blending in recency, so a recent but weaker match could be left out, and a result's score changed with `maxCandidates`. Every matching observation and summary is now scored first, so results and scores no longer depend on the limit. For queries with more matches than `maxCandidates` (default 10), both the order and the scores themselves may change, so anyone filtering on a score threshold may see different results.
 - Starting kindling from several tools at once can no longer leave two daemons

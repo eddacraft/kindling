@@ -915,14 +915,6 @@
             }
           }
         ],
-        "currentSummary": {
-          "id": "sum-1",
-          "capsuleId": "cap-1",
-          "content": "Session focused on database reliability and deploy fixes",
-          "confidence": 0.9,
-          "createdAt": 1749998200000,
-          "evidenceRefs": ["obs-1", "obs-2"]
-        },
         "candidates": [
           {
             "entity": {
@@ -995,6 +987,18 @@
           },
           {
             "entity": {
+              "id": "sum-1",
+              "capsuleId": "cap-1",
+              "content": "Session focused on database reliability and deploy fixes",
+              "confidence": 0.9,
+              "createdAt": 1749998200000,
+              "evidenceRefs": ["obs-1", "obs-2"]
+            },
+            "score": 0.4614716286,
+            "matchContext": "Session focused on database reliability and deploy fixes"
+          },
+          {
+            "entity": {
               "id": "obs-3",
               "kind": "message",
               "content": "fixed flaky test in retrieval module near the database layer",
@@ -1015,8 +1019,8 @@
           "scopeIds": {
             "sessionId": "sess-1"
           },
-          "totalCandidates": 5,
-          "returnedCandidates": 5,
+          "totalCandidates": 6,
+          "returnedCandidates": 6,
           "truncatedDueToTokenBudget": false,
           "providerUsed": "local-fts"
         }
@@ -1077,14 +1081,6 @@
             }
           }
         ],
-        "currentSummary": {
-          "id": "sum-1",
-          "capsuleId": "cap-1",
-          "content": "Session focused on database reliability and deploy fixes",
-          "confidence": 0.9,
-          "createdAt": 1749998200000,
-          "evidenceRefs": ["obs-1", "obs-2"]
-        },
         "candidates": [
           {
             "entity": {
@@ -1321,15 +1317,19 @@
       },
       "expected": {
         "pins": [],
-        "currentSummary": {
-          "id": "sum-2",
-          "capsuleId": "cap-2",
-          "content": "Investigated database index performance regressions",
-          "confidence": 0.75,
-          "createdAt": 1749308800000,
-          "evidenceRefs": ["obs-8"]
-        },
         "candidates": [
+          {
+            "entity": {
+              "id": "sum-2",
+              "capsuleId": "cap-2",
+              "content": "Investigated database index performance regressions",
+              "confidence": 0.75,
+              "createdAt": 1749308800000,
+              "evidenceRefs": ["obs-8"]
+            },
+            "score": 0.92,
+            "matchContext": "Investigated database index performance regressions"
+          },
           {
             "entity": {
               "id": "obs-8",
@@ -1344,7 +1344,7 @@
               },
               "redacted": false
             },
-            "score": 0.64,
+            "score": 0.29,
             "matchContext": "database tuning notes for the other repository"
           }
         ],
@@ -1353,8 +1353,8 @@
           "scopeIds": {
             "sessionId": "sess-2"
           },
-          "totalCandidates": 1,
-          "returnedCandidates": 1,
+          "totalCandidates": 2,
+          "returnedCandidates": 2,
           "truncatedDueToTokenBudget": false,
           "providerUsed": "local-fts"
         }

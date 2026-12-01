@@ -1,12 +1,16 @@
 //! Retrieval orchestrator.
 //!
-//! Combines pins, the current session summary, and provider candidates into a
+//! Combines pins, the current summary, and provider candidates into a
 //! unified [`RetrieveResult`]. Mirrors `retrieve` in
 //! `packages/kindling-core/src/retrieval/orchestrator.ts`:
 //!
 //! 1. Active pins (non-evictable, always included)
-//! 2. Current session summary (non-evictable if it exists)
+//! 2. Current summary: the latest closed-capsule summary in scope
+//!    (non-evictable if it exists)
 //! 3. Provider candidates (ranked, capped at `max_candidates`)
+//!
+//! Tier 2 deliberately differs from TS, which read the session's open
+//! capsule; see `docs/retrieval-contract.md`.
 //!
 //! Token-budget assembly is deliberately absent: `token_budget` is deprecated
 //! and budgeting is a downstream-system responsibility.
@@ -79,23 +83,13 @@ pub fn retrieve_at(
         }
     }
 
-    // Step 3: current session summary (non-evictable).
-    // The TS orchestrator gates on JS truthiness, so an empty-string session
-    // ID is treated as absent here too.
-    let mut current_summary = None;
-    if let Some(session_id) = options
-        .scope_ids
-        .session_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(capsule) = store.get_open_capsule_for_session(session_id)? {
-            if let Some(summary) = store.get_latest_summary_for_capsule(&capsule.id)? {
-                if !pinned_ids.contains(&summary.id) {
-                    pinned_ids.push(summary.id.clone());
-                }
-                current_summary = Some(summary);
-            }
+    // Step 3: current summary (non-evictable): the latest closed-capsule
+    // summary in scope. Summaries are written when a capsule closes, so an
+    // open capsule has none to offer.
+    let current_summary = store.latest_closed_summary_for_scope(&options.scope_ids)?;
+    if let Some(summary) = &current_summary {
+        if !pinned_ids.contains(&summary.id) {
+            pinned_ids.push(summary.id.clone());
         }
     }
 

@@ -87,7 +87,7 @@ in the `X-Kindling-Project` header.
 : A ranked, top-K query. It returns three **tiers** in a fixed order:
 
 1. **Pins**: every active pin in scope, always included.
-2. **Current summary**: the latest summary for the session's capsule, if one
+2. **Current summary**: the latest summary of a closed capsule in scope, if one
    exists. Always included.
 3. **Candidates** (also called **provider hits**): FTS matches, ranked and capped
    at `maxCandidates`.
