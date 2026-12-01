@@ -1,5 +1,5 @@
 /**
- * Unit tests for `/memory forget` id resolution.
+ * Unit tests for `/kindling:memory-forget` id resolution.
  *
  * These cover the page-window bugs without a `kindling` binary: exact ids past
  * the first page, and prefix matches that only become ambiguous once a later

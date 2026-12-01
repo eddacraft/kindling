@@ -24,6 +24,8 @@ pub fn run(args: BrowseArgs) -> CliResult {
         limit: None,
         metadata: None,
         exported_at: 0,
+        // The viewer never shows generic events; keep payloads out of the HTML.
+        omit_generic_events: true,
     })?;
 
     let data_json = bundle.to_json(false)?;

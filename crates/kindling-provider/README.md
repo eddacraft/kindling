@@ -27,7 +27,7 @@ Use `kindling-provider` when you are:
 kindling retrieval is intentionally layered:
 
 1. **Pins** — user-marked priority memory.
-2. **Current summary** — active capsule/session context.
+2. **Current summary** — the latest closed-capsule summary in scope.
 3. **Provider hits** — ranked local search results with provenance.
 
 That structure keeps retrieval predictable, explainable and suitable for AI-assisted development workflows.
