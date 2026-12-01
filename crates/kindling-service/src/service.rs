@@ -640,7 +640,7 @@ impl KindlingService {
 }
 
 /// Current time in epoch milliseconds.
-fn now_ms() -> Timestamp {
+pub(crate) fn now_ms() -> Timestamp {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock before Unix epoch")

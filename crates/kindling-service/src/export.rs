@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 use kindling_types::{Capsule, Observation, Pin, ScopeIds, Summary, Timestamp};
 
 use crate::error::ServiceResult;
+use crate::service::now_ms;
+use crate::validation::validate_imported_summary;
 use crate::KindlingService;
 
 /// Bundle format version. Mirrors the TS `bundleVersion`/`version` literals.
@@ -228,10 +230,29 @@ impl KindlingService {
     /// ordered observation links are atomic. Failed entities are collected in
     /// `errors` and excluded from the counts; fix their dependencies and retry
     /// the bundle to import them without overwriting successful entities.
+    ///
+    /// Each summary is checked against the write-path summary rules (non-blank
+    /// `capsuleId` and `content`, confidence in `[0, 1]`, non-negative
+    /// `createdAt`), and a summary whose `createdAt` is more than 5 minutes
+    /// after the import time is rejected rather than clamped. A rejected
+    /// summary is skipped and reported in `errors`; the rest of the bundle
+    /// still imports. A dry run applies the same summary checks. Observations,
+    /// capsules and pins are not validated beyond the store's own constraints.
     pub fn import(
         &self,
         bundle: &ExportBundle,
         options: ImportOptions,
+    ) -> ServiceResult<ImportResult> {
+        self.import_at(bundle, options, now_ms())
+    }
+
+    /// [`Self::import`] with an explicit import time `now` (epoch
+    /// milliseconds), against which summary `createdAt` values are checked.
+    pub fn import_at(
+        &self,
+        bundle: &ExportBundle,
+        options: ImportOptions,
+        now: Timestamp,
     ) -> ServiceResult<ImportResult> {
         // Validate structure first (matches restoreFromBundle's pre-check). On
         // a bad version, TS returns the validation errors with zero counts
@@ -247,18 +268,38 @@ impl KindlingService {
             });
         }
 
+        // Summaries are checked up front (no store access needed), so a dry
+        // run reports the same summary rejections a real import would.
+        let mut errors: Vec<String> = Vec::new();
+        let valid_summaries: Vec<&Summary> = bundle
+            .dataset
+            .summaries
+            .iter()
+            .filter(|summary| match validate_imported_summary(summary, now) {
+                Ok(()) => true,
+                Err(problems) => {
+                    let messages: Vec<String> = problems.into_iter().map(|e| e.message).collect();
+                    errors.push(format!(
+                        "Failed to import summary {}: {}",
+                        summary.id,
+                        messages.join("; ")
+                    ));
+                    false
+                }
+            })
+            .collect();
+
         if options.dry_run {
             return Ok(ImportResult {
                 observations: bundle.dataset.observations.len(),
                 capsules: bundle.dataset.capsules.len(),
-                summaries: bundle.dataset.summaries.len(),
+                summaries: valid_summaries.len(),
                 pins: bundle.dataset.pins.len(),
-                errors: Vec::new(),
+                errors,
                 dry_run: true,
             });
         }
 
-        let mut errors: Vec<String> = Vec::new();
         let result = self.store().transaction(|store| {
             let mut observations = 0usize;
             let mut capsules = 0usize;
@@ -283,7 +324,7 @@ impl KindlingService {
                     }
                 }
             }
-            for summary in &bundle.dataset.summaries {
+            for summary in &valid_summaries {
                 match store.import_summary(summary) {
                     Ok(true) => summaries += 1,
                     Ok(false) => {}
@@ -509,6 +550,175 @@ mod tests {
         let result = dest.import(&bundle, ImportOptions::default()).unwrap();
         assert_eq!(result.observations, 0);
         assert!(result.errors.iter().any(|e| e.contains("9.9")));
+    }
+
+    #[test]
+    fn import_rejects_far_future_summary_but_imports_the_rest() {
+        let mut bundle = seeded().export(export_opts()).unwrap();
+        bundle.dataset.summaries[0].created_at = i64::MAX / 2;
+        let dest = KindlingService::open_in_memory().unwrap();
+        let result = dest.import(&bundle, ImportOptions::default()).unwrap();
+        assert_eq!(result.summaries, 0);
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(result.errors[0].contains("s1"), "{:?}", result.errors);
+        assert!(
+            result.errors[0].contains("5 minutes"),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            (result.observations, result.capsules, result.pins),
+            (1, 1, 1)
+        );
+        assert!(dest
+            .export(export_opts())
+            .unwrap()
+            .dataset
+            .summaries
+            .is_empty());
+    }
+
+    /// Fixed import time for the summary-validation tests.
+    const NOW: Timestamp = 1_000_000;
+    const FIVE_MINUTES: Timestamp = 5 * 60 * 1000;
+
+    fn import_now(bundle: &ExportBundle, dry_run: bool) -> (KindlingService, ImportResult) {
+        let dest = KindlingService::open_in_memory().unwrap();
+        let result = dest
+            .import_at(bundle, ImportOptions { dry_run }, NOW)
+            .unwrap();
+        (dest, result)
+    }
+
+    #[test]
+    fn import_rejects_summary_just_past_the_skew_tolerance() {
+        let mut bundle = seeded().export(export_opts()).unwrap();
+        bundle.dataset.summaries[0].created_at = NOW + FIVE_MINUTES + 1;
+        let (dest, result) = import_now(&bundle, false);
+        assert_eq!(result.summaries, 0);
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(result.errors[0].starts_with("Failed to import summary s1: "));
+        assert!(result.errors[0].contains("more than 5 minutes after the import time"));
+        assert_eq!(
+            (result.observations, result.capsules, result.pins),
+            (1, 1, 1)
+        );
+        assert!(dest
+            .export(export_opts())
+            .unwrap()
+            .dataset
+            .summaries
+            .is_empty());
+    }
+
+    #[test]
+    fn import_accepts_summary_exactly_at_the_skew_tolerance() {
+        let mut bundle = seeded().export(export_opts()).unwrap();
+        bundle.dataset.summaries[0].created_at = NOW + FIVE_MINUTES;
+        let (_, result) = import_now(&bundle, false);
+        assert_eq!(result.summaries, 1);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+
+    #[test]
+    fn import_rejects_summaries_that_fail_write_path_validation() {
+        let cases: [(&str, fn(&mut Summary)); 4] = [
+            ("content cannot be empty", |s| s.content = "  ".into()),
+            ("capsuleId cannot be empty", |s| s.capsule_id = "".into()),
+            ("createdAt must be non-negative", |s| s.created_at = -1),
+            ("confidence must be between 0.0 and 1.0", |s| {
+                s.confidence = 1.5
+            }),
+        ];
+        for (message, mutate) in cases {
+            let mut bundle = seeded().export(export_opts()).unwrap();
+            mutate(&mut bundle.dataset.summaries[0]);
+            let (_, result) = import_now(&bundle, false);
+            assert_eq!(result.summaries, 0, "{message}");
+            assert_eq!(
+                result.errors,
+                vec![format!("Failed to import summary s1: {message}")]
+            );
+        }
+    }
+
+    #[test]
+    fn import_keeps_valid_summaries_when_another_is_rejected() {
+        let mut bundle = seeded().export(export_opts()).unwrap();
+        let mut future = bundle.dataset.summaries[0].clone();
+        future.id = "s-future".into();
+        future.created_at = NOW + FIVE_MINUTES + 1;
+        bundle.dataset.summaries.push(future);
+        let (dest, result) = import_now(&bundle, false);
+        assert_eq!(result.summaries, 1);
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(result.errors[0].contains("s-future"));
+        let restored = dest.export(export_opts()).unwrap().dataset.summaries;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, "s1");
+    }
+
+    #[test]
+    fn dry_run_reports_the_same_summary_rejections_without_writing() {
+        let mut bundle = seeded().export(export_opts()).unwrap();
+        let mut future = bundle.dataset.summaries[0].clone();
+        future.id = "s-future".into();
+        future.created_at = NOW + FIVE_MINUTES + 1;
+        bundle.dataset.summaries.push(future);
+        let (dest, dry) = import_now(&bundle, true);
+        assert!(dry.dry_run);
+        assert_eq!(
+            (dry.observations, dry.capsules, dry.summaries, dry.pins),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(dry.errors.len(), 1, "{:?}", dry.errors);
+        assert!(dry.errors[0].contains("s-future"));
+        let stats = dest.store().database_stats().unwrap();
+        assert_eq!(stats.observations, 0);
+        assert!(dest
+            .export(export_opts())
+            .unwrap()
+            .dataset
+            .summaries
+            .is_empty());
+
+        let (_, real) = import_now(&bundle, false);
+        assert_eq!(real.summaries, dry.summaries);
+        assert_eq!(real.errors, dry.errors);
+    }
+
+    #[test]
+    fn rejected_future_summary_cannot_become_the_current_summary() {
+        let mut bundle = seeded().export(export_opts()).unwrap();
+        let mut capsule = bundle.dataset.capsules[0].clone();
+        capsule.id = "c2".into();
+        bundle.dataset.capsules.push(capsule);
+        let mut future = bundle.dataset.summaries[0].clone();
+        future.id = "s-future".into();
+        future.capsule_id = "c2".into();
+        future.content = "stale future summary".into();
+        future.created_at = NOW + 365 * 24 * 60 * 60 * 1000;
+        bundle.dataset.summaries.push(future);
+
+        let (dest, result) = import_now(&bundle, false);
+        assert_eq!((result.capsules, result.summaries), (2, 1));
+        let retrieved = dest
+            .retrieve_at(
+                kindling_types::RetrieveOptions {
+                    query: "anything".into(),
+                    scope_ids: ScopeIds::default(),
+                    token_budget: None,
+                    max_candidates: None,
+                    include_redacted: None,
+                    query_mode: None,
+                },
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            retrieved.current_summary.map(|s| s.id).as_deref(),
+            Some("s1")
+        );
     }
 
     #[test]
