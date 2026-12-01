@@ -1,9 +1,11 @@
 //! Hook type + stdin input shapes.
 //!
 //! `HookInput` is the permissive stdin JSON Claude Code passes to each hook
-//! process. Every field is optional; the dispatcher applies the Node defaults
-//! (`session_id || "unknown"`, `cwd || cwd()`, etc.). Field names match the
-//! snake_case keys the Node scripts read from `context.*`.
+//! process. Every field is optional. Capture applies the Node defaults
+//! (`session_id || "unknown"`, `cwd || cwd()`, etc.); the capsule lifecycle
+//! hooks key the capsule by [`HookInput::session_key`], which has no default.
+//! Field names match the snake_case keys the Node scripts read from
+//! `context.*`.
 //!
 //! The payload is read field by field: a known field whose JSON type is not the
 //! expected one is treated as absent rather than failing the whole parse, so a
@@ -19,8 +21,8 @@ use serde_json::{Map, Value};
 
 use crate::hook::error::HookError;
 
-/// The seven Claude Code hook types this binary handles. The string forms are
-/// the `argv[1]` values the umbrella `kindling hook <type>` passes (PORT-013).
+/// The Claude Code hook types this binary handles. The string forms are the
+/// `argv[1]` values the umbrella `kindling hook <type>` passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookType {
     /// `session-start`: open the session capsule, then inject prior context.
@@ -33,8 +35,12 @@ pub enum HookType {
     UserPromptSubmit,
     /// `subagent-stop`: capture a subagent completion as an observation.
     SubagentStop,
-    /// `stop`: close the session capsule.
+    /// `stop`: the end of a turn (Claude Code fires `Stop` after every
+    /// response). Accepted so existing registrations keep exiting cleanly; it
+    /// does not touch the session capsule.
     Stop,
+    /// `session-end`: close the session capsule.
+    SessionEnd,
     /// `pre-compact`: inject pinned items + latest summary before compaction.
     PreCompact,
 }
@@ -49,6 +55,7 @@ impl HookType {
             "user-prompt-submit" => HookType::UserPromptSubmit,
             "subagent-stop" => HookType::SubagentStop,
             "stop" => HookType::Stop,
+            "session-end" => HookType::SessionEnd,
             "pre-compact" => HookType::PreCompact,
             other => return Err(HookError::UnknownHookType(other.to_string())),
         })
@@ -63,6 +70,7 @@ impl HookType {
             HookType::UserPromptSubmit => "user-prompt-submit",
             HookType::SubagentStop => "subagent-stop",
             HookType::Stop => "stop",
+            HookType::SessionEnd => "session-end",
             HookType::PreCompact => "pre-compact",
         }
     }
@@ -77,6 +85,7 @@ impl HookType {
             HookType::UserPromptSubmit => "UserPromptSubmit",
             HookType::SubagentStop => "SubagentStop",
             HookType::Stop => "Stop",
+            HookType::SessionEnd => "SessionEnd",
             HookType::PreCompact => "PreCompact",
         }
     }
@@ -92,8 +101,9 @@ impl HookType {
 /// other than a JSON object (or map) fails.
 #[derive(Debug, Clone, Default)]
 pub struct HookInput {
-    /// `context.session_id`. Defaulted to `"unknown"` by the dispatcher when
-    /// absent (SessionStart uses a timestamped fallback — see the dispatcher).
+    /// `context.session_id`. Read through [`HookInput::session_key`] for
+    /// capsule lifecycle; captured observations record `"unknown"` when it is
+    /// absent (see [`HookInput::session_id_or_unknown`]).
     pub session_id: Option<String>,
     /// `context.cwd`. Defaulted to the process cwd when absent.
     pub cwd: String,
@@ -130,9 +140,12 @@ pub struct HookInput {
     pub task: Option<String>,
     /// `context.stop_reason` — Stop reason (primary).
     pub stop_reason: Option<String>,
-    /// `context.reason` — Stop reason (alternate).
+    /// `context.reason` — why a session ended (SessionEnd: `clear`, `resume`,
+    /// `logout`, `prompt_input_exit`, `other`); also an alternate Stop reason.
+    /// Not stored: a capsule close has no field for it.
     pub reason: Option<String>,
-    /// `context.summary` — final summary (Stop).
+    /// `context.summary` — a caller-supplied session summary, stored when the
+    /// capsule closes (SessionEnd). Claude Code does not send one.
     pub summary: Option<String>,
     /// `context.source` — how the session started (SessionStart): `startup`,
     /// `resume`, `clear`, `compact` or `fork`.
@@ -265,11 +278,9 @@ impl LenientFields {
     }
 }
 
-/// A normalized view of `HookInput` after applying the Node defaults shared by
-/// every hook: `session_id || "unknown"` and `cwd || process.cwd()`.
-///
-/// SessionStart's session-id fallback (`session-<ts>`) differs and is applied in
-/// the dispatcher, not here.
+/// Normalized views of `HookInput`. Captured observations use the Node defaults
+/// `session_id || "unknown"` and `cwd || process.cwd()`; the capsule key
+/// ([`HookInput::session_key`]) has no default.
 impl HookInput {
     /// The tool's success-case result: `tool_result` when present, otherwise
     /// Claude Code's `tool_response`.
@@ -292,7 +303,24 @@ impl HookInput {
             .or_else(|| self.output.as_deref().filter(non_blank))
     }
 
-    /// `session_id`, defaulting to `"unknown"`.
+    /// The session key that capsule lifecycle hooks use to find the session's
+    /// capsule: `session_id` with surrounding whitespace trimmed, or `None` when
+    /// it is absent or blank. Trimming matches the daemon, which trims the
+    /// `GET /v1/capsules/open?sessionId=` lookup and rejects a blank one.
+    ///
+    /// There is deliberately no fallback. Each hook is a separate process, so a
+    /// generated id could never be derived again by a later hook, and a fixed
+    /// placeholder would let unrelated id-less sessions share one capsule.
+    pub fn session_key(&self) -> Option<&str> {
+        self.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// `session_id`, defaulting to `"unknown"` when absent or empty. This is the
+    /// value recorded in a captured observation's `scopeIds.sessionId`, kept
+    /// byte for byte (not trimmed); it never keys a capsule.
     pub fn session_id_or_unknown(&self) -> String {
         match self.session_id.as_deref() {
             Some(s) if !s.is_empty() => s.to_string(),
@@ -542,6 +570,18 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    /// A wrong-typed `session_id` reads as absent, so it yields no capsule key;
+    /// captured observations still record the `unknown` placeholder.
+    #[test]
+    fn wrong_typed_session_id_has_no_session_key() {
+        for id in [json!(42), json!(["s1"]), json!({"id": "s1"}), json!(true)] {
+            let (input, ignored) = parse_reporting(&json!({"session_id": id, "cwd": "/repo"}));
+            assert_eq!(ignored, ["session_id"], "{id}");
+            assert_eq!(input.session_key(), None, "{id}");
+            assert_eq!(input.session_id_or_unknown(), "unknown", "{id}");
+        }
     }
 
     /// Payloads whose valid known fields sit beside an unknown key holding a

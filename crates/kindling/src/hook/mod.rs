@@ -39,8 +39,9 @@ pub use project::project_root;
 
 /// Pure capture mapping: turn a hook context into the [`ObservationInput`] that
 /// would be appended, with no daemon involved. Returns `None` for hook types
-/// that do not append an observation (`session-start`, `pre-compact`, `stop`)
-/// or when a capture hook has nothing to store (an empty user prompt).
+/// that do not append an observation (`session-start`, `pre-compact`, `stop`,
+/// `session-end`) or when a capture hook has nothing to store (an empty user
+/// prompt).
 ///
 /// Exposed for byte-for-byte parity tests against the Node adapter fixtures;
 /// [`dispatch`] uses the same mapping internally before appending.
@@ -70,14 +71,16 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
             content.map(|content| mapping::map_user_prompt(input, content))
         }
         HookType::SubagentStop => Some(mapping::map_subagent_stop(input)),
-        HookType::SessionStart | HookType::PreCompact | HookType::Stop => None,
+        HookType::SessionStart | HookType::PreCompact | HookType::Stop | HookType::SessionEnd => {
+            None
+        }
     }
 }
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody};
+use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody, Spawner, Transport};
 use kindling_types::{CapsuleType, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -157,7 +160,7 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     // Resolve the project root for DB routing and build the client.
     let cwd = input.cwd_or_process();
     let root = project_root(&cwd);
-    let client = build_client(root).map_err(|e| (label, e))?;
+    let client = build_client(root, hook_type).map_err(|e| (label, e))?;
 
     // Dispatch and print any returned stdout.
     let output = dispatch(hook_type, &input, &client)
@@ -180,22 +183,49 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// Per-request timeout for hook calls to the daemon.
 ///
 /// Claude Code kills a hook after the plugin's `timeout`: 5 s for the capture
-/// hooks (one request each) and 10 s for SessionStart, PreCompact and Stop (at
-/// most two sequential requests). Each request costs at most the 1 s connect
-/// budget plus this timeout, so the worst case is 4 s for a capture hook and
-/// 8 s for a session hook. The hook then logs the timeout and exits 0 on its
-/// own, rather than being killed mid-request.
+/// hooks (one request each) and 10 s for SessionStart (at most two sequential
+/// requests). Each request costs at most the 1 s connect budget plus this
+/// timeout, so the worst case is 4 s for a capture hook and 8 s for
+/// SessionStart. The hook then logs the timeout and exits 0 on its own, rather
+/// than being killed mid-request. PreCompact and Stop make no request.
+///
+/// SessionEnd is the exception: Claude Code gives it about 1.5 s whatever the
+/// plugin says, so a hung daemon gets it killed before this bound. That is
+/// harmless: its output is discarded, it never starts the daemon, and a
+/// capsule left open stays open for recovery (#358).
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
 /// socket override when set, with the hook request budget.
-fn build_client(project_root: String) -> Result<Client, String> {
+///
+/// For `session-end` the client never starts the daemon. Claude Code gives
+/// SessionEnd hooks about 1.5 s in total, and a cold start can take up to the
+/// 1 s connect budget before the two requests that close the capsule, so the
+/// hook could be killed mid-close. See [`session_end`].
+fn build_client(project_root: String, hook_type: HookType) -> Result<Client, String> {
     let mut config = ClientConfig::defaults().map_err(|e| format!("client config: {e}"))?;
     config.project_root = project_root;
     if let Some(sock) = std::env::var_os("KINDLING_SOCK") {
         config.socket_path = sock.into();
     }
+    if hook_type == HookType::SessionEnd {
+        config.spawn = Spawner::custom(|| {
+            Err(std::io::Error::other(
+                "the daemon is not running, and session-end does not start it",
+            ))
+        });
+    }
     Ok(Client::with_config(config).with_request_timeout(HOOK_REQUEST_TIMEOUT))
+}
+
+/// Whether the daemon's endpoint (its socket, or its TCP port file) exists. A
+/// daemon that idled out removes it, so `false` means nothing is listening.
+fn daemon_endpoint_exists(config: &ClientConfig) -> bool {
+    match config.transport {
+        #[cfg(unix)]
+        Transport::Uds => config.socket_path.exists(),
+        Transport::Tcp => config.port_path.exists(),
+    }
 }
 
 /// The hook-event name Claude Code expects in the SessionStart injection
@@ -236,12 +266,17 @@ pub async fn dispatch(
         }
         HookType::UserPromptSubmit => user_prompt_submit(input, client).await,
         HookType::SubagentStop => subagent_stop(input, client).await,
-        HookType::Stop => stop(input, client).await,
+        // Stop is a turn end, not a session end: nothing to do.
+        HookType::Stop => Ok(None),
+        HookType::SessionEnd => session_end(input, client).await,
     }
 }
 
 /// SessionStart: open the session capsule (tolerating an already-open one),
 /// then return the daemon-assembled injection envelope when there is context.
+///
+/// Without a session id no capsule is opened: no later hook could find it, so
+/// it would stay open forever. Context is still injected.
 ///
 /// After compaction (`source: "compact"`) and on resume (`source: "resume"`)
 /// the envelope also carries the daemon's pre-compact block (pinned items and
@@ -249,24 +284,24 @@ pub async fn dispatch(
 /// `additionalContext` is the documented way to add context at those points;
 /// PreCompact output only shapes the compaction summary.
 async fn session_start(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
-    let session_id = session_start_session_id(input);
-    let project_root = client.config().project_root.clone();
+    if let Some(session_id) = input.session_key() {
+        let scope = ScopeIds {
+            session_id: Some(session_id.to_string()),
+            repo_id: Some(client.config().project_root.clone()),
+            ..Default::default()
+        };
 
-    let scope = ScopeIds {
-        session_id: Some(session_id),
-        repo_id: Some(project_root),
-        ..Default::default()
-    };
-
-    // Open the capsule. A 409 means a capsule is already open for this session
-    // (e.g. a re-fired SessionStart) — treat as success, never error.
-    match client
-        .open_capsule(CapsuleType::Session, SESSION_INTENT, scope, None)
-        .await
-    {
-        Ok(_) => {}
-        Err(ClientError::Api { status: 409, .. }) => {}
-        Err(e) => return Err(e.into()),
+        // Open the capsule. A 409 means a capsule is already open for this
+        // session (a `resume` or `compact` SessionStart before SessionEnd):
+        // keep using it, never error.
+        match client
+            .open_capsule(CapsuleType::Session, SESSION_INTENT, scope, None)
+            .await
+        {
+            Ok(_) => {}
+            Err(ClientError::Api { status: 409, .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
 
     // Inject prior context. `KINDLING_MAX_CONTEXT` (default 10) caps recency.
@@ -366,18 +401,34 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
     Ok(None)
 }
 
-/// Stop: close the session's open capsule. No-op (success) when none is open.
-async fn stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
-    let session_id = input.session_id_or_unknown();
-    let capsule = client.get_open_capsule(&session_id).await?;
+/// SessionEnd: close the session's open capsule. No-op (success) when the
+/// payload has no session id or no capsule is open. Only this session's
+/// capsule is closed, so concurrent sessions in the project are unaffected.
+///
+/// Claude Code discards SessionEnd output, so this prints nothing.
+///
+/// It only talks to a daemon that is already running. When none is, it logs
+/// and returns, leaving the capsule open, rather than spending SessionEnd's
+/// short budget starting one. ([`run_hook`] also gives this hook a client that
+/// refuses to spawn, which covers a stale socket left by a crashed daemon.)
+async fn session_end(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
+    let Some(session_id) = input.session_key() else {
+        return Ok(None);
+    };
+    if !daemon_endpoint_exists(client.config()) {
+        eprintln!(
+            "[kindling] SessionEnd: the daemon is not running; leaving the session capsule open"
+        );
+        return Ok(None);
+    }
+    let capsule = client.get_open_capsule(session_id).await?;
     let Some(capsule) = capsule else {
-        // Node warns "session not found" and continues. Nothing to print.
+        // Nothing open for this session (never started, or already ended).
         return Ok(None);
     };
 
-    // Node `onStop` passes `{ reason, summaryContent: summary }`. The daemon's
-    // close body takes `generate_summary` + `summary_content`; generate a
-    // summary only when one was supplied.
+    // The daemon's close body takes `generate_summary` + `summary_content`;
+    // store a summary only when the caller supplied one.
     let summary = input.summary.clone();
     let body = CloseCapsuleBody {
         generate_summary: Some(summary.is_some()),
@@ -402,15 +453,6 @@ fn injection_envelope(event: &str, markdown: &str) -> Result<String, HookError> 
     serde_json::to_string(&value).map_err(|e| HookError::Serialize(e.to_string()))
 }
 
-/// SessionStart session id: `context.session_id` or, when absent, the Node
-/// `session-${Date.now()}` fallback.
-fn session_start_session_id(input: &HookInput) -> String {
-    match input.session_id.as_deref() {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => format!("session-{}", now_ms()),
-    }
-}
-
 /// `KINDLING_MAX_CONTEXT` parsed as a `u32`, defaulting to 10 (matching the Node
 /// `parseInt(... || '10', 10)`; a non-numeric value falls back to the default).
 fn max_context_from_env() -> u32 {
@@ -420,21 +462,12 @@ fn max_context_from_env() -> u32 {
         .unwrap_or(DEFAULT_MAX_CONTEXT)
 }
 
-/// Current epoch milliseconds.
-fn now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hook_type_parses_all_seven() {
+    fn hook_type_parses_all() {
         for (s, expected) in [
             ("session-start", HookType::SessionStart),
             ("post-tool-use", HookType::PostToolUse),
@@ -442,6 +475,7 @@ mod tests {
             ("user-prompt-submit", HookType::UserPromptSubmit),
             ("subagent-stop", HookType::SubagentStop),
             ("stop", HookType::Stop),
+            ("session-end", HookType::SessionEnd),
             ("pre-compact", HookType::PreCompact),
         ] {
             assert_eq!(HookType::parse(s).unwrap(), expected);
@@ -451,6 +485,27 @@ mod tests {
             HookType::parse("nope"),
             Err(HookError::UnknownHookType(_))
         ));
+    }
+
+    #[test]
+    fn session_key_has_no_fallback() {
+        let with = |id: Option<&str>| HookInput {
+            session_id: id.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(with(Some("s1")).session_key(), Some("s1"));
+        assert_eq!(with(Some("")).session_key(), None);
+        assert_eq!(with(None).session_key(), None);
+        // Blank ids have no key, and padding is trimmed, matching the daemon's
+        // trimmed `GET /v1/capsules/open?sessionId=` lookup.
+        assert_eq!(with(Some("   ")).session_key(), None);
+        assert_eq!(with(Some("\t\n")).session_key(), None);
+        assert_eq!(with(Some(" s1 ")).session_key(), Some("s1"));
+        // Captured observations keep recording the `unknown` placeholder, which
+        // never doubles as a capsule key, and the payload's id byte for byte.
+        assert_eq!(with(None).session_id_or_unknown(), "unknown");
+        assert_eq!(with(Some("s1")).session_id_or_unknown(), "s1");
+        assert_eq!(with(Some(" s1 ")).session_id_or_unknown(), " s1 ");
     }
 
     #[test]

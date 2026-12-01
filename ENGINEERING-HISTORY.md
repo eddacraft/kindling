@@ -352,6 +352,45 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Session capsule closes on `SessionEnd`, not `Stop` (#334).** Claude Code
+  fires `Stop` per turn ("when the main Claude Code agent has finished
+  responding") and `SessionEnd` once, with a `reason` (`clear`, `resume`,
+  `logout`, `prompt_input_exit`, `other`); SessionEnd output is discarded and
+  its hooks share a 1.5 s budget that plugin `timeout`s can't raise. Added
+  `HookType::SessionEnd` (`kindling hook session-end`), which closes the
+  session's open capsule by `session_key()` (passing a caller-supplied
+  `summary` through, as `stop` did) and never touches another session's
+  capsule. `HookType::Stop` stays parseable so existing registrations exit
+  cleanly, but dispatches to a no-op. `hooks.json` registers `SessionEnd` and
+  drops `Stop`, so no process is spawned per turn. A repeated SessionStart
+  for a still-open session (`compact`, `resume`) keeps reusing it through the
+  existing 409-as-success path; after `SessionEnd`, a resumed session opens a
+  new capsule because capsules never reopen. The `reason` isn't stored: the
+  close has no field for it and the schema is unchanged. `session-end` never
+  starts the daemon: a cold spawn can use the client's whole 1 s connect
+  budget before the two close requests, so it skips when the daemon's socket
+  (or port file) is missing and gives its client a spawner that refuses, which
+  covers a stale socket. The capsule then stays open for recovery (#358). This
+  uses the existing `Spawner::custom` hook rather than a new client option,
+  because `Spawner` and `ClientConfig` are exhaustive public types in the
+  published `kindling-client`. Hooks route by the payload `cwd`, so a session
+  whose cwd moves into a different repository mid-session captures unattached
+  events there and leaves its capsule open in the first project (routing is
+  tracked in #344).
+- **Hook capsule key without a session id (#335).** SessionStart fell back to
+  `session-<epoch ms>` when the payload had no `session_id`, while Stop and the
+  capture mapping fell back to `"unknown"`, so the capsule could never be found
+  again. A per-process timestamp can't be shared between hook processes, and a
+  fixed placeholder would let unrelated id-less sessions open and close each
+  other's capsule, so there is now no fallback for the capsule key:
+  `HookInput::session_key()` returns the trimmed `session_id`, or `None` when
+  it is missing, empty or blank, and the capsule lifecycle hooks skip capsule
+  work on `None`. Trimming matches the daemon's `GET /v1/capsules/open`, which
+  trims the id and rejects a blank one; without it a blank id opened a
+  capsule the close could never look up, and a padded id was opened padded but
+  looked up trimmed. Captured
+  observations still record `scopeIds.sessionId: "unknown"` (unchanged, Node
+  parity). Covered by hook end-to-end tests in `crates/kindling/tests/e2e.rs`.
 - **CLI pins carry the project scope (#338).** `run_pin`
   (`crates/kindling/src/commands/pin.rs`) passed `scope_ids: None` on both the
   embedded and daemon paths, so `pins.repo_id` was `NULL`. Session-start and
