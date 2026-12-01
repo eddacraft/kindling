@@ -211,12 +211,9 @@ pub async fn unpin(
 /// when no row matches the id. We map that single case to `404`; any other store
 /// failure stays a `500`.
 ///
-/// Note: redaction is NOT idempotent at the store layer. The `observations_fts`
-/// update trigger issues an FTS5 `'delete'` keyed on the *old* content, so a
-/// second forget on an already-redacted row tries to delete the `[redacted]`
-/// placeholder (which was never indexed) and surfaces an FTS error → `500`.
-/// Prefix-resolution / dedup of already-redacted ids is the caller's concern;
-/// this endpoint faithfully forwards whatever the store does.
+/// Forgetting an already-forgotten observation is a no-op and also returns
+/// `204` (GH-321): the store leaves the row untouched, so the FTS index is not
+/// disturbed.
 pub async fn forget_observation(
     State(state): State<AppState>,
     headers: HeaderMap,

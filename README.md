@@ -24,17 +24,17 @@ kindling browse --db ~/.kindling/demo/kindling.db
 
 ## Integrations
 
-| Tool                            | Status    | How                                                                                      |
-| ------------------------------- | --------- | ---------------------------------------------------------------------------------------- |
-| **Plain CLI**                   | Supported | `kindling log`, `search`, `browse`, `demo`                                               |
-| **Claude Code**                 | Supported | Built-in hooks; [plugin](./plugins/kindling-claude-code)                                 |
-| **VS Code / Cursor / Windsurf** | Supported | VSIX: [Cursor and Windsurf quickstart](./docs/quickstart/cursor-windsurf.md)             |
-| **OpenCode**                    | Supported | [`kindling-adapter-opencode`](./packages/kindling-adapter-opencode) (from source)        |
-| **PocketFlow**                  | Supported | [`kindling-adapter-pocketflow`](./packages/kindling-adapter-pocketflow) (from source)    |
-| **Rust SDK**                    | Supported | [`kindling-client`](https://crates.io/crates/kindling-client)                            |
-| **Embedded Rust runtime**       | Supported | [`kindling-runtime`](./crates/kindling-runtime) (daemon in-process, no CLI install)      |
-| **Node client**                 | Supported | [`packages/kindling`](./packages/kindling) (from source)                                 |
-| **Custom adapter**              | Supported | [Cookbook](./docs/adapters/cookbook.md) · [minimal example](./examples/adapter-minimal/) |
+| Tool                            | Status    | How                                                                                                                            |
+| ------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Plain CLI**                   | Supported | `kindling log`, `search`, `browse`, `demo`                                                                                     |
+| **Claude Code**                 | Supported | Built-in hooks; [plugin](./plugins/kindling-claude-code)                                                                       |
+| **VS Code / Cursor / Windsurf** | Supported | VSIX, file saves only (agent activity is not captured): [Cursor and Windsurf quickstart](./docs/quickstart/cursor-windsurf.md) |
+| **OpenCode**                    | Supported | [`kindling-adapter-opencode`](./packages/kindling-adapter-opencode) (from source)                                              |
+| **PocketFlow**                  | Supported | [`kindling-adapter-pocketflow`](./packages/kindling-adapter-pocketflow) (from source)                                          |
+| **Rust SDK**                    | Supported | [`kindling-client`](https://crates.io/crates/kindling-client)                                                                  |
+| **Embedded Rust runtime**       | Supported | [`kindling-runtime`](./crates/kindling-runtime) (daemon in-process, no CLI install)                                            |
+| **Node client**                 | Supported | [`packages/kindling`](./packages/kindling) (from source)                                                                       |
+| **Custom adapter**              | Supported | [Cookbook](./docs/adapters/cookbook.md) · [minimal example](./examples/adapter-minimal/)                                       |
 
 Full matrix: [docs/integrations.md](./docs/integrations.md). No Claude Code? [Quickstart without Claude Code](./docs/quickstart/without-claude-code.md).
 

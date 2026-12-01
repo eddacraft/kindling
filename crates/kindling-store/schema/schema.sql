@@ -35,7 +35,8 @@ INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES
   (5, '005_pragma_user_version',   0),
   (6, '006_scoped_keyset_indexes', 0),
   (7, '007_generic_events',        0),
-  (8, '008_observation_meta',      0);
+  (8, '008_observation_meta',      0),
+  (9, '009_fts_redacted_guard',    0);
 
 -- Atomic units of captured context.
 CREATE TABLE IF NOT EXISTS observations (
@@ -153,17 +154,23 @@ BEGIN
   INSERT INTO observations_fts(rowid, content) VALUES (NEW.rowid, NEW.content);
 END;
 
+-- Redacted rows are never indexed, so the update and delete triggers send
+-- FTS5 a 'delete' only for a row that was (OLD.redacted = 0). A 'delete' for
+-- a row FTS5 never stored silently corrupts the index (GH-321). Never repair
+-- this table with 'rebuild': it would index every redacted row.
 CREATE TRIGGER IF NOT EXISTS observations_fts_update
 AFTER UPDATE ON observations
 BEGIN
-  INSERT INTO observations_fts(observations_fts, rowid, content) VALUES('delete', OLD.rowid, OLD.content);
+  INSERT INTO observations_fts(observations_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
   INSERT INTO observations_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
 END;
 
 CREATE TRIGGER IF NOT EXISTS observations_fts_delete
 AFTER DELETE ON observations
 BEGIN
-  INSERT INTO observations_fts(observations_fts, rowid, content) VALUES('delete', OLD.rowid, OLD.content);
+  INSERT INTO observations_fts(observations_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
 END;
 
 -- summaries_fts sync
