@@ -269,6 +269,29 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Import validates summaries and rejects future `createdAt` (#366).**
+  `KindlingService::import` passed each bundle summary straight to
+  `Store::import_summary`, a plain `INSERT OR IGNORE`, so only the schema's
+  `confidence` CHECK and capsule FK applied. Since #351, tier 2 picks the
+  closed summary in scope with the newest `created_at`, so a far-future
+  imported summary stayed current indefinitely. A new crate-private
+  `validate_imported_summary` (`crates/kindling-service/src/validation.rs`)
+  runs the unchanged write-path `validate_summary` on the summary as given,
+  then rejects `created_at > now + 5 min` (`IMPORT_FUTURE_TOLERANCE_MS`; the
+  boundary itself is accepted). Rejection, not clamping, so no timestamp is
+  invented. Summaries are checked before the dry-run short-circuit, so a dry
+  run reports the same errors and counts only valid summaries; rejected ones
+  are skipped with `Failed to import summary <id>: <messages>` and the rest of
+  the bundle imports. `ImportOptions` and `ImportResult` are not
+  `#[non_exhaustive]`, so the import clock is injected through a new additive
+  `KindlingService::import_at(bundle, options, now)` following the service's
+  `*_at` convention; `import` delegates with the system clock. Observations,
+  capsules and pins are still not validated on import, direct writes are
+  unchanged, and tier-2 ordering is unchanged. A pin whose target summary was
+  rejected still imports and is skipped at retrieval. Tests:
+  `crates/kindling-service/src/export.rs` (tolerance boundary, each validator
+  rule, mixed bundle, dry run, current-summary selection) and
+  `crates/kindling/tests/cli.rs` (`import --json` with a future-dated summary).
 - **CLI pins carry the project scope (#338).** `run_pin`
   (`crates/kindling/src/commands/pin.rs`) passed `scope_ids: None` on both the
   embedded and daemon paths, so `pins.repo_id` was `NULL`. Session-start and

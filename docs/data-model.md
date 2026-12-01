@@ -452,6 +452,14 @@ Stability guarantee:
   `dataset.version` and reject versions they do not recognise (`Unsupported
   bundle version`) rather than silently mis-parsing. Pin on `bundleVersion` to
   detect format changes deterministically.
+- **Import validation.** Each summary is checked against the same rules as a
+  summary written directly (non-empty `capsuleId` and `content`, `confidence`
+  in `[0, 1]`, non-negative `createdAt`). A summary whose `createdAt` is more
+  than 5 minutes after the import time is rejected, not clamped. A rejected
+  summary is skipped and reported in the import `errors`; the rest of the
+  bundle still imports, and a dry run reports the same errors. Observations,
+  capsules and pins are not yet validated on import beyond the store's own
+  constraints.
 - Within a bundle, all entity lists use deterministic ordering (`ts`/`*_at` then
   `id`), so re-exporting unchanged data is byte-stable.
 
