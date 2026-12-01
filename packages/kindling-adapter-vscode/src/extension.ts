@@ -178,11 +178,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 export async function deactivate(): Promise<void> {
   if (capture) {
     try {
-      await capture.closeAll({
-        reason: 'extension_deactivate',
-        summaryContent: 'VS Code editor session ended.',
-        summaryConfidence: 0.5,
-      });
+      await capture.closeOnDeactivate();
       log('Session closed.');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

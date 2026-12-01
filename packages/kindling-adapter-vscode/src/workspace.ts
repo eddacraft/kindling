@@ -56,6 +56,18 @@ function isPathInside(filePath: string, folder: string): boolean {
   return true;
 }
 
+/**
+ * Signals used to close editor capsules when the extension deactivates.
+ *
+ * There is deliberately no summary. Fixed placeholder text says nothing
+ * about the work done, and as the newest closed-capsule summary in the repo
+ * it would become retrieval's current summary and hide a real one written
+ * by another integration (#364).
+ */
+export const DEACTIVATE_CLOSE_SIGNALS: EditorSessionEndSignals = {
+  reason: 'extension_deactivate',
+};
+
 /** Builds a {@link Kindling} client for a workspace folder, or unscoped. */
 export type KindlingFactory = (projectRoot?: string) => Kindling;
 
@@ -157,6 +169,14 @@ export class WorkspaceCapture {
         await handle.manager.onSessionEnd(this.sessionId, signals);
       }
     }
+  }
+
+  /**
+   * Close every session this capture started, as the extension does on
+   * deactivate: no summary is written (see {@link DEACTIVATE_CLOSE_SIGNALS}).
+   */
+  async closeOnDeactivate(): Promise<void> {
+    await this.closeAll(DEACTIVATE_CLOSE_SIGNALS);
   }
 
   /** Session ids with an open capsule in any workspace. */

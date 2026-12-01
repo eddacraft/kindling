@@ -60,7 +60,7 @@ folder from your editor's extensions directory.
 
 ## Overview
 
-The adapter opens a session capsule when the extension activates, records `file_diff` observations when you save files, and closes the capsule with a short summary when the extension deactivates. Optional hooks exist for terminal command capture.
+The adapter opens a session capsule when the extension activates, records `file_diff` observations when you save files, and closes the capsule when the extension deactivates. Closing writes no summary, so the repo's current summary stays the last one written by a tool that has real content to summarise. Optional hooks exist for terminal command capture.
 
 All data stays local. The extension talks to the kindling daemon through the `@eddacraft/kindling` thin client.
 

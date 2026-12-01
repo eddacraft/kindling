@@ -77,7 +77,7 @@ code --install-extension kindling-<version>.vsix
 
 ## What the extension captures
 
-- **Session capsule:** opened when the extension activates, closed with a short
+- **Session capsule:** opened when the extension activates, closed without a
   summary when the window closes.
 - **File saves:** each saved file path becomes a `file_diff` observation.
 - **Selections:** **Kindling: Log Selection** stores the selected text as a
