@@ -45,4 +45,4 @@ if (pin && pin.expiresAt) {
   console.log('  Expires: ' + new Date(pin.expiresAt).toLocaleString());
 }
 console.log('');
-console.log('Use /memory pins to see all pinned items.');
+console.log('Use /kindling:memory-pins to see all pinned items.');

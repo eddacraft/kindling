@@ -772,3 +772,69 @@ async fn post_tool_use_sanitizes_command_assignments_urls_and_provenance_end_to_
 
     daemon.join().await;
 }
+
+/// A daemon that accepts the connection and then never answers must not hold
+/// a capture hook past Claude Code's 5 s hook timeout (#341): the client's
+/// request deadline fires, the hook logs it, and the process still exits 0.
+#[tokio::test]
+async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
+    /// The plugin's `timeout` for capture hooks (`hooks.json`).
+    const CAPTURE_HOOK_BUDGET: Duration = Duration::from_secs(5);
+
+    let home = tempfile::tempdir().unwrap();
+    let socket_path = home.path().join("stalled.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind stalled socket");
+    tokio::spawn(async move {
+        // Accept and hold every connection without ever responding.
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let ctx = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT,
+        "tool_name": "Read", "tool_input": { "file_path": "/x.rs" }
+    })
+    .to_string();
+
+    let start = Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .args(["hook", "post-tool-use"])
+        .env("HOME", home.path())
+        .env("KINDLING_SOCK", &socket_path)
+        .env("KINDLING_REPO_ROOT", REPO_ROOT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn kindling hook");
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin.write_all(ctx.as_bytes()).await.expect("write stdin");
+    }
+    let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("hook hung on a stalled daemon: no request deadline")
+        .expect("await hook");
+    let elapsed = start.elapsed();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "hook must exit 0; stderr: {stderr}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "capture hook prints nothing on failure"
+    );
+    assert!(
+        elapsed < CAPTURE_HOOK_BUDGET,
+        "hook took {elapsed:?}, past Claude Code's {CAPTURE_HOOK_BUDGET:?} capture timeout"
+    );
+    assert!(
+        stderr.contains("timed out after"),
+        "hook should log the request timeout, got: {stderr}"
+    );
+}

@@ -1,0 +1,287 @@
+//! Request-deadline regressions (#341).
+//!
+//! `connect_timeout` bounds only reaching (or spawning) the daemon. Once a
+//! connection is accepted, the HTTP exchange is bounded by the client's
+//! request timeout, so a daemon that accepts and then stalls produces a
+//! transport error instead of hanging the caller.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use kindling_client::{
+    Client, ClientConfig, ClientError, Spawner, Transport, DEFAULT_REQUEST_TIMEOUT,
+};
+use support::{schema_version_u32, TestDaemon};
+
+const PROJECT: &str = "/tmp/kindling-client-test/request-timeout";
+/// Request budget used against the stalled listeners.
+const BUDGET: Duration = Duration::from_millis(200);
+/// Upper bound on how late the deadline may fire (scheduling slack on a busy CI
+/// runner). Far below anything that could be mistaken for a hang.
+const SLACK: Duration = Duration::from_secs(2);
+/// Outer guard so a regression fails the test instead of stalling the suite.
+const GUARD: Duration = Duration::from_secs(10);
+
+/// Accept every connection on `listener` and hold it open without ever
+/// writing a response: a daemon wedged after `accept`.
+#[cfg(unix)]
+fn stall_uds(listener: tokio::net::UnixListener) {
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+}
+
+fn stall_tcp(listener: tokio::net::TcpListener) {
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+}
+
+fn config(socket_path: PathBuf, port_path: PathBuf, transport: Transport) -> ClientConfig {
+    ClientConfig {
+        socket_path,
+        port_path,
+        project_root: PROJECT.to_string(),
+        expected_schema_version: schema_version_u32(),
+        connect_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(10),
+        spawn: Spawner::custom(|| panic!("spawner must not run: the listener is up")),
+        transport,
+        spawn_log_path: None,
+    }
+}
+
+/// A UDS client whose daemon accepts connections and never answers.
+#[cfg(unix)]
+fn stalled_uds_client(dir: &Path) -> Client {
+    let socket_path = dir.join("stalled.sock");
+    stall_uds(tokio::net::UnixListener::bind(&socket_path).expect("bind stalled socket"));
+    Client::with_config(config(socket_path, dir.join("unused.port"), Transport::Uds))
+        .with_request_timeout(BUDGET)
+}
+
+/// Await `fut` under the outer guard and assert it failed with the request
+/// deadline's transport error within `[BUDGET, BUDGET + SLACK)`.
+async fn assert_times_out<T: std::fmt::Debug>(
+    fut: impl std::future::Future<Output = Result<T, ClientError>>,
+) {
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(GUARD, fut)
+        .await
+        .expect("client call hung past the outer guard: no request deadline");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= BUDGET,
+        "deadline fired before the budget: {elapsed:?} < {BUDGET:?}"
+    );
+    assert!(
+        elapsed < BUDGET + SLACK,
+        "deadline fired too late: {elapsed:?}"
+    );
+    match outcome {
+        Err(ClientError::Http(msg)) => assert!(
+            msg.contains("timed out after"),
+            "timeout error should say so: {msg}"
+        ),
+        other => panic!("expected ClientError::Http timeout, got {other:?}"),
+    }
+}
+
+#[test]
+fn default_request_timeout_is_thirty_seconds() {
+    assert_eq!(DEFAULT_REQUEST_TIMEOUT, Duration::from_secs(30));
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::with_config(config(
+        dir.path().join("k.sock"),
+        dir.path().join("k.port"),
+        Transport::default(),
+    ));
+    assert_eq!(client.request_timeout(), DEFAULT_REQUEST_TIMEOUT);
+    let tuned = client.with_request_timeout(Duration::from_secs(3));
+    assert_eq!(tuned.request_timeout(), Duration::from_secs(3));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_uds_daemon_times_out_bodyless_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = stalled_uds_client(dir.path());
+    assert_times_out(client.health()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_uds_daemon_times_out_request_with_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = stalled_uds_client(dir.path());
+    assert_times_out(client.append_observation(message_input("stalled"), None, None)).await;
+}
+
+#[tokio::test]
+async fn stalled_tcp_daemon_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind stalled TCP listener");
+    let port = listener.local_addr().unwrap().port();
+    let port_path = dir.path().join("kindling.port");
+    std::fs::write(&port_path, port.to_string()).unwrap();
+    std::fs::write(dir.path().join("kindling.token"), "test-token").unwrap();
+    stall_tcp(listener);
+
+    let client = Client::with_config(config(
+        dir.path().join("unused.sock"),
+        port_path,
+        Transport::Tcp,
+    ))
+    .with_request_timeout(BUDGET);
+    assert_times_out(client.health()).await;
+}
+
+/// A daemon that sends the status line and headers, then never sends the
+/// promised body, is still cut off by the deadline: it covers reading the body,
+/// not just the handshake and the request. The connection is released, so the
+/// daemon side sees EOF once the client gives up.
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_response_body_times_out_and_releases_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("stalled-body.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind socket");
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        // Read the request head, then promise a body that never comes.
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.expect("read request");
+            assert!(n > 0, "client closed before sending its request");
+            request.extend_from_slice(&buf[..n]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  content-length: 1024\r\n\r\n{\"version\":",
+            )
+            .await
+            .expect("write partial response");
+        // Hold the connection open until the client drops it.
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = eof_tx.send(());
+    });
+
+    let client = Client::with_config(config(
+        socket_path,
+        dir.path().join("unused.port"),
+        Transport::Uds,
+    ))
+    .with_request_timeout(BUDGET);
+    assert_times_out(client.health()).await;
+
+    tokio::time::timeout(SLACK, eof_rx)
+        .await
+        .expect("connection still open after the timeout: not released")
+        .expect("listener task ended without seeing EOF");
+}
+
+/// A responsive daemon is unaffected by a tight (but realistic) budget, across
+/// bodyless, body-carrying, and data-endpoint calls on one client.
+#[cfg(unix)]
+#[tokio::test]
+async fn responsive_daemon_is_unaffected_by_request_timeout() {
+    let daemon = TestDaemon::start().await;
+    // Warm up with the default budget: the first data call creates the project
+    // database, which can take many seconds on a slow disk and is not what this
+    // test measures.
+    let capsule = daemon
+        .client(PROJECT)
+        .open_capsule(
+            kindling_client::CapsuleType::Session,
+            "request timeout",
+            kindling_client::ScopeIds {
+                session_id: Some("s-timeout".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("open capsule (creates the project database)");
+
+    let client = daemon
+        .client(PROJECT)
+        .with_request_timeout(Duration::from_secs(2));
+    client.health().await.expect("health within budget");
+    client
+        .append_observation(message_input("fits in the budget"), None, None)
+        .await
+        .expect("append within budget");
+    let open = client
+        .get_open_capsule("s-timeout")
+        .await
+        .expect("query within budget")
+        .expect("capsule is open");
+    assert_eq!(open.id, capsule.id);
+}
+
+/// A request timeout is a connectivity failure for durable emit: the append is
+/// spooled for later replay rather than propagated.
+#[cfg(all(unix, feature = "spool"))]
+#[tokio::test]
+async fn spooled_client_spools_append_that_times_out() {
+    use kindling_client::spool::{AppendOutcome, SpooledClient};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool_path = dir.path().join("spool.ndjson");
+    let spooled = SpooledClient::new(stalled_uds_client(dir.path()), spool_path.clone());
+
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(
+        GUARD,
+        spooled.append_observation(message_input("spool me"), None, None),
+    )
+    .await
+    .expect("spooled append hung past the outer guard")
+    .expect("a timeout must spool, not propagate");
+    assert!(start.elapsed() < BUDGET + SLACK);
+    assert!(
+        matches!(outcome, AppendOutcome::Spooled),
+        "expected Spooled, got {outcome:?}"
+    );
+
+    let status = spooled.spool_status().await.expect("spool status");
+    assert_eq!(status.pending_count, 1);
+    let spooled_text = std::fs::read_to_string(&spool_path).expect("spool file written");
+    assert!(spooled_text.contains("spool me"));
+}
+
+fn message_input(content: &str) -> kindling_client::ObservationInput {
+    kindling_client::ObservationInput {
+        id: None,
+        kind: kindling_client::ObservationKind::Message,
+        content: content.to_string(),
+        provenance: None,
+        ts: None,
+        scope_ids: kindling_client::ScopeIds {
+            session_id: Some("s1".to_string()),
+            repo_id: Some(PROJECT.to_string()),
+            ..Default::default()
+        },
+        redacted: None,
+    }
+}
