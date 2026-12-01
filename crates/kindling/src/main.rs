@@ -74,6 +74,6 @@ fn delegate_to_cli() -> ExitCode {
 fn hook_usage() -> &'static str {
     "usage: kindling hook <type>\n  \
      type: session-start | post-tool-use | post-tool-use-failure | \
-     user-prompt-submit | subagent-stop | stop | pre-compact\n\
+     user-prompt-submit | subagent-stop | stop | session-end | pre-compact\n\
      (reads the Claude Code hook context as JSON on stdin; always exits 0)"
 }

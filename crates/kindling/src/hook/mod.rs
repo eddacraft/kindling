@@ -38,8 +38,9 @@ pub use project::project_root;
 
 /// Pure capture mapping: turn a hook context into the [`ObservationInput`] that
 /// would be appended, with no daemon involved. Returns `None` for hook types
-/// that do not append an observation (`session-start`, `pre-compact`, `stop`)
-/// or when a capture hook has nothing to store (an empty user prompt).
+/// that do not append an observation (`session-start`, `pre-compact`, `stop`,
+/// `session-end`) or when a capture hook has nothing to store (an empty user
+/// prompt).
 ///
 /// Exposed for byte-for-byte parity tests against the Node adapter fixtures;
 /// [`dispatch`] uses the same mapping internally before appending.
@@ -69,7 +70,9 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
             content.map(|content| mapping::map_user_prompt(input, content))
         }
         HookType::SubagentStop => Some(mapping::map_subagent_stop(input)),
-        HookType::SessionStart | HookType::PreCompact | HookType::Stop => None,
+        HookType::SessionStart | HookType::PreCompact | HookType::Stop | HookType::SessionEnd => {
+            None
+        }
     }
 }
 
@@ -205,7 +208,9 @@ pub async fn dispatch(
         }
         HookType::UserPromptSubmit => user_prompt_submit(input, client).await,
         HookType::SubagentStop => subagent_stop(input, client).await,
-        HookType::Stop => stop(input, client).await,
+        // Stop is a turn end, not a session end: nothing to do.
+        HookType::Stop => Ok(None),
+        HookType::SessionEnd => session_end(input, client).await,
     }
 }
 
@@ -223,7 +228,8 @@ async fn session_start(input: &HookInput, client: &Client) -> Result<Option<Stri
         };
 
         // Open the capsule. A 409 means a capsule is already open for this
-        // session (e.g. a re-fired SessionStart) — treat as success, never error.
+        // session (a `resume` or `compact` SessionStart before SessionEnd):
+        // keep using it, never error.
         match client
             .open_capsule(CapsuleType::Session, SESSION_INTENT, scope, None)
             .await
@@ -303,21 +309,23 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
     Ok(None)
 }
 
-/// Stop: close the session's open capsule. No-op (success) when the payload
-/// has no session id or no capsule is open.
-async fn stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
+/// SessionEnd: close the session's open capsule. No-op (success) when the
+/// payload has no session id or no capsule is open. Only this session's
+/// capsule is closed, so concurrent sessions in the project are unaffected.
+///
+/// Claude Code discards SessionEnd output, so this prints nothing.
+async fn session_end(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     let Some(session_id) = input.session_key() else {
         return Ok(None);
     };
     let capsule = client.get_open_capsule(session_id).await?;
     let Some(capsule) = capsule else {
-        // Node warns "session not found" and continues. Nothing to print.
+        // Nothing open for this session (never started, or already ended).
         return Ok(None);
     };
 
-    // Node `onStop` passes `{ reason, summaryContent: summary }`. The daemon's
-    // close body takes `generate_summary` + `summary_content`; generate a
-    // summary only when one was supplied.
+    // The daemon's close body takes `generate_summary` + `summary_content`;
+    // store a summary only when the caller supplied one.
     let summary = input.summary.clone();
     let body = CloseCapsuleBody {
         generate_summary: Some(summary.is_some()),
@@ -356,7 +364,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hook_type_parses_all_seven() {
+    fn hook_type_parses_all() {
         for (s, expected) in [
             ("session-start", HookType::SessionStart),
             ("post-tool-use", HookType::PostToolUse),
@@ -364,6 +372,7 @@ mod tests {
             ("user-prompt-submit", HookType::UserPromptSubmit),
             ("subagent-stop", HookType::SubagentStop),
             ("stop", HookType::Stop),
+            ("session-end", HookType::SessionEnd),
             ("pre-compact", HookType::PreCompact),
         ] {
             assert_eq!(HookType::parse(s).unwrap(), expected);

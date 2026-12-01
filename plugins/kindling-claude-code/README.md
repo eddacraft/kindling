@@ -45,7 +45,7 @@ When you start a Claude Code session, kindling:
 2. **Injects prior context** from previous sessions in this project
 3. **Captures tool calls** (Read, Write, Edit, Bash, etc.). See [Privacy](#privacy) for what is kept.
 4. **Captures your messages** as observations
-5. **Closes the capsule** when the session ends
+5. **Closes the capsule** when the session ends (Claude Code's `SessionEnd`), not after each response
 
 All captured data is stored in a project-scoped SQLite database with FTS5 full-text search.
 

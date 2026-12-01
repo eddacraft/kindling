@@ -69,13 +69,12 @@
         ]
       }
     ],
-    "Stop": [
+    "SessionEnd": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "kindling hook stop",
-            "timeout": 10
+            "command": "kindling hook session-end"
           }
         ]
       }
