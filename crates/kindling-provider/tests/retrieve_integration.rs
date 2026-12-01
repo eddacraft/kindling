@@ -407,6 +407,86 @@ fn current_summary_tie_breaks_deterministically_on_id() {
 }
 
 #[test]
+fn pinned_latest_summary_is_returned_as_a_pin_not_as_current_summary() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    insert_closed_with_summary(
+        &store,
+        "cap-old",
+        session_scope("s1"),
+        "sum-old",
+        NOW - 60_000,
+    );
+    insert_closed_with_summary(&store, "cap-new", session_scope("s1"), "sum-new", NOW);
+    store
+        .insert_pin(&pin("pin-1", PinTargetType::Summary, "sum-new", None))
+        .unwrap();
+    let provider = MockProvider { results: vec![] };
+
+    let result = retrieve_at(&store, &provider, &retrieve_options("test"), NOW).unwrap();
+
+    // No entity appears in two tiers: the pin wins, and tier 2 does not fall
+    // back to the older summary.
+    assert_eq!(result.pins.len(), 1);
+    assert_eq!(entity_id(&result.pins[0].target), "sum-new");
+    assert!(result.current_summary.is_none());
+}
+
+#[test]
+fn current_summary_is_none_for_empty_string_scope_values() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    insert_closed_with_summary(&store, "cap-1", session_scope("s1"), "sum-1", NOW);
+    let provider = MockProvider { results: vec![] };
+
+    let mut opts = retrieve_options("test");
+    opts.scope_ids = session_scope("");
+    let result = retrieve_at(&store, &provider, &opts, NOW).unwrap();
+
+    assert!(result.current_summary.is_none());
+}
+
+#[test]
+fn current_summary_requires_every_scope_dimension_to_match() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    let scope = |session: &str, repo: &str| ScopeIds {
+        session_id: Some(session.to_string()),
+        repo_id: Some(repo.to_string()),
+        ..ScopeIds::default()
+    };
+    insert_closed_with_summary(
+        &store,
+        "cap-match",
+        scope("s1", "repo-a"),
+        "sum-match",
+        NOW - 60_000,
+    );
+    // Newer, but each matches only one of the two dimensions.
+    insert_closed_with_summary(
+        &store,
+        "cap-other-repo",
+        scope("s1", "repo-b"),
+        "sum-other-repo",
+        NOW,
+    );
+    insert_closed_with_summary(
+        &store,
+        "cap-other-session",
+        scope("s2", "repo-a"),
+        "sum-other-session",
+        NOW,
+    );
+    let provider = MockProvider { results: vec![] };
+
+    let mut opts = retrieve_options("test");
+    opts.scope_ids = scope("s1", "repo-a");
+    let result = retrieve_at(&store, &provider, &opts, NOW).unwrap();
+    assert_eq!(current_summary_id(&result), Some("sum-match"));
+
+    opts.scope_ids = scope("s2", "repo-b");
+    let none = retrieve_at(&store, &provider, &opts, NOW).unwrap();
+    assert!(none.current_summary.is_none());
+}
+
+#[test]
 fn includes_provider_candidates() {
     let store = SqliteKindlingStore::open_in_memory().unwrap();
     let provider = MockProvider {
@@ -549,4 +629,57 @@ fn end_to_end_with_local_fts_provider() {
     assert_eq!(result.candidates.len(), 1);
     assert_eq!(entity_id(&result.candidates[0].entity), "obs-hit");
     assert_eq!(result.provenance.provider_used, "local-fts");
+}
+
+#[test]
+fn current_summary_does_not_change_other_candidates_scores() {
+    use kindling_provider::LocalFtsProvider;
+
+    // The same observations, with and without a matching closed summary.
+    let seed = |with_summary: bool| {
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        for (i, content) in [
+            "parser error path refactor",
+            "parser parser parser heavy note",
+            "unrelated parser mention in a longer sentence about tests",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut obs = observation(&format!("obs-{i}"), content, false);
+            obs.ts = NOW - (i as Timestamp) * 86_400_000;
+            store.insert_observation(&obs).unwrap();
+        }
+        if with_summary {
+            store
+                .create_capsule(&closed_capsule("cap-1", session_scope("s1"), NOW))
+                .unwrap();
+            store
+                .insert_summary(&summary("sum-1", "cap-1", "parser parser summary"))
+                .unwrap();
+        }
+        store
+    };
+    let with = seed(true);
+    let without = seed(false);
+
+    let opts = retrieve_options("parser");
+    let a = retrieve_at(&with, &LocalFtsProvider::from_store(&with), &opts, NOW).unwrap();
+    let b = retrieve_at(
+        &without,
+        &LocalFtsProvider::from_store(&without),
+        &opts,
+        NOW,
+    )
+    .unwrap();
+
+    assert_eq!(current_summary_id(&a), Some("sum-1"));
+    let ranked = |r: &kindling_types::RetrieveResult| {
+        r.candidates
+            .iter()
+            .map(|c| (entity_id(&c.entity).to_string(), c.score))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ranked(&a), ranked(&b));
+    assert_eq!(a.provenance.total_candidates, b.provenance.total_candidates);
 }

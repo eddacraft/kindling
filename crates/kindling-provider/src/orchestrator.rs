@@ -85,12 +85,14 @@ pub fn retrieve_at(
 
     // Step 3: current summary (non-evictable): the latest closed-capsule
     // summary in scope. Summaries are written when a capsule closes, so an
-    // open capsule has none to offer.
-    let current_summary = store.latest_closed_summary_for_scope(&options.scope_ids)?;
+    // open capsule has none to offer. No entity appears in two tiers: when
+    // that summary is already pinned it is returned as a pin, and the tier is
+    // left empty rather than falling back to an older summary.
+    let current_summary = store
+        .latest_closed_summary_for_scope(&options.scope_ids)?
+        .filter(|summary| !pinned_ids.contains(&summary.id));
     if let Some(summary) = &current_summary {
-        if !pinned_ids.contains(&summary.id) {
-            pinned_ids.push(summary.id.clone());
-        }
+        pinned_ids.push(summary.id.clone());
     }
 
     // Step 4: provider candidates, excluding pinned IDs and the current summary.
