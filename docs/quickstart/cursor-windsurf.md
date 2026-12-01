@@ -77,7 +77,7 @@ code --install-extension kindling-<version>.vsix
 
 ## What the extension captures
 
-- **Session capsule:** opened when the extension activates, closed with a short
+- **Session capsule:** opened when the extension activates, closed without a
   summary when the window closes.
 - **File saves:** each saved file path becomes a `file_diff` observation.
 - **Selections:** **Kindling: Log Selection** stores the selected text as a
@@ -87,9 +87,12 @@ The extension does not capture your AI assistant's chat, tool calls or terminal
 commands. To capture those, log them with the CLI (`kindling log`) or build an
 adapter; see the [integrations matrix](../integrations.md).
 
-**Kindling: Search Memory** searches the current editor session in the open
-workspace. To search everything kindling holds for the project, run
-`kindling search` from a terminal in the project's root folder.
+**Kindling: Search Memory** searches the memory of the workspace folder you are
+working in, across all of its sessions, and prints the results in the
+**Kindling** output channel. It shows the same three tiers as `kindling search`,
+in this order: your pins (with any note), the current summary (the latest
+summary of a closed session in that folder), then the ranked matches. The
+`Found:` line counts the ranked matches only.
 
 ## Update or remove
 
