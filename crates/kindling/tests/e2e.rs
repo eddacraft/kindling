@@ -956,6 +956,48 @@ async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
     daemon.join().await;
 }
 
+/// A blank session id has no key: start opens no capsule and session-end
+/// closes nothing. A padded id keys the capsule by its trimmed form, so its
+/// start and end open and close the same capsule (the daemon trims the open-capsule
+/// lookup) and leave other sessions alone.
+#[tokio::test]
+async fn blank_and_padded_session_ids_never_orphan_a_capsule() {
+    let daemon = Daemon::start().await;
+    let run = |hook_type: &'static str, session_id: &'static str| {
+        let payload = json!({ "session_id": session_id, "cwd": REPO_ROOT }).to_string();
+        let daemon = &daemon;
+        async move {
+            let (ok, _) = daemon.run_hook(hook_type, &payload).await;
+            assert!(ok, "{hook_type} exits 0 for {session_id:?}");
+        }
+    };
+
+    run("session-start", "other").await;
+    for blank in ["   ", "\t\n"] {
+        run("session-start", blank).await;
+        run("session-end", blank).await;
+    }
+    run("session-start", " pad ").await;
+    run("session-end", " pad ").await;
+
+    let store = daemon.open_store();
+    let capsules = store.export_capsules(None).expect("export capsules");
+    let keys: Vec<(&str, CapsuleStatus)> = capsules
+        .iter()
+        .map(|c| (c.scope_ids.session_id.as_deref().unwrap_or(""), c.status))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("other", CapsuleStatus::Open),
+            ("pad", CapsuleStatus::Closed)
+        ],
+        "one capsule per real session, keyed by the trimmed id"
+    );
+
+    daemon.join().await;
+}
+
 /// pre-compact forwards the daemon envelope (or nothing). Empty project → no
 /// envelope, exit 0.
 #[tokio::test]
