@@ -188,17 +188,24 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// Per-request timeout for hook calls to the daemon.
 ///
 /// Claude Code kills a hook after the plugin's `timeout`: 5 s for the capture
-/// hooks (one request each) and 10 s for SessionStart (at most two sequential
-/// requests). Each request costs at most the 1 s connect budget plus this
-/// timeout, so the worst case is 4 s for a capture hook and 8 s for
-/// SessionStart. The hook then logs the timeout and exits 0 on its own, rather
-/// than being killed mid-request. PreCompact and Stop make no request.
+/// hooks and 10 s for SessionStart (at most two sequential requests). Each
+/// request costs at most the 1 s connect budget plus this timeout, so the worst
+/// case is 8 s for SessionStart. A capture hook makes two requests: the
+/// session-capsule lookup, capped as a whole at [`CAPSULE_LOOKUP_TIMEOUT`],
+/// then the append, so a stalled daemon costs it about 4 s. The hook then logs
+/// the timeout and exits 0 on its own, rather than being killed mid-request.
+/// PreCompact and Stop make no request.
 ///
 /// SessionEnd is the exception: Claude Code gives it about 1.5 s whatever the
 /// plugin says, so a hung daemon gets it killed before this bound. That is
 /// harmless: its output is discarded, it never starts the daemon, and a
 /// capsule left open stays open for recovery (#358).
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cap on a capture hook's session-capsule lookup, connect included. A local
+/// lookup takes milliseconds; past this the observation is appended
+/// unattached rather than spending the append's share of the hook budget.
+const CAPSULE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
 /// socket override when set, with the hook request budget.
@@ -416,18 +423,24 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
 ///
 /// A failed lookup is logged and also yields `None`, so attaching can never
 /// cost the observation itself.
+///
+/// The lookup is capped at [`CAPSULE_LOOKUP_TIMEOUT`], so it and the append
+/// together stay inside Claude Code's capture-hook timeout.
 async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client) -> Option<Id> {
     let session_id = input.session_key()?;
-    match client.get_open_capsule(session_id).await {
-        Ok(capsule) => capsule.map(|c| c.id),
-        Err(e) => {
-            eprintln!(
-                "[kindling] {} warning: looking up the session capsule: {e}",
-                hook_type.log_label()
-            );
-            None
-        }
-    }
+    let error =
+        match tokio::time::timeout(CAPSULE_LOOKUP_TIMEOUT, client.get_open_capsule(session_id))
+            .await
+        {
+            Ok(Ok(capsule)) => return capsule.map(|c| c.id),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("timed out after {CAPSULE_LOOKUP_TIMEOUT:?}"),
+        };
+    eprintln!(
+        "[kindling] {} warning: looking up the session capsule: {error}",
+        hook_type.log_label()
+    );
+    None
 }
 
 /// SessionEnd: close the session's open capsule. No-op (success) when the

@@ -981,11 +981,142 @@ async fn capture_without_session_id_attaches_to_no_capsule() {
     daemon.join().await;
 }
 
+/// The capsule lookup uses the trimmed session key: a blank or wrong-typed
+/// `session_id` attaches to no capsule (not even a real session named
+/// `unknown`), and a padded one attaches to its own session's capsule.
+#[tokio::test]
+async fn capture_attaches_by_the_trimmed_session_key_only() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", "unknown", json!({})).await;
+    run_for(&daemon, "session-start", "sess-p", json!({})).await;
+
+    for session_id in [json!("   "), json!(""), json!(42), json!(null)] {
+        let payload = json!({ "session_id": session_id, "cwd": REPO_ROOT, "prompt": "no key" });
+        let (ok, _) = daemon
+            .run_hook("user-prompt-submit", &payload.to_string())
+            .await;
+        assert!(ok, "user-prompt-submit exits 0");
+    }
+    let payload = json!({ "session_id": "  sess-p  ", "cwd": REPO_ROOT, "prompt": "padded" });
+    let (ok, _) = daemon
+        .run_hook("user-prompt-submit", &payload.to_string())
+        .await;
+    assert!(ok, "user-prompt-submit exits 0");
+
+    let store = daemon.open_store();
+    assert!(
+        capsules_for(&store, "unknown")[0]
+            .observation_ids
+            .is_empty(),
+        "an observation without a usable session key attached to a capsule"
+    );
+    let padded = capsules_for(&store, "sess-p");
+    assert_eq!(padded.len(), 1);
+    assert_eq!(
+        padded[0].observation_ids.len(),
+        1,
+        "the padded id attaches to its trimmed session's capsule"
+    );
+
+    daemon.join().await;
+}
+
+/// After session-end, a resumed session gets a new capsule: later
+/// observations attach to it, and the closed capsule keeps only what was
+/// captured while it was open.
+#[tokio::test]
+async fn capture_after_resume_attaches_to_the_new_capsule_not_the_closed_one() {
+    let daemon = Daemon::start().await;
+    run_for(
+        &daemon,
+        "session-start",
+        SESSION,
+        json!({ "source": "startup" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "first" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "session-end",
+        SESSION,
+        json!({ "reason": "resume" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "between" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "session-start",
+        SESSION,
+        json!({ "source": "resume" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "second" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    assert_eq!(observation_ids_for(&store, SESSION).len(), 3);
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(
+        capsules.len(),
+        2,
+        "resume after session-end opens a new capsule"
+    );
+    let (closed, open): (Vec<_>, Vec<_>) = capsules
+        .iter()
+        .partition(|c| c.status == CapsuleStatus::Closed);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        closed[0].observation_ids.len(),
+        1,
+        "nothing attaches to the capsule after it closes"
+    );
+    assert_eq!(
+        open[0].observation_ids.len(),
+        1,
+        "the resumed session's observation attaches to the new capsule"
+    );
+
+    daemon.join().await;
+}
+
 /// A proxy socket in front of the daemon that answers
 /// `GET /v1/capsules/open` with a 500 and forwards every other request. The
 /// client opens one connection per request, so the request line of each
 /// connection decides.
 async fn start_capsule_lookup_failing_proxy(dir: &Path, upstream: PathBuf) -> PathBuf {
+    start_capsule_lookup_proxy(dir, upstream, LookupFault::Error).await
+}
+
+/// How [`start_capsule_lookup_proxy`] breaks `GET /v1/capsules/open`.
+#[derive(Clone, Copy)]
+enum LookupFault {
+    /// Answer with a 500.
+    Error,
+    /// Hold the connection and never answer.
+    Stall,
+}
+
+/// A proxy socket in front of the daemon that breaks `GET /v1/capsules/open`
+/// as `fault` says and forwards every other request.
+async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: LookupFault) -> PathBuf {
     use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
 
@@ -1004,6 +1135,10 @@ async fn start_capsule_lookup_failing_proxy(dir: &Path, upstream: PathBuf) -> Pa
                     }
                 }
                 if head.starts_with(b"GET /v1/capsules/open") {
+                    if let LookupFault::Stall = fault {
+                        // Hold the connection open without ever answering.
+                        std::future::pending::<()>().await;
+                    }
                     let body = r#"{"error":"injected lookup failure"}"#;
                     let response = format!(
                         "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1052,6 +1187,49 @@ async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
     let capsules = capsules_for(&store, SESSION);
     assert_eq!(capsules[0].status, CapsuleStatus::Open);
     assert!(capsules[0].observation_ids.is_empty(), "stored unattached");
+
+    daemon.join().await;
+}
+
+/// A capsule lookup that never answers is abandoned after the lookup cap
+/// (#341's hook budget): the hook logs it, still stores the observation
+/// unattached, and does not spend a full request timeout on the lookup.
+#[tokio::test]
+async fn capture_abandons_a_stalled_capsule_lookup_and_still_stores() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", SESSION, json!({})).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy =
+        start_capsule_lookup_proxy(dir.path(), daemon.socket_path.clone(), LookupFault::Stall)
+            .await;
+    let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "still stored" });
+    let start = Instant::now();
+    let (ok, _stdout, stderr) = daemon
+        .run_hook_on(&proxy, "user-prompt-submit", &payload.to_string())
+        .await;
+    let elapsed = start.elapsed();
+    assert!(ok, "hook exits 0");
+    assert!(
+        stderr.contains("looking up the session capsule: timed out after 1s"),
+        "lookup timeout logged: {stderr:?}"
+    );
+    // The lookup cap is 1 s; the request timeout it replaces is 3 s.
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "lookup not capped: hook took {elapsed:?}"
+    );
+
+    let store = daemon.open_store();
+    assert_eq!(
+        observation_ids_for(&store, SESSION).len(),
+        1,
+        "observation stored"
+    );
+    assert!(
+        capsules_for(&store, SESSION)[0].observation_ids.is_empty(),
+        "stored unattached"
+    );
 
     daemon.join().await;
 }
