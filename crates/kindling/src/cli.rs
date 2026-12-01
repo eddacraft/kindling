@@ -296,16 +296,24 @@ pub struct PinArgs {
     pub ttl: Option<i64>,
 
     /// Repository scope ID (default: the project root, the scope session-start
-    /// context is read from).
-    #[arg(
-        long,
-        value_name = "id",
-        value_parser = clap::builder::NonEmptyStringValueParser::new()
-    )]
+    /// context is read from). This sets only the pin's scope: the pin is still
+    /// stored in the database chosen by `--db` or the current directory.
+    #[arg(long, value_name = "id", value_parser = parse_repo_id)]
     pub repo: Option<String>,
 
     #[command(flatten)]
     pub common: CommonOpts,
+}
+
+/// Parse a `--repo` scope ID, rejecting an empty or whitespace-only value
+/// (it would store a scope no project root can match). The value is kept as
+/// typed: a project root may legitimately contain spaces.
+fn parse_repo_id(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("a repository ID must not be empty or whitespace".to_string())
+    } else {
+        Ok(value.to_string())
+    }
 }
 
 #[derive(Debug, Args)]

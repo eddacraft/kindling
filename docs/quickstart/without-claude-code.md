@@ -127,7 +127,9 @@ kindling pin observation obs_abc123 --note "Root cause identified"
 
 A pin is scoped to the current project root (the same root the Claude Code
 hooks use), so it is also included in that project's session-start context.
-Pass `--repo <id>` to scope it to a different repository ID.
+Pass `--repo <id>` to scope it to a different repository ID. `--repo` sets
+only the scope: the pin is still stored in the current project's database (or
+the `--db` file), so it is not injected into another project's sessions.
 
 ## Optional: daemon mode for multi-tool access
 

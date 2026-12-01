@@ -81,8 +81,24 @@ impl Workspace {
     /// `kindling hook session-start` for `project`, returning the injected
     /// `additionalContext` (empty when nothing is injected).
     fn session_start_context(&self, project: &Path, session_id: &str) -> String {
-        let mut child = self
-            .command(project, &["hook", "session-start"])
+        self.hook_context("session-start", project, session_id, &[])
+    }
+
+    /// Run `kindling hook <hook>` with cwd and payload `cwd` set to `project`,
+    /// returning the injected `additionalContext` (empty when nothing is
+    /// injected).
+    fn hook_context(
+        &self,
+        hook: &str,
+        project: &Path,
+        session_id: &str,
+        envs: &[(&str, &Path)],
+    ) -> String {
+        let mut cmd = self.command(project, &["hook", hook]);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -507,6 +523,173 @@ fn empty_repo_is_rejected() {
         &["pin", "observation", "obs_x", "--repo", "", "--db", db],
     );
     assert!(!out.status.success(), "empty --repo must be rejected");
+    assert!(
+        support::stderr(&out).contains("--repo"),
+        "error should name the flag, got: {}",
+        support::stderr(&out)
+    );
+    assert!(
+        !Path::new(db).exists(),
+        "argument errors must not open the database"
+    );
+}
+
+/// `list pins` filters on the stored scope: unscoped lists every pin, and
+/// `--repo` lists only the pins scoped to that repository.
+#[test]
+fn list_pins_filters_by_the_pin_scope() {
+    let ws = Workspace::new();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let log = ws.run(&ws.alpha, &["log", "shared", "--db", db, "--json"]);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+    for (cwd, note) in [(&ws.alpha, "alpha pin"), (&ws.beta, "beta pin")] {
+        assert_success(&ws.run(
+            cwd,
+            &["pin", "observation", &obs_id, "--note", note, "--db", db],
+        ));
+    }
+
+    let notes = |extra: &[&str]| -> Vec<String> {
+        let mut args = vec!["list", "pins", "--db", db, "--json"];
+        args.extend_from_slice(extra);
+        let out = ws.run(&ws.alpha, &args);
+        assert_success(&out);
+        let mut notes: Vec<String> = json_stdout(&out)
+            .as_array()
+            .expect("pins array")
+            .iter()
+            .map(|p| p["reason"].as_str().unwrap_or_default().to_string())
+            .collect();
+        notes.sort();
+        notes
+    };
+    let alpha = root_str(&ws.alpha);
+    let beta = root_str(&ws.beta);
+
+    assert_eq!(notes(&[]), vec!["alpha pin", "beta pin"]);
+    assert_eq!(notes(&["--repo", &alpha]), vec!["alpha pin"]);
+    assert_eq!(notes(&["--repo", &beta]), vec!["beta pin"]);
+}
+
+/// Pre-compact context selects pins by the same project scope, so a CLI pin
+/// is preserved across compaction in its project and not in another.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_pin_is_in_pre_compact_context_for_its_project_only() {
+    let ws = Workspace::new();
+    let daemon = start_daemon(&ws).await;
+
+    let ws = std::sync::Arc::new(ws);
+    let (pin, alpha_ctx, beta_ctx) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        move || {
+            let log = ws.run(
+                &ws.alpha,
+                &["--via-daemon", "log", "alpha decision", "--json"],
+            );
+            assert_success(&log);
+            let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+            let pin = ws.run(
+                &ws.alpha,
+                &[
+                    "--via-daemon",
+                    "pin",
+                    "observation",
+                    &obs_id,
+                    "--note",
+                    "survive compaction",
+                ],
+            );
+            let alpha_ctx = ws.hook_context("pre-compact", &ws.alpha, "alpha-s", &[]);
+            let beta_ctx = ws.hook_context("pre-compact", &ws.beta, "beta-s", &[]);
+            (pin, alpha_ctx, beta_ctx)
+        }
+    })
+    .await
+    .unwrap();
+    daemon.abort();
+    let _ = daemon.await;
+
+    assert_success(&pin);
+    assert!(
+        alpha_ctx.contains("Pinned Items") && alpha_ctx.contains("survive compaction"),
+        "alpha's pre-compact context should include the pin, got: {alpha_ctx:?}"
+    );
+    assert!(
+        !beta_ctx.contains("survive compaction"),
+        "beta's pre-compact context must not include alpha's pin, got: {beta_ctx:?}"
+    );
+}
+
+/// Over the daemon with `KINDLING_REPO_ROOT`: the pin is scoped to the
+/// override root, and the hooks, given the same override, inject it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_pin_honours_kindling_repo_root() {
+    let ws = Workspace::new();
+    let daemon = start_daemon(&ws).await;
+    // A non-Git tree, so the override (not Git) decides the root.
+    let outer = ws.home.join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+
+    let ws = std::sync::Arc::new(ws);
+    let (pin, ctx) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        let (outer, inner) = (outer.clone(), inner.clone());
+        move || {
+            let envs: &[(&str, &Path)] = &[("KINDLING_REPO_ROOT", &outer)];
+            let log = ws.run_with_env(&inner, &["--via-daemon", "log", "override", "--json"], envs);
+            assert_success(&log);
+            let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+            let pin = ws.run_with_env(
+                &inner,
+                &[
+                    "--via-daemon",
+                    "pin",
+                    "observation",
+                    &obs_id,
+                    "--note",
+                    "override root",
+                    "--json",
+                ],
+                envs,
+            );
+            let ctx = ws.hook_context("session-start", &inner, "next", envs);
+            (pin, ctx)
+        }
+    })
+    .await
+    .unwrap();
+    daemon.abort();
+    let _ = daemon.await;
+
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&outer))
+    );
+    assert!(
+        ctx.contains("## Pinned Items") && ctx.contains("override root"),
+        "session start under the override should inject the pin, got: {ctx:?}"
+    );
+}
+
+/// A whitespace-only `--repo` is rejected like an empty one.
+#[test]
+fn whitespace_repo_is_rejected() {
+    let ws = Workspace::new();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let out = ws.run(
+        &ws.alpha,
+        &["pin", "observation", "obs_x", "--repo", "  ", "--db", db],
+    );
+    assert!(!out.status.success(), "whitespace --repo must be rejected");
     assert!(
         support::stderr(&out).contains("--repo"),
         "error should name the flag, got: {}",
