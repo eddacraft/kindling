@@ -394,6 +394,29 @@ fn claude_code_plugin_hooks_call_real_hook_types() {
     assert!(seen > 0, "hooks.json has no hook commands");
 }
 
+/// Claude Code fires `Stop` after every response and `SessionEnd` once, when
+/// the session ends. The session capsule closes on `SessionEnd`, and `Stop`
+/// (a no-op for the capsule) isn't registered, so no process runs per turn.
+#[test]
+fn claude_code_plugin_closes_the_capsule_on_session_end() {
+    let (_, _, dir, plugin) = plugin_manifests();
+    let hooks = read_json(dir.join(plugin["hooks"].as_str().unwrap()));
+    let commands = |event: &str| -> Vec<String> {
+        hooks["hooks"][event]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|group| group["hooks"].as_array().cloned().unwrap_or_default())
+            .filter_map(|hook| hook["command"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(commands("SessionEnd"), ["kindling hook session-end"]);
+    assert!(
+        commands("Stop").is_empty(),
+        "Stop fires every turn and must not be wired to the capsule lifecycle"
+    );
+}
+
 #[test]
 fn init_claude_code_prints_the_marketplace_install_commands() {
     let (marketplace, entry, _, _) = plugin_manifests();
