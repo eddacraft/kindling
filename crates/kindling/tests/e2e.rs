@@ -492,6 +492,86 @@ async fn session_end_without_open_capsule_is_ok() {
     daemon.join().await;
 }
 
+/// Run `kindling hook <hook_type>` with no daemon running: `KINDLING_SOCK`
+/// points at `socket_path` and `KINDLING_BIN` is a stub that records any
+/// attempt to start the daemon in `marker`. Returns (exit_ok, stderr).
+#[cfg(unix)]
+async fn run_hook_without_daemon(
+    home: &Path,
+    socket_path: &Path,
+    marker: &Path,
+    hook_type: &str,
+    stdin_json: &str,
+) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = home.join("fake-kindling");
+    std::fs::write(&stub, "#!/bin/sh\ntouch \"$KINDLING_SPAWN_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .arg("hook")
+        .arg(hook_type)
+        .env("HOME", home)
+        .env("KINDLING_SOCK", socket_path)
+        .env("KINDLING_REPO_ROOT", REPO_ROOT)
+        .env("KINDLING_BIN", &stub)
+        .env("KINDLING_SPAWN_MARKER", marker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn kindling hook");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(stdin_json.as_bytes()).await.unwrap();
+    }
+    let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("hook timed out")
+        .expect("await hook");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// SessionEnd has a short time budget (about 1.5 s), so session-end never
+/// starts a daemon: with none running it logs, exits 0 and leaves the capsule
+/// open. Covers a missing socket and a stale socket path left by a crash.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_end_does_not_start_the_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "reason": "other" }).to_string();
+
+    // Control: other hooks do start the daemon, so the stub is wired up.
+    let marker = home.path().join("spawned-by-start");
+    let socket = home.path().join("missing.sock");
+    let (ok, _) =
+        run_hook_without_daemon(home.path(), &socket, &marker, "session-start", &payload).await;
+    assert!(ok);
+    assert!(
+        marker.exists(),
+        "session-start should try to start the daemon"
+    );
+
+    let stale = home.path().join("stale.sock");
+    std::fs::write(&stale, b"").unwrap();
+    for socket in [home.path().join("missing.sock"), stale] {
+        let marker = home.path().join("spawned-by-end");
+        let (ok, stderr) =
+            run_hook_without_daemon(home.path(), &socket, &marker, "session-end", &payload).await;
+        assert!(ok, "session-end exits 0 without a daemon");
+        assert!(
+            !marker.exists(),
+            "session-end must not start the daemon ({})",
+            socket.display()
+        );
+        assert!(stderr.contains("SessionEnd"), "logged: {stderr:?}");
+    }
+}
+
 /// A payload without a session id has no key to find a capsule by later, so
 /// session-start opens none. Context is still injected.
 #[tokio::test]

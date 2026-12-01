@@ -78,7 +78,7 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
 
 use std::process::ExitCode;
 
-use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody};
+use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody, Spawner, Transport};
 use kindling_types::{CapsuleType, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -146,7 +146,7 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     // Resolve the project root for DB routing and build the client.
     let cwd = input.cwd_or_process();
     let root = project_root(&cwd);
-    let client = build_client(root).map_err(|e| (label, e))?;
+    let client = build_client(root, hook_type).map_err(|e| (label, e))?;
 
     // Dispatch and print any returned stdout JSON.
     let output = dispatch(hook_type, &input, &client)
@@ -168,13 +168,35 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
 /// socket override when set.
-fn build_client(project_root: String) -> Result<Client, String> {
+///
+/// For `session-end` the client never starts the daemon. Claude Code gives
+/// SessionEnd hooks about 1.5 s in total, and a cold start can take up to the
+/// 1 s connect budget before the two requests that close the capsule, so the
+/// hook could be killed mid-close. See [`session_end`].
+fn build_client(project_root: String, hook_type: HookType) -> Result<Client, String> {
     let mut config = ClientConfig::defaults().map_err(|e| format!("client config: {e}"))?;
     config.project_root = project_root;
     if let Some(sock) = std::env::var_os("KINDLING_SOCK") {
         config.socket_path = sock.into();
     }
+    if hook_type == HookType::SessionEnd {
+        config.spawn = Spawner::custom(|| {
+            Err(std::io::Error::other(
+                "the daemon is not running, and session-end does not start it",
+            ))
+        });
+    }
     Ok(Client::with_config(config))
+}
+
+/// Whether the daemon's endpoint (its socket, or its TCP port file) exists. A
+/// daemon that idled out removes it, so `false` means nothing is listening.
+fn daemon_endpoint_exists(config: &ClientConfig) -> bool {
+    match config.transport {
+        #[cfg(unix)]
+        Transport::Uds => config.socket_path.exists(),
+        Transport::Tcp => config.port_path.exists(),
+    }
 }
 
 /// The hook-event name Claude Code expects in the SessionStart injection
@@ -314,10 +336,21 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
 /// capsule is closed, so concurrent sessions in the project are unaffected.
 ///
 /// Claude Code discards SessionEnd output, so this prints nothing.
+///
+/// It only talks to a daemon that is already running. When none is, it logs
+/// and returns, leaving the capsule open, rather than spending SessionEnd's
+/// short budget starting one. ([`run_hook`] also gives this hook a client that
+/// refuses to spawn, which covers a stale socket left by a crashed daemon.)
 async fn session_end(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     let Some(session_id) = input.session_key() else {
         return Ok(None);
     };
+    if !daemon_endpoint_exists(client.config()) {
+        eprintln!(
+            "[kindling] SessionEnd: the daemon is not running; leaving the session capsule open"
+        );
+        return Ok(None);
+    }
     let capsule = client.get_open_capsule(session_id).await?;
     let Some(capsule) = capsule else {
         // Nothing open for this session (never started, or already ended).
