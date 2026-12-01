@@ -247,6 +247,53 @@ describe.skipIf(!HAS_BINARY)('VS Code capture journey (live daemon)', () => {
     await current.closeAll({ reason: 'window closed' });
   });
 
+  it('closing on deactivate keeps the repo current summary from an earlier real close (#364)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'kindling-vsc-'));
+    const repo = mkdtempSync(join(tmpdir(), 'kindling-vsc-repo-'));
+    tempDirs.push(home, repo);
+    const factory = (projectRoot?: string) =>
+      new Kindling({
+        socketPath: join(home, 'kindling.sock'),
+        ...(projectRoot ? { projectRoot } : {}),
+        binaryPath: BINARY,
+        connectTimeoutMs: 5000,
+      });
+
+    // Another integration closed a capsule in this repo with a real summary.
+    const other = factory(repo);
+    const otherCapsule = await other.openCapsule({
+      kind: 'session',
+      intent: 'opencode session',
+      scopeIds: { sessionId: 'opencode-session', repoId: repo },
+    });
+    await other.closeCapsule(otherCapsule.id, {
+      generateSummary: true,
+      summaryContent: 'Rewrote the deltaTokenizer edge cases',
+      confidence: 0.9,
+    });
+
+    // A newer VS Code window saves a file, then the extension deactivates.
+    const capture = new WorkspaceCapture({
+      sessionId: 'vscode-deactivate',
+      createKindling: factory,
+    });
+    const saved = await capture.captureSave(join(repo, 'src', 'deltaTokenizer.ts'), [repo]);
+    expect(saved.error).toBeUndefined();
+    const vscodeCapsule = await capture.kindlingFor(repo).getOpenCapsule('vscode-deactivate');
+    expect(vscodeCapsule).not.toBeNull();
+    await capture.closeOnDeactivate();
+    expect(await other.getOpenCapsule('vscode-deactivate')).toBeNull();
+
+    const result = await other.retrieve({
+      query: 'deltaTokenizer',
+      scopeIds: { repoId: repo },
+      maxCandidates: 10,
+    });
+    expect(result.currentSummary?.capsuleId).toBe(otherCapsule.id);
+    expect(result.currentSummary?.content).toBe('Rewrote the deltaTokenizer edge cases');
+    expect(result.currentSummary?.capsuleId).not.toBe(vscodeCapsule!.id);
+  });
+
   it('records a save after a failed activation start once the daemon is reachable', async () => {
     const { client, projectRoot } = freshProfile();
     const manager = new EditorSessionManager(client);

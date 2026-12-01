@@ -336,6 +336,18 @@ describe('EditorSessionManager (mocked Kindling)', () => {
       expect(kindling.closeCapsule).toHaveBeenCalledOnce();
     });
 
+    it('still writes an explicit summary for callers that pass one (#364)', async () => {
+      const context = await manager.onSessionStart({ sessionId: 's1' });
+
+      await manager.onSessionEnd('s1', { summaryContent: 'Done', summaryConfidence: 0.9 });
+
+      expect(kindling.closeCapsule).toHaveBeenCalledWith(context.activeCapsuleId, {
+        generateSummary: true,
+        summaryContent: 'Done',
+        confidence: 0.9,
+      });
+    });
+
     it('throws for an unknown session', async () => {
       await expect(manager.onSessionEnd('unknown')).rejects.toThrow('No active session found');
     });

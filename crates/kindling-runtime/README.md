@@ -73,6 +73,39 @@ daemon (`true`) or attached to an existing one (`false`).
 | `External`           | exec `$KINDLING_BIN`, else `kindling` on `PATH`    | `external-spawn`  |
 | `AttachOnly`         | never spawn — attach to a running daemon or error  | (always)          |
 
+## Request timeout
+
+Each request the runtime's client sends has a time budget. The default is 30
+seconds (`kindling_runtime::DEFAULT_REQUEST_TIMEOUT`). A caller on a
+latency-sensitive path, such as a tool-call hook, can set a shorter one:
+
+```rust,no_run
+use std::time::Duration;
+use kindling_runtime::{Runtime, RuntimeConfig};
+
+async fn start() -> Result<Runtime, kindling_runtime::RuntimeError> {
+    let config = RuntimeConfig::embedded("/path/to/my/project")
+        .with_request_timeout(Duration::from_secs(3));
+    Runtime::start(config).await
+}
+```
+
+One budget covers every operation: the start-up health probe, every
+`runtime.client()` call, and every `runtime.spooled_client()` delivery and
+flush. It applies once the daemon has accepted the connection; reaching or
+starting the daemon has its own 5 second budget. A timed-out request returns
+`ClientError::Http`.
+
+A short budget has two trade-offs:
+
+- **More spooled appends.** A timed-out append through `spooled_client()` is
+  treated as a connectivity failure and written to the spool for later replay.
+- **A write can commit after the client gave up.** Under SQLite lock contention
+  the daemon waits up to 5 seconds for the lock, so a write can still commit
+  after a shorter budget expired. Replay is deduplicated by observation id, so
+  the spooled copy is not stored twice. Through the plain `client()`, the call
+  returns an error although the write may have been stored.
+
 ## Feature flags
 
 | Feature           | Default | Pulls                   | Purpose                         |
