@@ -849,7 +849,7 @@ async fn capture_attaches_only_to_its_own_session() {
         assert_eq!(
             attached(&capsules_for(&store, session)[0]),
             observation_ids_for(&store, session),
-            "{session}"
+            "each capsule holds only its own session's observations"
         );
     }
 
