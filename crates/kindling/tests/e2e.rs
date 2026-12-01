@@ -264,6 +264,63 @@ async fn subagent_stop_stores_last_assistant_message() {
     daemon.join().await;
 }
 
+/// A wrong-typed `agent_id` or `last_assistant_message` costs only that
+/// field (#340): the subagent result is still stored, and stderr names the
+/// ignored field.
+#[tokio::test]
+async fn subagent_stop_wrong_typed_agent_field_still_captures() {
+    let daemon = Daemon::start().await;
+
+    let cases = [
+        (
+            json!({
+                "session_id": SESSION, "cwd": REPO_ROOT, "agent_type": "Explore",
+                "agent_id": 42, "last_assistant_message": "Found the bug"
+            }),
+            "agent_id",
+        ),
+        (
+            json!({
+                "session_id": SESSION, "cwd": REPO_ROOT, "agent_type": "Plan",
+                "agent_id": "a9", "last_assistant_message": { "text": "x" },
+                "output": "legacy text"
+            }),
+            "last_assistant_message",
+        ),
+    ];
+    for (payload, field) in &cases {
+        let (ok, stdout, stderr) = daemon
+            .run_hook_on(&daemon.socket_path, "subagent-stop", &payload.to_string())
+            .await;
+        assert!(ok, "{field}: subagent-stop should exit 0");
+        assert!(stdout.is_empty(), "{field}: stdout {stdout:?}");
+        assert_eq!(
+            stderr.trim_end(),
+            format!(
+                "[kindling] SubagentStop warning: ignored field(s) with an unexpected type: {field}"
+            ),
+        );
+    }
+
+    let store = daemon.open_store();
+    let obs = store
+        .query_observations(Some(&repo_scope()), None, None, 50)
+        .expect("query observations");
+    assert_eq!(obs.len(), 2, "both subagent results stored: {obs:?}");
+    let find = |content: &str| {
+        obs.iter()
+            .find(|o| o.content == content)
+            .unwrap_or_else(|| panic!("no observation {content:?} in {obs:?}"))
+    };
+    let explore = find("Subagent: Explore\n\nOutput:\nFound the bug");
+    assert_eq!(explore.kind, ObservationKind::NodeEnd);
+    assert!(explore.provenance.get("agentId").is_none());
+    let plan = find("Subagent: Plan\n\nOutput:\nlegacy text");
+    assert_eq!(plan.provenance["agentId"], json!("a9"));
+
+    daemon.join().await;
+}
+
 /// (b) session-start emits the injection envelope with the daemon-formatted
 /// markdown (after seeding an observation so there is something to inject).
 #[tokio::test]
@@ -592,6 +649,39 @@ async fn session_start_other_sources_match_startup() {
         v["hookSpecificOutput"]["additionalContext"],
         STARTUP_CONTEXT
     );
+
+    daemon.join().await;
+}
+
+/// A wrong-typed `source` costs only that field (#340): SessionStart still
+/// injects the startup block, and stderr names `source`.
+#[tokio::test]
+async fn session_start_wrong_typed_source_still_injects() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    for bad in [json!(123), json!({ "kind": "compact" }), json!(["resume"])] {
+        let (ok, stdout, stderr) = daemon
+            .run_hook_on(
+                &daemon.socket_path,
+                "session-start",
+                &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": bad }).to_string(),
+            )
+            .await;
+        assert!(ok, "source {bad}: session-start should exit 0");
+        let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!("source {bad}: no injection ({e}); stdout {stdout:?}, stderr {stderr:?}")
+        });
+        assert_eq!(
+            v["hookSpecificOutput"]["additionalContext"], STARTUP_CONTEXT,
+            "source {bad}"
+        );
+        assert_eq!(
+            stderr.trim_end(),
+            "[kindling] SessionStart warning: ignored field(s) with an unexpected type: source",
+            "source {bad}"
+        );
+    }
 
     daemon.join().await;
 }
