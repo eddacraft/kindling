@@ -300,9 +300,8 @@ async fn user_prompt_submit(
 
 /// SubagentStop: append a `node_end` observation.
 ///
-/// The mapping reads `agent_type` and `output` directly (Node maps
-/// `context.agent_type`/`context.output` into the event's
-/// `agentType`/`agentOutput`).
+/// The mapping reads `agent_type`, `agent_id` and the subagent's final text
+/// (`last_assistant_message`, or the legacy `output` key) directly.
 async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     if let Some(observation) = map_capture(HookType::SubagentStop, input) {
         client
