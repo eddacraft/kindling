@@ -301,8 +301,6 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
 2. Service creates the Capsule record in the store (status=open)
 3. Events occur -> append observations (POST /v1/observations or service append)
 4. Service attaches each observation to the capsule named by its `capsuleId`
-   (the Claude Code hook currently appends without one, so its observations
-   are not attached to the session capsule)
 5. Session/workflow ends -> close the capsule (PATCH /v1/capsules/:id/close)
 6. Service optionally generates a summary
 7. Service marks the Capsule as closed (status=closed)
