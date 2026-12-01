@@ -461,6 +461,30 @@ mod tests {
         assert_eq!(with(Some("s1")).session_id_or_unknown(), "s1");
     }
 
+    /// A capsule lookup that can't reach the daemon yields `None` (the
+    /// observation is then appended unattached) instead of an error.
+    #[test]
+    fn open_capsule_id_is_none_when_the_daemon_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClientConfig::defaults().unwrap();
+        config.socket_path = dir.path().join("absent.sock");
+        config.port_path = dir.path().join("absent.port");
+        config.spawn_log_path = Some(dir.path().join("spawn.log"));
+        config.spawn = Spawner::custom(|| Err(std::io::Error::other("no daemon in this test")));
+        let client = Client::with_config(config);
+        let input = HookInput {
+            session_id: Some("s1".to_string()),
+            ..Default::default()
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let capsule_id = runtime.block_on(open_capsule_id(HookType::PostToolUse, &input, &client));
+        assert_eq!(capsule_id, None);
+    }
+
     #[test]
     fn injection_envelope_shape() {
         let s = injection_envelope("SessionStart", "# md").unwrap();

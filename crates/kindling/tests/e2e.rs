@@ -69,11 +69,26 @@ impl Daemon {
     /// Run the hook binary for `hook_type` with `stdin_json` piped in. Returns
     /// (exit_ok, stdout). Always sets the socket/repo-root/TZ env.
     async fn run_hook(&self, hook_type: &str, stdin_json: &str) -> (bool, String) {
+        let output = self
+            .run_hook_on(&self.socket_path, hook_type, stdin_json)
+            .await;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.success(), stdout)
+    }
+
+    /// [`Self::run_hook`] against `socket_path` instead of the daemon's own
+    /// socket, returning the whole process output.
+    async fn run_hook_on(
+        &self,
+        socket_path: &Path,
+        hook_type: &str,
+        stdin_json: &str,
+    ) -> std::process::Output {
         let exe = env!("CARGO_BIN_EXE_kindling");
         let mut child = Command::new(exe)
             .arg("hook")
             .arg(hook_type)
-            .env("KINDLING_SOCK", &self.socket_path)
+            .env("KINDLING_SOCK", socket_path)
             .env("KINDLING_REPO_ROOT", REPO_ROOT)
             .env("TZ", "UTC")
             .env_remove("KINDLING_MAX_CONTEXT")
@@ -99,12 +114,10 @@ impl Daemon {
             // Drop closes stdin so the binary's read_to_end completes.
         }
 
-        let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+        tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
             .await
             .unwrap_or_else(|_| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"))
-            .expect("await hook");
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        (output.status.success(), stdout)
+            .expect("await hook")
     }
 
     async fn join(self) {
@@ -863,6 +876,82 @@ async fn capture_without_session_id_attaches_to_no_capsule() {
     assert!(capsules_for(&store, "unknown")[0]
         .observation_ids
         .is_empty());
+
+    daemon.join().await;
+}
+
+/// A proxy socket in front of the daemon that answers
+/// `GET /v1/capsules/open` with a 500 and forwards every other request. The
+/// client opens one connection per request, so the request line of each
+/// connection decides.
+async fn start_capsule_lookup_failing_proxy(dir: &Path, upstream: PathBuf) -> PathBuf {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    let proxy_path = dir.join("proxy.sock");
+    let listener = UnixListener::bind(&proxy_path).expect("bind proxy socket");
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match client.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with(b"GET /v1/capsules/open") {
+                    let body = r#"{"error":"injected lookup failure"}"#;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = client.write_all(response.as_bytes()).await;
+                    return;
+                }
+                let Ok(mut server) = UnixStream::connect(&upstream).await else {
+                    return;
+                };
+                if server.write_all(&head).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+    proxy_path
+}
+
+/// When the capsule lookup fails, the hook logs a warning and still stores the
+/// observation, unattached.
+#[tokio::test]
+async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", SESSION, json!({})).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = start_capsule_lookup_failing_proxy(dir.path(), daemon.socket_path.clone()).await;
+    let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "still stored" });
+    let output = daemon
+        .run_hook_on(&proxy, "user-prompt-submit", &payload.to_string())
+        .await;
+    assert!(output.status.success(), "hook exits 0");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("UserPromptSubmit warning: looking up the session capsule"),
+        "warning logged: {stderr:?}"
+    );
+
+    let store = daemon.open_store();
+    assert_eq!(
+        observation_ids_for(&store, SESSION).len(),
+        1,
+        "observation stored"
+    );
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(capsules[0].status, CapsuleStatus::Open);
+    assert!(capsules[0].observation_ids.is_empty(), "stored unattached");
 
     daemon.join().await;
 }
