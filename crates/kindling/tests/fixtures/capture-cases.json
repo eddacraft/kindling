@@ -408,11 +408,7 @@
       "provenance": {
         "toolName": "Frobnicate",
         "hasError": false,
-        "inputKeys": [
-          "alpha",
-          "beta",
-          "gamma"
-        ]
+        "inputKeys": ["alpha", "beta", "gamma"]
       },
       "scopeIds": {
         "sessionId": "s1",
@@ -600,6 +596,36 @@
       "provenance": {
         "hasOutput": true,
         "outputLength": 13
+      },
+      "scopeIds": {
+        "sessionId": "s1",
+        "repoId": "/repo"
+      }
+    }
+  },
+  {
+    "name": "subagent_last_assistant_message",
+    "hookType": "subagent-stop",
+    "hookInput": {
+      "session_id": "s1",
+      "transcript_path": "/home/u/.claude/projects/repo/s1.jsonl",
+      "cwd": "/repo",
+      "permission_mode": "default",
+      "hook_event_name": "SubagentStop",
+      "stop_hook_active": false,
+      "agent_id": "a1b2c3",
+      "agent_type": "Explore",
+      "agent_transcript_path": "/home/u/.claude/projects/repo/s1/subagents/agent-a1b2c3.jsonl",
+      "last_assistant_message": "Found the bug in parser.rs"
+    },
+    "expected": {
+      "kind": "node_end",
+      "content": "Subagent: Explore\n\nOutput:\nFound the bug in parser.rs",
+      "provenance": {
+        "agentType": "Explore",
+        "agentId": "a1b2c3",
+        "hasOutput": true,
+        "outputLength": 26
       },
       "scopeIds": {
         "sessionId": "s1",

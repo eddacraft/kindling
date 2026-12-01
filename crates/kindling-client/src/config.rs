@@ -270,7 +270,8 @@ pub struct ClientConfig {
     /// `/v1/health`. Defaults to [`EXPECTED_SCHEMA_VERSION`].
     pub expected_schema_version: u32,
     /// Total budget for the auto-spawn connect poll (connect + spawn + retry).
-    /// Defaults to 1 second.
+    /// Defaults to 1 second. The exchange after connecting is bounded
+    /// separately by [`Client::with_request_timeout`](crate::Client::with_request_timeout).
     pub connect_timeout: Duration,
     /// Interval between socket-connect attempts while polling for the daemon.
     /// Defaults to 10ms.

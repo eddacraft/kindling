@@ -435,6 +435,35 @@ impl SqliteKindlingStore {
             .transpose()
     }
 
+    /// Summary of the most recently summarized **closed** capsule in `scope`:
+    /// the retrieval contract's "current summary" tier.
+    ///
+    /// Each scope dimension that is set filters the capsule's denormalized
+    /// scope column, as pins and provider candidates are filtered; an empty
+    /// scope matches every capsule. Open capsules are skipped. The newest
+    /// `created_at` wins, and equal timestamps break on the larger summary
+    /// `id`, so the choice never depends on insertion order.
+    pub fn latest_closed_summary_for_scope(
+        &self,
+        scope: &ScopeIds,
+    ) -> StoreResult<Option<Summary>> {
+        let mut sql = String::from(
+            "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
+             FROM summaries s
+             JOIN capsules c ON s.capsule_id = c.id
+             WHERE c.status = 'closed'",
+        );
+        let mut params: Vec<SqlValue> = Vec::new();
+        push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
+        sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        stmt.query_row(params_from_iter(params), RawSummary::from_row)
+            .optional()?
+            .map(RawSummary::into_summary)
+            .transpose()
+    }
+
     /// Summary by ID.
     pub fn get_summary_by_id(&self, summary_id: &str) -> StoreResult<Option<Summary>> {
         self.conn

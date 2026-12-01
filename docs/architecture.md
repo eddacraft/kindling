@@ -286,7 +286,7 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
      - embedded path:  kindling-service retrieve
 3. Service orchestrates:
    a. Fetch pins from the store (non-evictable)
-   b. Fetch the latest summary for the open capsule (non-evictable)
+   b. Fetch the latest closed-capsule summary in scope (non-evictable; omitted when it is already returned as a pin)
    c. Query the provider for FTS5 + recency candidates
    d. Combine + tier results (pins/summary at top)
    e. Bound the candidate set with `max_candidates` (token-budget assembly is a downstream responsibility)
@@ -300,7 +300,7 @@ lifecycle management. Its ratatui and crossterm dependencies match the library.
 1. Session/workflow starts -> open a capsule (POST /v1/capsules or service open)
 2. Service creates the Capsule record in the store (status=open)
 3. Events occur -> append observations (POST /v1/observations or service append)
-4. Service attaches observations to the open capsule
+4. Service attaches each observation to the capsule named by its `capsuleId`
 5. Session/workflow ends -> close the capsule (PATCH /v1/capsules/:id/close)
 6. Service optionally generates a summary
 7. Service marks the Capsule as closed (status=closed)

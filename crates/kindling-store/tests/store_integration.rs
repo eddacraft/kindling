@@ -416,6 +416,52 @@ fn latest_summary_for_scope_picks_newest_within_repo() {
 }
 
 #[test]
+fn latest_closed_summary_for_scope_skips_open_capsules_and_breaks_ties_on_id() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    let closed = |id: &str, session: &str| Capsule {
+        status: CapsuleStatus::Closed,
+        closed_at: Some(2000),
+        ..capsule(id, session, 1000)
+    };
+    let sum = |id: &str, capsule_id: &str, created_at: i64| Summary {
+        id: id.to_string(),
+        capsule_id: capsule_id.to_string(),
+        content: format!("summary {id}"),
+        confidence: 0.9,
+        created_at,
+        evidence_refs: vec![],
+    };
+    // Two closed capsules tie on created_at; an open capsule's summary is
+    // newer but must be skipped.
+    store.create_capsule(&closed("cap-x", "s1")).unwrap();
+    store.create_capsule(&closed("cap-y", "s1")).unwrap();
+    store
+        .create_capsule(&capsule("cap-open", "s1", 3000))
+        .unwrap();
+    store.insert_summary(&sum("s-y", "cap-y", 2000)).unwrap();
+    store.insert_summary(&sum("s-x", "cap-x", 2000)).unwrap();
+    store
+        .insert_summary(&sum("s-open", "cap-open", 9000))
+        .unwrap();
+
+    let latest = store
+        .latest_closed_summary_for_scope(&scope("s1"))
+        .unwrap()
+        .expect("a closed summary in s1");
+    assert_eq!(latest.id, "s-y", "open capsule skipped; tie broken on id");
+
+    // The empty scope matches every capsule; an unmatched scope finds none.
+    let global = store
+        .latest_closed_summary_for_scope(&ScopeIds::default())
+        .unwrap();
+    assert_eq!(global.map(|s| s.id).as_deref(), Some("s-y"));
+    assert!(store
+        .latest_closed_summary_for_scope(&scope("s2"))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn pins_respect_ttl_and_scope() {
     let store = SqliteKindlingStore::open_in_memory().unwrap();
     let pin = |id: &str, session: &str, expires_at: Option<i64>| Pin {
