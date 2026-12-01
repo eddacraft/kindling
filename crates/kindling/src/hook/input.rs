@@ -1,9 +1,11 @@
 //! Hook type + stdin input shapes.
 //!
 //! `HookInput` is the permissive, serde-deserialized stdin JSON Claude Code
-//! passes to each hook process. Every field is optional; the dispatcher applies
-//! the Node defaults (`session_id || "unknown"`, `cwd || cwd()`, etc.). Field
-//! names match the snake_case keys the Node scripts read from `context.*`.
+//! passes to each hook process. Every field is optional. Capture applies the
+//! Node defaults (`session_id || "unknown"`, `cwd || cwd()`, etc.); the capsule
+//! lifecycle hooks key the capsule by [`HookInput::session_key`], which has no
+//! default. Field names match the snake_case keys the Node scripts read from
+//! `context.*`.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -117,8 +119,9 @@ pub struct HookInput {
     pub summary: Option<String>,
 }
 
-/// A normalized view of `HookInput` after applying the Node defaults shared by
-/// every hook: `session_id || "unknown"` and `cwd || process.cwd()`.
+/// Normalized views of `HookInput`. Captured observations use the Node defaults
+/// `session_id || "unknown"` and `cwd || process.cwd()`; the capsule key
+/// ([`HookInput::session_key`]) has no default.
 impl HookInput {
     /// The tool's success-case result: `tool_result` when present, otherwise
     /// Claude Code's `tool_response`.
@@ -127,19 +130,28 @@ impl HookInput {
     }
 
     /// The session key that capsule lifecycle hooks use to find the session's
-    /// capsule: `session_id` when present and non-empty, else `None`.
+    /// capsule: `session_id` with surrounding whitespace trimmed, or `None` when
+    /// it is absent or blank. Trimming matches the daemon, which trims the
+    /// `GET /v1/capsules/open?sessionId=` lookup and rejects a blank one.
     ///
     /// There is deliberately no fallback. Each hook is a separate process, so a
     /// generated id could never be derived again by a later hook, and a fixed
     /// placeholder would let unrelated id-less sessions share one capsule.
     pub fn session_key(&self) -> Option<&str> {
-        self.session_id.as_deref().filter(|s| !s.is_empty())
+        self.session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
-    /// `session_id`, defaulting to `"unknown"`. This is the value recorded in a
-    /// captured observation's `scopeIds.sessionId`; it never keys a capsule.
+    /// `session_id`, defaulting to `"unknown"` when absent or empty. This is the
+    /// value recorded in a captured observation's `scopeIds.sessionId`, kept
+    /// byte for byte (not trimmed); it never keys a capsule.
     pub fn session_id_or_unknown(&self) -> String {
-        self.session_key().unwrap_or("unknown").to_string()
+        match self.session_id.as_deref() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => "unknown".to_string(),
+        }
     }
 
     /// `cwd`, defaulting to the process cwd when empty.
