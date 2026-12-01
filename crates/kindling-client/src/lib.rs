@@ -53,6 +53,12 @@
 //! spools. Hot-path callers should set a tighter budget; the Claude Code hooks
 //! use 3 s.
 //!
+//! A short budget can give up before the daemon finishes. Under SQLite lock
+//! contention the daemon may wait up to its 5 s busy timeout, so a 3 s client
+//! budget can time out while the write still commits afterwards. Callers that
+//! need confirmation that a write landed should use a longer budget or
+//! `SpooledClient`, whose replay is deduplicated by id.
+//!
 //! # Example
 //!
 //! ```no_run

@@ -275,8 +275,7 @@ at each release; older distribution approaches may now be superseded.
     `Client::request_timeout()` and `DEFAULT_REQUEST_TIMEOUT` (30 s). The
     setting lives on `Client`, not `ClientConfig`: `ClientConfig` has only
     public fields and is not `#[non_exhaustive]`, so a new field would break
-    struct-literal construction. The keyed-append design reached the same
-    conclusion for its per-call deadline.
+    struct-literal construction.
   - **Error mapping.** A timeout is `ClientError::Http` with a message naming
     the method, path and budget. A new variant would break exhaustive matches,
     because `ClientError` is not `#[non_exhaustive]` either. `Http` rather
