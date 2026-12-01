@@ -69,11 +69,25 @@ impl Daemon {
     /// Run the hook binary for `hook_type` with `stdin_json` piped in. Returns
     /// (exit_ok, stdout). Always sets the socket/repo-root/TZ env.
     async fn run_hook(&self, hook_type: &str, stdin_json: &str) -> (bool, String) {
+        let (ok, stdout, _stderr) = self
+            .run_hook_on(&self.socket_path, hook_type, stdin_json)
+            .await;
+        (ok, stdout)
+    }
+
+    /// [`Self::run_hook`] against `socket_path` (e.g. a fault-injecting proxy in
+    /// front of this daemon). Returns (exit_ok, stdout, stderr).
+    async fn run_hook_on(
+        &self,
+        socket_path: &Path,
+        hook_type: &str,
+        stdin_json: &str,
+    ) -> (bool, String, String) {
         let exe = env!("CARGO_BIN_EXE_kindling");
         let mut child = Command::new(exe)
             .arg("hook")
             .arg(hook_type)
-            .env("KINDLING_SOCK", &self.socket_path)
+            .env("KINDLING_SOCK", socket_path)
             .env("KINDLING_REPO_ROOT", REPO_ROOT)
             .env("TZ", "UTC")
             .env_remove("KINDLING_MAX_CONTEXT")
@@ -104,7 +118,8 @@ impl Daemon {
             .unwrap_or_else(|_| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"))
             .expect("await hook");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        (output.status.success(), stdout)
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), stdout, stderr)
     }
 
     async fn join(self) {
@@ -346,9 +361,8 @@ async fn stop_without_open_capsule_is_ok() {
 /// change to the wording shows up in review.
 const PRE_COMPACT_INSTRUCTIONS: &str = "Kindling memory: in the summary, keep the \
 current task, its progress and next steps, and any decisions or constraints the user \
-stated. Keep the items listed under Kindling's \"Pinned Items\" headings. After \
-compaction, Kindling adds its pinned items and latest session summary back to the \
-context.";
+stated. You need not restate Kindling's pinned items or session summary: Kindling \
+adds them back to the context after compaction.";
 
 /// Claude Code caps a PreCompact hook's stdout at 10,000 characters.
 const PRE_COMPACT_STDOUT_LIMIT: usize = 10_000;
@@ -537,6 +551,90 @@ async fn session_start_other_sources_match_startup() {
     assert_eq!(
         v["hookSpecificOutput"]["additionalContext"],
         STARTUP_CONTEXT
+    );
+
+    daemon.join().await;
+}
+
+/// A Unix-socket proxy in front of the daemon that answers every request for
+/// `fail_path` with `500` and forwards everything else unchanged. The client
+/// opens one connection per request, so the first request line decides.
+fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDir, PathBuf) {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy_socket = dir.path().join("proxy.sock");
+    let listener = UnixListener::bind(&proxy_socket).expect("bind proxy socket");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let daemon_socket = daemon_socket.clone();
+            tokio::spawn(async move {
+                // Read until the request line is complete.
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(2).any(|w| w == b"\r\n") {
+                    match client.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&head);
+                let request_line = request_line.lines().next().unwrap_or_default();
+                if request_line.split(' ').nth(1) == Some(fail_path) {
+                    let body = r#"{"error":"injected failure"}"#;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\n\
+                         content-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = client.write_all(response.as_bytes()).await;
+                    let _ = client.shutdown().await;
+                    return;
+                }
+                let Ok(mut upstream) = UnixStream::connect(&daemon_socket).await else {
+                    return;
+                };
+                if upstream.write_all(&head).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (dir, proxy_socket)
+}
+
+/// The compaction block is best-effort: if the daemon fails to build it, the
+/// SessionStart hook still injects the normal block, logs the failure to
+/// stderr and exits 0.
+#[tokio::test]
+async fn session_start_compact_keeps_startup_block_when_compaction_block_fails() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+    let (_proxy_dir, proxy_socket) =
+        start_fault_proxy(daemon.socket_path.clone(), "/v1/context/pre-compact");
+
+    let (ok, stdout, stderr) = daemon
+        .run_hook_on(
+            &proxy_socket,
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": "compact" }).to_string(),
+        )
+        .await;
+    assert!(ok, "session-start should exit 0");
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        STARTUP_CONTEXT
+    );
+    assert!(
+        stderr.contains("[kindling] SessionStart error: compaction context:"),
+        "failure is logged: {stderr:?}"
     );
 
     daemon.join().await;

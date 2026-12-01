@@ -185,9 +185,8 @@ const SESSION_START_EVENT: &str = "SessionStart";
 /// [`session_start`]).
 const PRE_COMPACT_INSTRUCTIONS: &str = "Kindling memory: in the summary, keep the \
 current task, its progress and next steps, and any decisions or constraints the user \
-stated. Keep the items listed under Kindling's \"Pinned Items\" headings. After \
-compaction, Kindling adds its pinned items and latest session summary back to the \
-context.";
+stated. You need not restate Kindling's pinned items or session summary: Kindling \
+adds them back to the context after compaction.";
 /// Default intent for the session capsule. Mirrors the adapter's
 /// `defaultIntent`.
 const SESSION_INTENT: &str = "Claude Code session";
@@ -250,11 +249,20 @@ async fn session_start(input: &HookInput, client: &Client) -> Result<Option<Stri
     // Inject prior context. `KINDLING_MAX_CONTEXT` (default 10) caps recency.
     let max_results = max_context_from_env();
     let markdown = if restores_compaction_context(input) {
-        let (recent, compaction) = tokio::try_join!(
+        let (recent, compaction) = tokio::join!(
             client.session_start_context(Some(max_results)),
             client.pre_compact_context(),
-        )?;
-        join_blocks(recent, compaction)
+        );
+        // The compaction block is best-effort: if only it fails, still inject
+        // the normal block rather than dropping both.
+        let compaction = compaction.unwrap_or_else(|e| {
+            eprintln!(
+                "[kindling] {} error: compaction context: {e}",
+                HookType::SessionStart.log_label()
+            );
+            None
+        });
+        join_blocks(recent?, compaction)
     } else {
         client.session_start_context(Some(max_results)).await?
     };

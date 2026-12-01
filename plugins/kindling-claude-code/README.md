@@ -49,7 +49,7 @@ When you start a Claude Code session, kindling:
 
 After compaction, or when you resume a session, kindling adds your pinned items
 and the latest session summary back to the context. Before compaction, it asks
-the summariser to keep the current task and the pinned items.
+the summariser to keep the current task and its next steps.
 
 All captured data is stored in a project-scoped SQLite database with FTS5 full-text search.
 
