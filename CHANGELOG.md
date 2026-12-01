@@ -51,6 +51,8 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **Pins made with `kindling pin` or the Claude Code `/memory pin` command now appear in new sessions (#338).** Before, these pins were stored without a project scope, so session-start context never included them, although `kindling list pins` showed them. A pin is now scoped to the current project root, the same root the hooks use, whether the CLI runs embedded, with `--db` or with `--via-daemon`. `kindling pin --repo <id>` scopes it to a different repository ID. `--repo` sets only the scope, not the database: the pin is still stored in the current project's database (or the `--db` file), so a pin whose `--repo` names another project is not injected into that project's sessions.
+  - **Upgrade action:** pins created before this release keep their empty scope and still won't be injected. Re-pin them (`kindling unpin <id>`, then `kindling pin …` from the project).
 - **Forgetting an observation twice no longer breaks search.** A second
   `forget` of the same observation silently corrupted the search index, after
   which searches matching its words failed with an internal error (HTTP 500 from

@@ -269,6 +269,23 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **CLI pins carry the project scope (#338).** `run_pin`
+  (`crates/kindling/src/commands/pin.rs`) passed `scope_ids: None` on both the
+  embedded and daemon paths, so `pins.repo_id` was `NULL`. Session-start and
+  pre-compact context select pins with `{ repoId: <project root> }` through
+  `list_active_pins`, an exact-match filter that `NULL` never satisfies, so
+  CLI pins (including the plugin's `/memory pin`, which shells out to
+  `kindling pin --db …`) were never injected. The pin's `repoId` now defaults
+  to `current_project_root()`, the hooks' resolver (`KINDLING_REPO_ROOT` when
+  cwd is inside it, else the raw Git toplevel, else cwd), which is also what
+  the CLI routes the daemon and per-project database by. `resolve_repo`, the
+  `log`/`search` default, was not reused: it yields no scope outside Git,
+  ignores `KINDLING_REPO_ROOT`, and uses native separators on Windows, so it
+  would not always match the injection scope. An additive `--repo <id>`
+  overrides the default. Existing unscoped pins are not migrated. Tests:
+  `crates/kindling/tests/pin_scope.rs` (daemon end-to-end through
+  `hook session-start`, and embedded with a shared `--db`, including summary
+  pins and `--repo`).
 - **FTS corruption from a repeat forget; schema revision 9 (#321).**
   `observations_fts` is an external-content FTS5 table that leaves redacted
   rows out. The `observations_fts_update` and `observations_fts_delete`
