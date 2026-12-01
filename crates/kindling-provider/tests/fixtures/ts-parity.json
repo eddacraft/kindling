@@ -862,7 +862,7 @@
   ],
   "retrieveCases": [
     {
-      "name": "session scope: pins + current summary + candidates",
+      "name": "session scope: pins + candidates (capsule open, so no current summary)",
       "options": {
         "query": "database",
         "scopeIds": {
@@ -1308,7 +1308,7 @@
       }
     },
     {
-      "name": "other session: scoped pins absent, own summary",
+      "name": "other session: scoped pins absent, own summary ranked as a candidate (capsule open)",
       "options": {
         "query": "database",
         "scopeIds": {

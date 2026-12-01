@@ -22,8 +22,8 @@
 //! capsule, while the retrieval contract (and now Rust) takes the latest
 //! *closed*-capsule summary in scope. Both fixture capsules are open, so the
 //! session cases expect no current summary, and each session's summary is
-//! ranked as an ordinary candidate instead (GH-339). Search cases are
-//! unaffected.
+//! ranked as an ordinary candidate instead (GH-339). Two of those case names
+//! were renamed to say so. Search cases are unaffected.
 //!
 //! If ranking changes on purpose, hand-edit the affected expected entries in
 //! `ts-parity.json` in the same PR, explain the diff in the PR description, and

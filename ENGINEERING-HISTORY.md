@@ -284,11 +284,14 @@ at each release; older distribution approaches may now be superseded.
   orchestrator calls it for every scope and still passes the summary id in
   `exclude_ids`, so it is excluded before normalisation, as the contract
   states. The provider is unchanged and every search parity case is
-  byte-identical. In the frozen TS parity goldens both capsules are open, so
-  the three session retrieve cases now expect no current summary and rank the
-  session's summary as a candidate; in the `sess-2` case that summary joins
-  normalisation and `obs-8` scores 0.29 instead of 0.64. PreCompact's
-  `latest_summary_for_scope` is untouched (#337).
+  byte-identical. A summary that is already pinned is returned only as a pin
+  and tier 2 is left empty, so no entity appears in two tiers. In the frozen
+  TS parity goldens both capsules are open, so the three session retrieve
+  cases now expect no current summary. The session's summary joins the
+  candidates: it is ranked in two cases and cut off by `maxCandidates: 2` in
+  the third. In the `sess-2` case it also joins normalisation, and `obs-8`
+  scores 0.29 instead of 0.64. PreCompact's `latest_summary_for_scope` is
+  untouched (#337).
 - **Benchmark resource sampling accuracy (#178).** Three fixes in
   `kindling-bench`'s `/proc` sampler (`crates/kindling-bench/src/resources.rs`):
   - **CPU normalisation.** `cpuCores` divided process jiffies by the host-wide
