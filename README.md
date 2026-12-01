@@ -60,7 +60,7 @@ Then, inside Claude Code, add this repository's marketplace and install the plug
 /plugin install kindling@kindling-plugins
 ```
 
-`kindling init --claude-code` checks this setup and prints the same commands. kindling captures tool calls, file edits, commands, and errors across sessions. Search with `kindling search` or the plugin's `/kindling:memory-search` command.
+`kindling init --claude-code` checks this setup and prints the same commands. kindling captures tool calls, file edits, commands, and errors across sessions. Search with `kindling search` or the plugin's memory commands (`/kindling:memory-search` and others).
 
 Plugin: [plugins/kindling-claude-code](./plugins/kindling-claude-code)
 
