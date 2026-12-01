@@ -453,6 +453,212 @@ async fn stop_without_open_capsule_is_ok() {
     daemon.join().await;
 }
 
+/// A payload without a session id has no key to find a capsule by later, so
+/// session-start opens none. Context is still injected.
+#[tokio::test]
+async fn session_start_without_session_id_opens_no_capsule() {
+    let daemon = Daemon::start().await;
+
+    // Seed a prior observation so there is context to inject.
+    let (ok, _) = daemon
+        .run_hook(
+            "post-tool-use",
+            &json!({
+                "session_id": "prior", "cwd": REPO_ROOT,
+                "tool_name": "Read", "tool_input": { "file_path": "/seed.rs" }
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    for payload in [
+        json!({ "cwd": REPO_ROOT, "source": "startup" }),
+        json!({ "session_id": "", "cwd": REPO_ROOT, "source": "startup" }),
+    ] {
+        let (ok, stdout) = daemon.run_hook("session-start", &payload.to_string()).await;
+        assert!(ok, "session-start exits 0 for {payload}");
+        let v: Value = serde_json::from_str(&stdout).expect("envelope is still emitted");
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    }
+
+    let store = daemon.open_store();
+    let capsules = store.export_capsules(None).expect("export capsules");
+    assert!(
+        capsules.is_empty(),
+        "no capsule may be opened without a session id, got {capsules:?}"
+    );
+
+    daemon.join().await;
+}
+
+/// Start then stop without a session id leaves no capsule open (the start used
+/// to open `session-<ms>` while stop looked up `unknown`).
+#[tokio::test]
+async fn start_and_stop_without_session_id_leave_no_open_capsule() {
+    let daemon = Daemon::start().await;
+
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "cwd": REPO_ROOT, "source": "startup" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, _) = daemon
+        .run_hook("stop", &json!({ "cwd": REPO_ROOT }).to_string())
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    let open: Vec<_> = store
+        .export_capsules(None)
+        .expect("export capsules")
+        .into_iter()
+        .filter(|c| c.status == CapsuleStatus::Open)
+        .collect();
+    assert!(open.is_empty(), "orphaned open capsule: {open:?}");
+
+    daemon.join().await;
+}
+
+/// A stop without a session id must not close a capsule that belongs to a
+/// real session, even one whose id happens to be the old `unknown` fallback.
+#[tokio::test]
+async fn stop_without_session_id_closes_no_capsule() {
+    let daemon = Daemon::start().await;
+
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": "unknown", "cwd": REPO_ROOT }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, stdout) = daemon
+        .run_hook("stop", &json!({ "cwd": REPO_ROOT }).to_string())
+        .await;
+    assert!(ok, "stop without a session id exits 0");
+    assert!(stdout.is_empty());
+
+    let store = daemon.open_store();
+    assert!(
+        store
+            .get_open_capsule_for_session("unknown")
+            .expect("get open capsule")
+            .is_some(),
+        "another session's capsule was closed"
+    );
+
+    daemon.join().await;
+}
+
+/// A blank session id has no key: start opens no capsule and stop closes
+/// nothing. A padded id keys the capsule by its trimmed form, so its start and
+/// stop open and close the same capsule (the daemon trims the open-capsule
+/// lookup) and leave other sessions alone.
+#[tokio::test]
+async fn blank_and_padded_session_ids_never_orphan_a_capsule() {
+    let daemon = Daemon::start().await;
+    let run = |hook_type: &'static str, id: &'static str| {
+        let payload = json!({ "session_id": id, "cwd": REPO_ROOT }).to_string();
+        let daemon = &daemon;
+        async move {
+            let (ok, _) = daemon.run_hook(hook_type, &payload).await;
+            assert!(ok, "{hook_type} exits 0");
+        }
+    };
+
+    run("session-start", "other").await;
+    for blank in ["   ", "\t\n"] {
+        run("session-start", blank).await;
+        run("stop", blank).await;
+    }
+    run("session-start", " pad ").await;
+    run("stop", " pad ").await;
+
+    let store = daemon.open_store();
+    let capsules = store.export_capsules(None).expect("export capsules");
+    let keys: Vec<(&str, CapsuleStatus)> = capsules
+        .iter()
+        .map(|c| (c.scope_ids.session_id.as_deref().unwrap_or(""), c.status))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("other", CapsuleStatus::Open),
+            ("pad", CapsuleStatus::Closed)
+        ],
+        "one capsule per real session, keyed by the trimmed id"
+    );
+
+    daemon.join().await;
+}
+
+/// A wrong-typed `session_id` (here a number) is dropped to absent by the
+/// lenient parse, so it has no capsule key either: session-start opens no
+/// capsule but still injects context, and stop closes nothing, not even the
+/// capsule of a real session named after the `unknown` capture placeholder.
+#[tokio::test]
+async fn wrong_typed_session_id_opens_and_closes_no_capsule() {
+    let daemon = Daemon::start().await;
+
+    // A real session whose id equals the capture placeholder, and a prior
+    // observation so there is context to inject.
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": "unknown", "cwd": REPO_ROOT }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, _) = daemon
+        .run_hook(
+            "post-tool-use",
+            &json!({
+                "session_id": "prior", "cwd": REPO_ROOT,
+                "tool_name": "Read", "tool_input": { "file_path": "/seed.rs" }
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": 42, "cwd": REPO_ROOT, "source": "startup" }).to_string(),
+        )
+        .await;
+    assert!(ok, "session-start exits 0 with a wrong-typed session id");
+    let v: Value = serde_json::from_str(&stdout).expect("envelope is still emitted");
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+
+    let (ok, stdout) = daemon
+        .run_hook(
+            "stop",
+            &json!({ "session_id": 42, "cwd": REPO_ROOT }).to_string(),
+        )
+        .await;
+    assert!(ok, "stop exits 0 with a wrong-typed session id");
+    assert!(stdout.is_empty());
+
+    let store = daemon.open_store();
+    let keys: Vec<(String, CapsuleStatus)> = store
+        .export_capsules(None)
+        .expect("export capsules")
+        .into_iter()
+        .map(|c| (c.scope_ids.session_id.unwrap_or_default(), c.status))
+        .collect();
+    assert_eq!(
+        keys,
+        [("unknown".to_string(), CapsuleStatus::Open)],
+        "a wrong-typed session id must open no capsule and close none"
+    );
+
+    daemon.join().await;
+}
+
 /// The exact PreCompact stdout: plain-text instructions for Claude Code's
 /// compaction summary. Kept in sync with the hook by hand on purpose, so a
 /// change to the wording shows up in review.

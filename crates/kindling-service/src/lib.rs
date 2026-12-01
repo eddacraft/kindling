@@ -27,14 +27,22 @@ mod export;
 pub mod filter;
 #[doc(hidden)]
 pub mod generic_event;
+mod keyed;
 mod service;
 mod validation;
 
 pub use context::{PreCompactContext, ResolvedPin, SessionStartContext};
 pub use error::{ServiceError, ServiceResult};
 pub use export::{
-    ExportBundle, ExportBundleOptions, ExportDataset, ExportStats, ImportOptions, ImportResult,
-    BUNDLE_VERSION,
+    ExportBundle, ExportBundleOptions, ExportDataset, ExportStats, ExportedGenericEvent,
+    GenericPayload, ImportOptions, ImportResult, BUNDLE_VERSION, BUNDLE_VERSION_GENERIC,
+};
+// Keyed generic-event internals for the daemon routes (KINTEG-015c); not a
+// semver-covered embedded API.
+#[doc(hidden)]
+pub use keyed::{
+    FreeSpaceProbe, GenericEventServiceSettings, KeyedAppend, KeyedError, LookupFailure,
+    StatvfsProbe, DEFAULT_KEYED_BUSY_TIMEOUT, DEFAULT_LOW_DISK_FLOOR_BYTES,
 };
 /// Retrieval errors carried by [`ServiceError::Provider`].
 pub use kindling_provider::ProviderError;
