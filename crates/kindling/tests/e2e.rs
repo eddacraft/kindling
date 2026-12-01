@@ -1211,12 +1211,12 @@ async fn capture_abandons_a_stalled_capsule_lookup_and_still_stores() {
     let elapsed = start.elapsed();
     assert!(ok, "hook exits 0");
     assert!(
-        stderr.contains("looking up the session capsule: timed out after 1s"),
+        stderr.contains("looking up the session capsule: timed out after 500ms"),
         "lookup timeout logged: {stderr:?}"
     );
-    // The lookup cap is 1 s; the request timeout it replaces is 3 s.
+    // The lookup cap is 0.5 s; the request timeout it replaces is 3 s.
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < Duration::from_millis(2000),
         "lookup not capped: hook took {elapsed:?}"
     );
 

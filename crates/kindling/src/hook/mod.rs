@@ -192,8 +192,10 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// request costs at most the 1 s connect budget plus this timeout, so the worst
 /// case is 8 s for SessionStart. A capture hook makes two requests: the
 /// session-capsule lookup, capped as a whole at [`CAPSULE_LOOKUP_TIMEOUT`],
-/// then the append, so a stalled daemon costs it about 4 s. The hook then logs
-/// the timeout and exits 0 on its own, rather than being killed mid-request.
+/// then the append, so a stalled daemon costs it about 3.5 s, and a daemon
+/// that starts late and then stalls at most 0.5 s + 1 s + 3 s = 4.5 s. The
+/// hook then logs the timeout and exits 0 on its own, rather than being
+/// killed mid-request.
 /// PreCompact and Stop make no request.
 ///
 /// SessionEnd is the exception: Claude Code gives it about 1.5 s whatever the
@@ -205,7 +207,7 @@ const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Cap on a capture hook's session-capsule lookup, connect included. A local
 /// lookup takes milliseconds; past this the observation is appended
 /// unattached rather than spending the append's share of the hook budget.
-const CAPSULE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+const CAPSULE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
 /// socket override when set, with the hook request budget.

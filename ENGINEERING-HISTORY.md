@@ -345,9 +345,9 @@ at each release; older distribution approaches may now be superseded.
   appended unattached. Capture hooks never open a capsule: nothing would close
   one opened by an event that arrives after SessionEnd, and parallel tool
   hooks would race to open it. A failed lookup is logged and the observation
-  is still appended unattached. The lookup is capped at 1 s, connect
-  included, so it and the append together stay inside the 5 s capture-hook
-  timeout that #353's per-request deadline was sized for (one 3 s request per
+  is still appended unattached. The lookup is capped at 0.5 s, connect
+  included, so it and the append (1 s connect budget plus a 3 s request) together
+  stay inside the 5 s capture-hook timeout, at most 4.5 s, that #353's per-request deadline was sized for (one 3 s request per
   capture hook). An event that races SessionEnd can attach to
   the just-closed capsule (the store's attach doesn't check status), which is
   the session it belongs to.
