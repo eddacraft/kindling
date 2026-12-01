@@ -14,7 +14,9 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use kindling_store::{project_db_path, SqliteKindlingStore};
-use kindling_types::{CapsuleStatus, Observation, ObservationKind, Pin, PinTargetType, ScopeIds};
+use kindling_types::{
+    Capsule, CapsuleStatus, Observation, ObservationKind, Pin, PinTargetType, ScopeIds,
+};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -403,12 +405,118 @@ async fn session_start_empty_prints_nothing_but_opens_capsule() {
     daemon.join().await;
 }
 
-/// (c) stop closes the session's open capsule.
-#[tokio::test]
-async fn stop_closes_open_capsule() {
-    let daemon = Daemon::start().await;
+/// Capsules in the project DB for `session_id`, in any status.
+fn capsules_for(store: &SqliteKindlingStore, session_id: &str) -> Vec<Capsule> {
+    store
+        .export_capsules(None)
+        .expect("export capsules")
+        .into_iter()
+        .filter(|c| c.scope_ids.session_id.as_deref() == Some(session_id))
+        .collect()
+}
 
-    // Open via session-start.
+/// (c) A session's capsule stays open across turns and closes once, on
+/// session-end. Claude Code fires `Stop` after every response, so `stop` must
+/// not close it.
+#[tokio::test]
+async fn capsule_stays_open_across_turns_and_closes_on_session_end() {
+    let daemon = Daemon::start().await;
+    let ctx = |extra: Value| {
+        let mut v = json!({ "session_id": SESSION, "cwd": REPO_ROOT });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    };
+
+    let (ok, _) = daemon
+        .run_hook("session-start", &ctx(json!({ "source": "startup" })))
+        .await;
+    assert!(ok);
+
+    for turn in ["first turn", "second turn"] {
+        let (ok, _) = daemon
+            .run_hook("user-prompt-submit", &ctx(json!({ "prompt": turn })))
+            .await;
+        assert!(ok);
+        let (ok, stdout) = daemon
+            .run_hook(
+                "stop",
+                &ctx(json!({ "stop_hook_active": false, "last_assistant_message": "done" })),
+            )
+            .await;
+        assert!(ok, "stop exits 0");
+        assert!(stdout.is_empty());
+        assert!(
+            daemon
+                .open_store()
+                .get_open_capsule_for_session(SESSION)
+                .expect("get open capsule")
+                .is_some(),
+            "capsule closed by stop after {turn:?}"
+        );
+    }
+
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-end",
+            &ctx(json!({ "hook_event_name": "SessionEnd", "reason": "prompt_input_exit" })),
+        )
+        .await;
+    assert!(ok, "session-end exits 0");
+    assert!(stdout.is_empty(), "session-end prints nothing");
+
+    let capsules = capsules_for(&daemon.open_store(), SESSION);
+    assert_eq!(capsules.len(), 1, "one capsule per session: {capsules:?}");
+    assert_eq!(capsules[0].status, CapsuleStatus::Closed);
+
+    daemon.join().await;
+}
+
+/// session-end closes only its own session's capsule, never a concurrent
+/// session's in the same project.
+#[tokio::test]
+async fn session_end_closes_only_its_own_session() {
+    let daemon = Daemon::start().await;
+    for session in ["sess-a", "sess-b"] {
+        let (ok, _) = daemon
+            .run_hook(
+                "session-start",
+                &json!({ "session_id": session, "cwd": REPO_ROOT }).to_string(),
+            )
+            .await;
+        assert!(ok);
+    }
+
+    let (ok, _) = daemon
+        .run_hook(
+            "session-end",
+            &json!({ "session_id": "sess-a", "cwd": REPO_ROOT, "reason": "other" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    assert!(store
+        .get_open_capsule_for_session("sess-a")
+        .expect("get open capsule")
+        .is_none());
+    assert!(
+        store
+            .get_open_capsule_for_session("sess-b")
+            .expect("get open capsule")
+            .is_some(),
+        "the other session's capsule was closed"
+    );
+
+    daemon.join().await;
+}
+
+/// session-end passes a supplied `summary` through to the close, as stop used
+/// to. Claude Code sends none; scripted callers may.
+#[tokio::test]
+async fn session_end_stores_a_supplied_summary() {
+    let daemon = Daemon::start().await;
     let (ok, _) = daemon
         .run_hook(
             "session-start",
@@ -416,41 +524,166 @@ async fn stop_closes_open_capsule() {
         )
         .await;
     assert!(ok);
-
-    // Stop with a summary.
-    let (ok, stdout) = daemon
+    let (ok, _) = daemon
         .run_hook(
-            "stop",
+            "session-end",
             &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "summary": "did the thing" })
                 .to_string(),
         )
         .await;
     assert!(ok);
-    assert!(stdout.is_empty());
 
     let store = daemon.open_store();
-    // No longer open.
-    assert!(store
-        .get_open_capsule_for_session(SESSION)
-        .expect("get open capsule")
-        .is_none());
+    let capsule = &capsules_for(&store, SESSION)[0];
+    assert_eq!(capsule.status, CapsuleStatus::Closed);
+    let summary = store
+        .get_latest_summary_for_capsule(&capsule.id)
+        .expect("get summary")
+        .expect("summary stored");
+    assert_eq!(summary.content, "did the thing");
 
     daemon.join().await;
 }
 
-/// stop with no open capsule is a no-op success (Node's "session not found").
+/// A repeated SessionStart for a session whose capsule is still open (compact,
+/// resume) reuses it. After session-end, a resumed session gets a new capsule:
+/// a capsule never reopens.
 #[tokio::test]
-async fn stop_without_open_capsule_is_ok() {
+async fn repeated_session_start_reuses_the_open_capsule() {
+    let daemon = Daemon::start().await;
+    for source in ["startup", "compact", "resume"] {
+        let (ok, _) = daemon
+            .run_hook(
+                "session-start",
+                &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": source }).to_string(),
+            )
+            .await;
+        assert!(ok, "session-start ({source}) exits 0");
+    }
+    assert_eq!(capsules_for(&daemon.open_store(), SESSION).len(), 1);
+
+    let (ok, _) = daemon
+        .run_hook(
+            "session-end",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "reason": "resume" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": "resume" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let capsules = capsules_for(&daemon.open_store(), SESSION);
+    let open = capsules
+        .iter()
+        .filter(|c| c.status == CapsuleStatus::Open)
+        .count();
+    assert_eq!(
+        (capsules.len(), open),
+        (2, 1),
+        "one closed and one open capsule: {capsules:?}"
+    );
+
+    daemon.join().await;
+}
+
+/// session-end with no open capsule is a no-op success.
+#[tokio::test]
+async fn session_end_without_open_capsule_is_ok() {
     let daemon = Daemon::start().await;
     let (ok, stdout) = daemon
         .run_hook(
-            "stop",
-            &json!({ "session_id": "ghost", "cwd": REPO_ROOT }).to_string(),
+            "session-end",
+            &json!({ "session_id": "ghost", "cwd": REPO_ROOT, "reason": "other" }).to_string(),
         )
         .await;
-    assert!(ok, "stop with no capsule still exits 0");
+    assert!(ok, "session-end with no capsule still exits 0");
     assert!(stdout.is_empty());
     daemon.join().await;
+}
+
+/// Run `kindling hook <hook_type>` with no daemon running: `KINDLING_SOCK`
+/// points at `socket_path` and `KINDLING_BIN` is a stub that records any
+/// attempt to start the daemon in `marker`. Returns (exit_ok, stderr).
+#[cfg(unix)]
+async fn run_hook_without_daemon(
+    home: &Path,
+    socket_path: &Path,
+    marker: &Path,
+    hook_type: &str,
+    stdin_json: &str,
+) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let stub = home.join("fake-kindling");
+    std::fs::write(&stub, "#!/bin/sh\ntouch \"$KINDLING_SPAWN_MARKER\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .arg("hook")
+        .arg(hook_type)
+        .env("HOME", home)
+        .env("KINDLING_SOCK", socket_path)
+        .env("KINDLING_REPO_ROOT", REPO_ROOT)
+        .env("KINDLING_BIN", &stub)
+        .env("KINDLING_SPAWN_MARKER", marker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn kindling hook");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(stdin_json.as_bytes()).await.unwrap();
+    }
+    let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("hook timed out")
+        .expect("await hook");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// SessionEnd has a short time budget (about 1.5 s), so session-end never
+/// starts a daemon: with none running it logs, exits 0 and leaves the capsule
+/// open. Covers a missing socket and a stale socket path left by a crash.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_end_does_not_start_the_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "reason": "other" }).to_string();
+
+    // Control: other hooks do start the daemon, so the stub is wired up.
+    let marker = home.path().join("spawned-by-start");
+    let socket = home.path().join("missing.sock");
+    let (ok, _) =
+        run_hook_without_daemon(home.path(), &socket, &marker, "session-start", &payload).await;
+    assert!(ok);
+    assert!(
+        marker.exists(),
+        "session-start should try to start the daemon"
+    );
+
+    let stale = home.path().join("stale.sock");
+    std::fs::write(&stale, b"").unwrap();
+    for socket in [home.path().join("missing.sock"), stale] {
+        let marker = home.path().join("spawned-by-end");
+        let (ok, stderr) =
+            run_hook_without_daemon(home.path(), &socket, &marker, "session-end", &payload).await;
+        assert!(ok, "session-end exits 0 without a daemon");
+        assert!(
+            !marker.exists(),
+            "session-end must not start the daemon ({})",
+            socket.display()
+        );
+        assert!(stderr.contains("SessionEnd"), "logged: {stderr:?}");
+    }
 }
 
 /// A payload without a session id has no key to find a capsule by later, so
@@ -492,10 +725,10 @@ async fn session_start_without_session_id_opens_no_capsule() {
     daemon.join().await;
 }
 
-/// Start then stop without a session id leaves no capsule open (the start used
-/// to open `session-<ms>` while stop looked up `unknown`).
+/// Start then end without a session id leaves no capsule open (the start used
+/// to open `session-<ms>` while the end looked up `unknown`).
 #[tokio::test]
-async fn start_and_stop_without_session_id_leave_no_open_capsule() {
+async fn start_and_end_without_session_id_leave_no_open_capsule() {
     let daemon = Daemon::start().await;
 
     let (ok, _) = daemon
@@ -506,7 +739,7 @@ async fn start_and_stop_without_session_id_leave_no_open_capsule() {
         .await;
     assert!(ok);
     let (ok, _) = daemon
-        .run_hook("stop", &json!({ "cwd": REPO_ROOT }).to_string())
+        .run_hook("session-end", &json!({ "cwd": REPO_ROOT }).to_string())
         .await;
     assert!(ok);
 
@@ -522,10 +755,10 @@ async fn start_and_stop_without_session_id_leave_no_open_capsule() {
     daemon.join().await;
 }
 
-/// A stop without a session id must not close a capsule that belongs to a
-/// real session, even one whose id happens to be the old `unknown` fallback.
+/// A session-end without a session id must not close a capsule that belongs to
+/// a real session, even one whose id happens to be the old `unknown` fallback.
 #[tokio::test]
-async fn stop_without_session_id_closes_no_capsule() {
+async fn session_end_without_session_id_closes_no_capsule() {
     let daemon = Daemon::start().await;
 
     let (ok, _) = daemon
@@ -536,9 +769,9 @@ async fn stop_without_session_id_closes_no_capsule() {
         .await;
     assert!(ok);
     let (ok, stdout) = daemon
-        .run_hook("stop", &json!({ "cwd": REPO_ROOT }).to_string())
+        .run_hook("session-end", &json!({ "cwd": REPO_ROOT }).to_string())
         .await;
-    assert!(ok, "stop without a session id exits 0");
+    assert!(ok, "session-end without a session id exits 0");
     assert!(stdout.is_empty());
 
     let store = daemon.open_store();
@@ -553,9 +786,9 @@ async fn stop_without_session_id_closes_no_capsule() {
     daemon.join().await;
 }
 
-/// A blank session id has no key: start opens no capsule and stop closes
-/// nothing. A padded id keys the capsule by its trimmed form, so its start and
-/// stop open and close the same capsule (the daemon trims the open-capsule
+/// A blank session id has no key: start opens no capsule and session-end
+/// closes nothing. A padded id keys the capsule by its trimmed form, so its
+/// start and end open and close the same capsule (the daemon trims the open-capsule
 /// lookup) and leave other sessions alone.
 #[tokio::test]
 async fn blank_and_padded_session_ids_never_orphan_a_capsule() {
@@ -572,10 +805,10 @@ async fn blank_and_padded_session_ids_never_orphan_a_capsule() {
     run("session-start", "other").await;
     for blank in ["   ", "\t\n"] {
         run("session-start", blank).await;
-        run("stop", blank).await;
+        run("session-end", blank).await;
     }
     run("session-start", " pad ").await;
-    run("stop", " pad ").await;
+    run("session-end", " pad ").await;
 
     let store = daemon.open_store();
     let capsules = store.export_capsules(None).expect("export capsules");
@@ -597,7 +830,7 @@ async fn blank_and_padded_session_ids_never_orphan_a_capsule() {
 
 /// A wrong-typed `session_id` (here a number) is dropped to absent by the
 /// lenient parse, so it has no capsule key either: session-start opens no
-/// capsule but still injects context, and stop closes nothing, not even the
+/// capsule but still injects context, and session-end closes nothing, not even the
 /// capsule of a real session named after the `unknown` capture placeholder.
 #[tokio::test]
 async fn wrong_typed_session_id_opens_and_closes_no_capsule() {
@@ -636,11 +869,11 @@ async fn wrong_typed_session_id_opens_and_closes_no_capsule() {
 
     let (ok, stdout) = daemon
         .run_hook(
-            "stop",
-            &json!({ "session_id": 42, "cwd": REPO_ROOT }).to_string(),
+            "session-end",
+            &json!({ "session_id": 42, "cwd": REPO_ROOT, "reason": "other" }).to_string(),
         )
         .await;
-    assert!(ok, "stop exits 0 with a wrong-typed session id");
+    assert!(ok, "session-end exits 0 with a wrong-typed session id");
     assert!(stdout.is_empty());
 
     let store = daemon.open_store();
@@ -715,8 +948,8 @@ const SEEDED_CONTENT: &str = "cargo test --workspace passes";
 const SEEDED_TS: i64 = 1_700_000_000_000;
 
 /// Seed the project with what the compaction context is built from: a closed
-/// session capsule with a summary (through the session-start and stop hooks),
-/// one observation at a fixed timestamp, and a pin on it.
+/// session capsule with a summary (through the session-start and session-end
+/// hooks), one observation at a fixed timestamp, and a pin on it.
 async fn seed_compaction_context(daemon: &Daemon) {
     let (ok, _) = daemon
         .run_hook(
@@ -727,7 +960,7 @@ async fn seed_compaction_context(daemon: &Daemon) {
     assert!(ok);
     let (ok, _) = daemon
         .run_hook(
-            "stop",
+            "session-end",
             &json!({ "session_id": "prior", "cwd": REPO_ROOT, "summary": SEEDED_SUMMARY })
                 .to_string(),
         )
@@ -1003,6 +1236,7 @@ async fn malformed_stdin_still_exits_zero() {
         "user-prompt-submit",
         "subagent-stop",
         "stop",
+        "session-end",
         "pre-compact",
     ] {
         let (ok, stdout) = daemon.run_hook(hook_type, "{ this is not json").await;
