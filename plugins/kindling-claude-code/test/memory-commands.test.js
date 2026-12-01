@@ -1,5 +1,5 @@
 /**
- * End-to-end tests for the `/memory` slash-command scripts.
+ * End-to-end tests for the memory slash-command scripts (`commands/memory-*.md`).
  *
  * These scripts shell out to the `kindling` binary, so the tests need a built
  * binary. Point `KINDLING_BIN` at it (e.g. the Rust workspace's
@@ -8,7 +8,7 @@
  * set `KINDLING_TEST_OFFLINE=1` (or run `pnpm test:offline`) to skip them.
  *
  * Each test seeds observations via `kindling log ... --db <tmp>` and then runs
- * the `/memory` scripts against the same temp DB (via `KINDLING_DB_PATH`),
+ * the memory scripts against the same temp DB (via `KINDLING_DB_PATH`),
  * asserting the human-readable output and the resulting DB state.
  *
  * Run:
@@ -35,21 +35,21 @@ function resolveBin() {
 const KINDLING_BIN = resolveBin();
 const OFFLINE = process.env.KINDLING_TEST_OFFLINE === '1';
 
-// The daemon-backed /memory tests are the point of this suite: a missing
+// The daemon-backed memory command tests are the point of this suite: a missing
 // binary must be reported, not silently skipped. `pnpm test:offline` (or
 // KINDLING_TEST_OFFLINE=1) is the explicit opt-out.
 if (!KINDLING_BIN && !OFFLINE) {
-  test('daemon-backed /memory tests require a built binary', () => {
+  test('daemon-backed memory command tests require a built binary', () => {
     assert.fail(
       'KINDLING_BIN not set or binary missing. Run `cargo build` and set ' +
-        'KINDLING_BIN, or run `pnpm test:offline` to skip the /memory tests.',
+        'KINDLING_BIN, or run `pnpm test:offline` to skip the memory command tests.',
     );
   });
 }
 
 const skip = KINDLING_BIN
   ? false
-  : 'KINDLING_BIN not set or binary missing — skipping /memory command tests';
+  : 'KINDLING_BIN not set or binary missing — skipping memory command tests';
 
 /** Fresh temp DB + env for one test. */
 function freshEnv() {
@@ -70,7 +70,7 @@ function seed(db, content) {
   execFileSync(KINDLING_BIN, ['log', content, '--db', db], { stdio: 'pipe' });
 }
 
-/** Run a `/memory` script with the given args and return stdout. */
+/** Run a memory command script with the given args and return stdout. */
 function runScript(name, args, env) {
   return execFileSync('node', [join(SCRIPTS, name), ...args], {
     env,
@@ -240,12 +240,12 @@ test('memory-search finds seeded content', { skip }, () => {
   assert.match(out, /Search Results/);
   assert.match(out, /oauth token refresh/);
 
-  // Search must print the observation id so /memory forget can consume it.
+  // Search must print the observation id so /kindling:memory-forget can consume it.
   const obs = cliJson(db, ['list', 'observations']);
   const target = obs.find((o) => o.content.includes('oauth token refresh'));
   assert.ok(target, 'seeded oauth observation should exist');
   assert.match(out, new RegExp('\\[' + target.id + '\\]'));
-  assert.match(out, /Use \/memory forget/);
+  assert.match(out, /Use \/kindling:memory-forget/);
 });
 
 test('memory-search ids can be passed to memory-forget', { skip }, () => {
