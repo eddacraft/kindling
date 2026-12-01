@@ -14,7 +14,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use kindling_store::{project_db_path, SqliteKindlingStore};
-use kindling_types::{CapsuleStatus, ObservationKind, ScopeIds};
+use kindling_types::{CapsuleStatus, Observation, ObservationKind, Pin, PinTargetType, ScopeIds};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -341,22 +341,220 @@ async fn stop_without_open_capsule_is_ok() {
     daemon.join().await;
 }
 
-/// pre-compact forwards the daemon envelope (or nothing). Empty project → no
-/// envelope, exit 0.
+/// The exact PreCompact stdout: plain-text instructions for Claude Code's
+/// compaction summary. Kept in sync with the hook by hand on purpose, so a
+/// change to the wording shows up in review.
+const PRE_COMPACT_INSTRUCTIONS: &str = "Kindling memory: in the summary, keep the \
+current task, its progress and next steps, and any decisions or constraints the user \
+stated. Keep the items listed under Kindling's \"Pinned Items\" headings. After \
+compaction, Kindling adds its pinned items and latest session summary back to the \
+context.";
+
+/// Claude Code caps a PreCompact hook's stdout at 10,000 characters.
+const PRE_COMPACT_STDOUT_LIMIT: usize = 10_000;
+
+/// pre-compact prints plain-text summary instructions, never the JSON context
+/// envelope (Claude Code uses PreCompact stdout as instructions for the
+/// compaction summary and has no `additionalContext` for this event). The
+/// output is identical whether or not the project has stored context.
 #[tokio::test]
-async fn pre_compact_empty_prints_nothing() {
+async fn pre_compact_prints_plain_text_instructions() {
     let daemon = Daemon::start().await;
+    let input = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT,
+        "trigger": "manual", "custom_instructions": null
+    })
+    .to_string();
+
+    let (ok, empty_project) = daemon.run_hook("pre-compact", &input).await;
+    assert!(ok, "pre-compact should exit 0");
+
+    seed_compaction_context(&daemon).await;
+    let (ok, seeded_project) = daemon.run_hook("pre-compact", &input).await;
+    assert!(ok, "pre-compact should exit 0");
+
+    for stdout in [&empty_project, &seeded_project] {
+        assert_eq!(stdout, PRE_COMPACT_INSTRUCTIONS);
+        assert!(
+            serde_json::from_str::<Value>(stdout).is_err(),
+            "stdout must be plain text, not JSON: {stdout:?}"
+        );
+        assert!(!stdout.contains("additionalContext"));
+        assert!(
+            stdout.chars().count() < PRE_COMPACT_STDOUT_LIMIT,
+            "stdout must stay under the PreCompact cap"
+        );
+        // No recalled content is embedded in the instructions.
+        assert!(!stdout.contains(SEEDED_SUMMARY));
+        assert!(!stdout.contains(SEEDED_CONTENT));
+    }
+
+    daemon.join().await;
+}
+
+const SEEDED_SUMMARY: &str = "Refactored the parser error path";
+const SEEDED_CONTENT: &str = "cargo test --workspace passes";
+/// 2023-11-14 22:13:20 UTC; the hooks run with `TZ=UTC`.
+const SEEDED_TS: i64 = 1_700_000_000_000;
+
+/// Seed the project with what the compaction context is built from: a closed
+/// session capsule with a summary (through the session-start and stop hooks),
+/// one observation at a fixed timestamp, and a pin on it.
+async fn seed_compaction_context(daemon: &Daemon) {
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": "prior", "cwd": REPO_ROOT, "source": "startup" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, _) = daemon
+        .run_hook(
+            "stop",
+            &json!({ "session_id": "prior", "cwd": REPO_ROOT, "summary": SEEDED_SUMMARY })
+                .to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    store
+        .insert_observation(&Observation {
+            id: "obs-seeded".to_string(),
+            kind: ObservationKind::Command,
+            content: SEEDED_CONTENT.to_string(),
+            provenance: serde_json::Map::new(),
+            ts: SEEDED_TS,
+            scope_ids: ScopeIds {
+                session_id: Some("prior".to_string()),
+                repo_id: Some(REPO_ROOT.to_string()),
+                ..Default::default()
+            },
+            redacted: false,
+        })
+        .expect("insert observation");
+    store
+        .insert_pin(&Pin {
+            id: "pin-seeded".to_string(),
+            target_type: PinTargetType::Observation,
+            target_id: "obs-seeded".to_string(),
+            reason: Some("keep this".to_string()),
+            created_at: SEEDED_TS,
+            expires_at: None,
+            scope_ids: repo_scope(),
+        })
+        .expect("insert pin");
+}
+
+/// Run session-start with `source` and return its `additionalContext`.
+async fn session_start_context(daemon: &Daemon, source: &str) -> String {
     let (ok, stdout) = daemon
         .run_hook(
-            "pre-compact",
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": source }).to_string(),
+        )
+        .await;
+    assert!(ok, "session-start ({source}) should exit 0");
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(v["continue"], json!(true));
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext string")
+        .to_string()
+}
+
+/// The daemon's SessionStart block for the seeded project.
+const STARTUP_CONTEXT: &str = "# Prior Context (from Kindling)\n\n\
+The following is prior session context for this project:\n\
+## Pinned Items\n\
+- **keep this**: cargo test --workspace passes\n\
+## Recent Activity\n\
+- [11/14/2023, 10:13:20 PM] command: cargo test --workspace passes";
+
+/// The daemon's pre-compact block for the seeded project: the pins and the
+/// latest summary that SessionStart delivers after compaction or on resume.
+const COMPACTION_CONTEXT: &str = "## Pinned Items (preserve across compaction)\n\
+- **keep this**: cargo test --workspace passes\n\
+## Session Summary\n\
+Refactored the parser error path";
+
+/// session-start with `source: startup` injects the normal block: pins and
+/// recent activity, no session summary.
+#[tokio::test]
+async fn session_start_startup_injects_recent_context_only() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    let ctx = session_start_context(&daemon, "startup").await;
+    assert_eq!(ctx, STARTUP_CONTEXT);
+
+    daemon.join().await;
+}
+
+/// session-start after compaction (`source: compact`) and on resume
+/// (`source: resume`) also delivers the compaction context, including the
+/// latest session summary, after the normal block.
+#[tokio::test]
+async fn session_start_compact_and_resume_add_latest_summary() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    for source in ["compact", "resume"] {
+        let ctx = session_start_context(&daemon, source).await;
+        assert_eq!(
+            ctx,
+            format!("{STARTUP_CONTEXT}\n\n{COMPACTION_CONTEXT}"),
+            "source {source}"
+        );
+    }
+
+    daemon.join().await;
+}
+
+/// `clear`, `fork`, an unknown value and a missing `source` behave like
+/// `startup`.
+#[tokio::test]
+async fn session_start_other_sources_match_startup() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    for source in ["clear", "fork", "something-new"] {
+        assert_eq!(
+            session_start_context(&daemon, source).await,
+            STARTUP_CONTEXT,
+            "source {source}"
+        );
+    }
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-start",
             &json!({ "session_id": SESSION, "cwd": REPO_ROOT }).to_string(),
         )
         .await;
     assert!(ok);
-    assert!(
-        stdout.is_empty(),
-        "nothing to inject → empty, got {stdout:?}"
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        STARTUP_CONTEXT
     );
+
+    daemon.join().await;
+}
+
+/// After compaction in an empty project there is nothing to inject: no
+/// envelope, exit 0.
+#[tokio::test]
+async fn session_start_compact_empty_prints_nothing() {
+    let daemon = Daemon::start().await;
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": "compact" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    assert!(stdout.is_empty(), "nothing to inject, got {stdout:?}");
     daemon.join().await;
 }
 
