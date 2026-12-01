@@ -211,25 +211,27 @@ pub async fn dispatch(
 
 /// SessionStart: open the session capsule (tolerating an already-open one),
 /// then return the daemon-assembled injection envelope when there is context.
+///
+/// Without a session id no capsule is opened: no later hook could find it, so
+/// it would stay open forever. Context is still injected.
 async fn session_start(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
-    let session_id = session_start_session_id(input);
-    let project_root = client.config().project_root.clone();
+    if let Some(session_id) = input.session_key() {
+        let scope = ScopeIds {
+            session_id: Some(session_id.to_string()),
+            repo_id: Some(client.config().project_root.clone()),
+            ..Default::default()
+        };
 
-    let scope = ScopeIds {
-        session_id: Some(session_id),
-        repo_id: Some(project_root),
-        ..Default::default()
-    };
-
-    // Open the capsule. A 409 means a capsule is already open for this session
-    // (e.g. a re-fired SessionStart) — treat as success, never error.
-    match client
-        .open_capsule(CapsuleType::Session, SESSION_INTENT, scope, None)
-        .await
-    {
-        Ok(_) => {}
-        Err(ClientError::Api { status: 409, .. }) => {}
-        Err(e) => return Err(e.into()),
+        // Open the capsule. A 409 means a capsule is already open for this
+        // session (e.g. a re-fired SessionStart) — treat as success, never error.
+        match client
+            .open_capsule(CapsuleType::Session, SESSION_INTENT, scope, None)
+            .await
+        {
+            Ok(_) => {}
+            Err(ClientError::Api { status: 409, .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
 
     // Inject prior context. `KINDLING_MAX_CONTEXT` (default 10) caps recency.
@@ -301,10 +303,13 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
     Ok(None)
 }
 
-/// Stop: close the session's open capsule. No-op (success) when none is open.
+/// Stop: close the session's open capsule. No-op (success) when the payload
+/// has no session id or no capsule is open.
 async fn stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
-    let session_id = input.session_id_or_unknown();
-    let capsule = client.get_open_capsule(&session_id).await?;
+    let Some(session_id) = input.session_key() else {
+        return Ok(None);
+    };
+    let capsule = client.get_open_capsule(session_id).await?;
     let Some(capsule) = capsule else {
         // Node warns "session not found" and continues. Nothing to print.
         return Ok(None);
@@ -337,15 +342,6 @@ fn injection_envelope(event: &str, markdown: &str) -> Result<String, HookError> 
     serde_json::to_string(&value).map_err(|e| HookError::Serialize(e.to_string()))
 }
 
-/// SessionStart session id: `context.session_id` or, when absent, the Node
-/// `session-${Date.now()}` fallback.
-fn session_start_session_id(input: &HookInput) -> String {
-    match input.session_id.as_deref() {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => format!("session-{}", now_ms()),
-    }
-}
-
 /// `KINDLING_MAX_CONTEXT` parsed as a `u32`, defaulting to 10 (matching the Node
 /// `parseInt(... || '10', 10)`; a non-numeric value falls back to the default).
 fn max_context_from_env() -> u32 {
@@ -353,15 +349,6 @@ fn max_context_from_env() -> u32 {
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_MAX_CONTEXT)
-}
-
-/// Current epoch milliseconds.
-fn now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -386,6 +373,21 @@ mod tests {
             HookType::parse("nope"),
             Err(HookError::UnknownHookType(_))
         ));
+    }
+
+    #[test]
+    fn session_key_has_no_fallback() {
+        let with = |id: Option<&str>| HookInput {
+            session_id: id.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(with(Some("s1")).session_key(), Some("s1"));
+        assert_eq!(with(Some("")).session_key(), None);
+        assert_eq!(with(None).session_key(), None);
+        // Captured observations keep recording the `unknown` placeholder, which
+        // never doubles as a capsule key.
+        assert_eq!(with(None).session_id_or_unknown(), "unknown");
+        assert_eq!(with(Some("s1")).session_id_or_unknown(), "s1");
     }
 
     #[test]

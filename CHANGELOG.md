@@ -51,6 +51,7 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **A Claude Code hook payload without a `session_id` no longer leaves a session capsule open forever (#335).** `kindling hook session-start` used to open a capsule under a generated id that no later hook could find. Without a session id it now opens no capsule (context is still injected), and `kindling hook stop` closes nothing. Claude Code always sends `session_id`, so this affects scripts, tests and other tools that call `kindling hook`. Capsules already left open this way are not closed automatically.
 - **VS Code "Kindling: Search Memory" now searches the whole workspace (#312).** Before, it only found observations from the current VS Code window since it last started. It missed earlier editor sessions and everything the CLI, Claude Code hooks or OpenCode captured in the same repo. It now searches the workspace's repo across all sessions, the same as `kindling search`.
 - **Search now returns the true best matches.** Retrieval scored only each type's top text matches before blending in recency, so a recent but weaker match could be left out, and a result's score changed with `maxCandidates`. Every matching observation and summary is now scored first, so results and scores no longer depend on the limit. For queries with more matches than `maxCandidates` (default 10), both the order and the scores themselves may change, so anyone filtering on a score threshold may see different results.
 - Starting kindling from several tools at once can no longer leave two daemons

@@ -78,8 +78,9 @@ impl HookType {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HookInput {
-    /// `context.session_id`. Defaulted to `"unknown"` by the dispatcher when
-    /// absent (SessionStart uses a timestamped fallback — see the dispatcher).
+    /// `context.session_id`. Read through [`HookInput::session_key`] for
+    /// capsule lifecycle; captured observations record `"unknown"` when it is
+    /// absent (see [`HookInput::session_id_or_unknown`]).
     pub session_id: Option<String>,
     /// `context.cwd`. Defaulted to the process cwd when absent.
     pub cwd: String,
@@ -118,9 +119,6 @@ pub struct HookInput {
 
 /// A normalized view of `HookInput` after applying the Node defaults shared by
 /// every hook: `session_id || "unknown"` and `cwd || process.cwd()`.
-///
-/// SessionStart's session-id fallback (`session-<ts>`) differs and is applied in
-/// the dispatcher, not here.
 impl HookInput {
     /// The tool's success-case result: `tool_result` when present, otherwise
     /// Claude Code's `tool_response`.
@@ -128,12 +126,20 @@ impl HookInput {
         self.tool_result.as_ref().or(self.tool_response.as_ref())
     }
 
-    /// `session_id`, defaulting to `"unknown"`.
+    /// The session key that capsule lifecycle hooks use to find the session's
+    /// capsule: `session_id` when present and non-empty, else `None`.
+    ///
+    /// There is deliberately no fallback. Each hook is a separate process, so a
+    /// generated id could never be derived again by a later hook, and a fixed
+    /// placeholder would let unrelated id-less sessions share one capsule.
+    pub fn session_key(&self) -> Option<&str> {
+        self.session_id.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// `session_id`, defaulting to `"unknown"`. This is the value recorded in a
+    /// captured observation's `scopeIds.sessionId`; it never keys a capsule.
     pub fn session_id_or_unknown(&self) -> String {
-        match self.session_id.as_deref() {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => "unknown".to_string(),
-        }
+        self.session_key().unwrap_or("unknown").to_string()
     }
 
     /// `cwd`, defaulting to the process cwd when empty.

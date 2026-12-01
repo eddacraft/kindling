@@ -341,6 +341,106 @@ async fn stop_without_open_capsule_is_ok() {
     daemon.join().await;
 }
 
+/// A payload without a session id has no key to find a capsule by later, so
+/// session-start opens none. Context is still injected.
+#[tokio::test]
+async fn session_start_without_session_id_opens_no_capsule() {
+    let daemon = Daemon::start().await;
+
+    // Seed a prior observation so there is context to inject.
+    let (ok, _) = daemon
+        .run_hook(
+            "post-tool-use",
+            &json!({
+                "session_id": "prior", "cwd": REPO_ROOT,
+                "tool_name": "Read", "tool_input": { "file_path": "/seed.rs" }
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    for payload in [
+        json!({ "cwd": REPO_ROOT, "source": "startup" }),
+        json!({ "session_id": "", "cwd": REPO_ROOT, "source": "startup" }),
+    ] {
+        let (ok, stdout) = daemon.run_hook("session-start", &payload.to_string()).await;
+        assert!(ok, "session-start exits 0 for {payload}");
+        let v: Value = serde_json::from_str(&stdout).expect("envelope is still emitted");
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    }
+
+    let store = daemon.open_store();
+    let capsules = store.export_capsules(None).expect("export capsules");
+    assert!(
+        capsules.is_empty(),
+        "no capsule may be opened without a session id, got {capsules:?}"
+    );
+
+    daemon.join().await;
+}
+
+/// Start then stop without a session id leaves no capsule open (the start used
+/// to open `session-<ms>` while stop looked up `unknown`).
+#[tokio::test]
+async fn start_and_stop_without_session_id_leave_no_open_capsule() {
+    let daemon = Daemon::start().await;
+
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "cwd": REPO_ROOT, "source": "startup" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, _) = daemon
+        .run_hook("stop", &json!({ "cwd": REPO_ROOT }).to_string())
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    let open: Vec<_> = store
+        .export_capsules(None)
+        .expect("export capsules")
+        .into_iter()
+        .filter(|c| c.status == CapsuleStatus::Open)
+        .collect();
+    assert!(open.is_empty(), "orphaned open capsule: {open:?}");
+
+    daemon.join().await;
+}
+
+/// A stop without a session id must not close a capsule that belongs to a
+/// real session, even one whose id happens to be the old `unknown` fallback.
+#[tokio::test]
+async fn stop_without_session_id_closes_no_capsule() {
+    let daemon = Daemon::start().await;
+
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": "unknown", "cwd": REPO_ROOT }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, stdout) = daemon
+        .run_hook("stop", &json!({ "cwd": REPO_ROOT }).to_string())
+        .await;
+    assert!(ok, "stop without a session id exits 0");
+    assert!(stdout.is_empty());
+
+    let store = daemon.open_store();
+    assert!(
+        store
+            .get_open_capsule_for_session("unknown")
+            .expect("get open capsule")
+            .is_some(),
+        "another session's capsule was closed"
+    );
+
+    daemon.join().await;
+}
+
 /// pre-compact forwards the daemon envelope (or nothing). Empty project → no
 /// envelope, exit 0.
 #[tokio::test]

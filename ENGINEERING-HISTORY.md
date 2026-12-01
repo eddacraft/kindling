@@ -106,6 +106,7 @@ at each release; older distribution approaches may now be superseded.
   output (`map_subagent_stop`, capped at 5,000) is a separate path. The old
   `captureResults` gated all PostToolUse capture, and no replacement switch
   exists.
+
 - **Narrow metadata table for the candidate join (PERF-001, #316).** Schema
   revision 8 adds `observation_meta(rowid, id, ts, session_id, repo_id,
   agent_id, user_id, redacted)`, kept in sync with `observations` by AFTER
@@ -127,16 +128,17 @@ at each release; older distribution approaches may now be superseded.
   - **Measured.** On the 220k-row synthetic corpus, with `max_candidates`
     10, best of 6 rounds, in-process `retrieve_at`:
 
-    | Query | Scope | Before | After |
-    | --- | --- | --- | --- |
+    | Query               | Scope    | Before | After  |
+    | ------------------- | -------- | ------ | ------ |
     | Word in 50% of rows | All rows | 219 ms | 104 ms |
-    | Word in 50% of rows | One repo | 158 ms | 46 ms |
-    | Word in 10% of rows | All rows | 67 ms | 23 ms |
-    | Word in 10% of rows | One repo | 51 ms | 12 ms |
+    | Word in 50% of rows | One repo | 158 ms | 46 ms  |
+    | Word in 10% of rows | All rows | 67 ms  | 23 ms  |
+    | Word in 10% of rows | One repo | 51 ms  | 12 ms  |
 
     Rare words and two-word ANDs are unchanged or slightly faster. The
     top-10 results are identical for every query. The first open migrates
     in 1.1 s and grows the file by 3.6%.
+
   - **Benchmark harness.** `kindling-bench` gains the `retrieve_corpus`
     binary used for these numbers.
 - **The daemon reads and writes concurrently per project (PERF-002, #316).**
@@ -177,11 +179,11 @@ at each release; older distribution approaches may now be superseded.
   - **End to end.** `retrieve_corpus` (now with `session=` and `repo=`
     scopes), `max_candidates` 10, best of 3 rounds of 5:
 
-    | Query | Scope | Before | After |
-    | --- | --- | --- | --- |
+    | Query               | Scope       | Before  | After  |
+    | ------------------- | ----------- | ------- | ------ |
     | Word in 50% of rows | One session | 27.5 ms | 4.5 ms |
-    | Word in 10% of rows | One session | 7.6 ms | 1.1 ms |
-    | Word in 1% of rows | One session | 1.1 ms | 0.4 ms |
+    | Word in 10% of rows | One session | 7.6 ms  | 1.1 ms |
+    | Word in 1% of rows  | One session | 1.1 ms  | 0.4 ms |
 
     Repo and unscoped queries are unchanged. Result ids matched in all 40
     comparisons: two sessions, a missing session, one repo and no scope, with
@@ -207,21 +209,23 @@ at each release; older distribution approaches may now be superseded.
     Without them, queries with 1,000–3,000 matches paid the bound and then
     fell back, 3–5× slower (1.5 → 6 ms). With them, the overhead on queries
     that stay exact is 0.06–0.4 ms.
+
   - **Measured.** On the 220k-row synthetic corpus spanning 90 days, with
     `retrieve_corpus`, best of 3 rounds, against PERF-001 and PERF-003 alone:
 
-    | Query | Scope | Exact | Window | Top 10 / top 50 vs exact |
-    | --- | --- | --- | --- | --- |
-    | Word in 50% of rows | All rows | 102 ms | 41 ms (2.5×) | 10/10, 50/50 |
-    | Word in 10% of rows | All rows | 22.7 ms | 12.1 ms (1.9×) | 10/10, 50/50 |
-    | Word in 50% of rows | One repo | 46 ms | 22 ms (2.1×) | 10/10, 50/50 |
-    | Word in 10% of rows | One repo | 11.5 ms | 8.2 ms (1.4×) | 10/10, 49/50 |
-    | 1,100–2,700 matches | All rows or one repo | 0.9–3.6 ms | +0.2–0.4 ms | identical |
-    | Fewer than 1,000 matches, or one session | Any | 0.2–4.5 ms | +0.06–0.1 ms | identical |
+    | Query                                    | Scope                | Exact      | Window         | Top 10 / top 50 vs exact |
+    | ---------------------------------------- | -------------------- | ---------- | -------------- | ------------------------ |
+    | Word in 50% of rows                      | All rows             | 102 ms     | 41 ms (2.5×)   | 10/10, 50/50             |
+    | Word in 10% of rows                      | All rows             | 22.7 ms    | 12.1 ms (1.9×) | 10/10, 50/50             |
+    | Word in 50% of rows                      | One repo             | 46 ms      | 22 ms (2.1×)   | 10/10, 50/50             |
+    | Word in 10% of rows                      | One repo             | 11.5 ms    | 8.2 ms (1.4×)  | 10/10, 49/50             |
+    | 1,100–2,700 matches                      | All rows or one repo | 0.9–3.6 ms | +0.2–0.4 ms    | identical                |
+    | Fewer than 1,000 matches, or one session | Any                  | 0.2–4.5 ms | +0.06–0.1 ms   | identical                |
 
     The synthetic corpus spans only 90 days, so the window is a third of it.
     On longer-lived stores, the window is a smaller share and the gain is
     larger.
+
   - **Scoped searches with a thin window pay a fixed cost.** The cheap checks
     count store-wide, so a repo with few recent matches in a busy store passes
     them, scans the window, and then ranks exactly. That fallback reuses the
@@ -231,11 +235,12 @@ at each release; older distribution approaches may now be superseded.
     4,000-row repo (1,334 recent rows; best of 4 rounds, results identical to
     exact):
 
-    | Query in the small repo | Exact | This change | Reading the window twice |
-    | --- | --- | --- | --- |
-    | Word in 50% of rows (661 recent matches) | 31.3 ms | 42.1 ms (1.35×) | 49.7 ms |
-    | Word in 10% of rows (130 recent matches) | 8.4 ms | 13.8 ms (1.64×) | 16.1 ms |
-    | Word in 1% of rows (stops at the cheap checks) | 1.15 ms | 1.60 ms | 1.57 ms |
+    | Query in the small repo                        | Exact   | This change     | Reading the window twice |
+    | ---------------------------------------------- | ------- | --------------- | ------------------------ |
+    | Word in 50% of rows (661 recent matches)       | 31.3 ms | 42.1 ms (1.35×) | 49.7 ms                  |
+    | Word in 10% of rows (130 recent matches)       | 8.4 ms  | 13.8 ms (1.64×) | 16.1 ms                  |
+    | Word in 1% of rows (stops at the cheap checks) | 1.15 ms | 1.60 ms         | 1.57 ms                  |
+
   - **Tests.** These cover the threshold boundary (unit tests, and an
     integration test at the real 1,000); the fallbacks for a window thin
     against the threshold, `max_results` or the scope; rows out of time order
@@ -264,6 +269,16 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Hook capsule key without a session id (#335).** SessionStart fell back to
+  `session-<epoch ms>` when the payload had no `session_id`, while Stop and the
+  capture mapping fell back to `"unknown"`, so the capsule could never be found
+  again. A per-process timestamp can't be shared between hook processes, and a
+  fixed placeholder would let unrelated id-less sessions open and close each
+  other's capsule, so there is now no fallback for the capsule key:
+  `HookInput::session_key()` returns the non-empty `session_id` or `None`, and
+  the capsule lifecycle hooks skip capsule work on `None`. Captured
+  observations still record `scopeIds.sessionId: "unknown"` (unchanged, Node
+  parity). Covered by hook end-to-end tests in `crates/kindling/tests/e2e.rs`.
 - **Benchmark resource sampling accuracy (#178).** Three fixes in
   `kindling-bench`'s `/proc` sampler (`crates/kindling-bench/src/resources.rs`):
   - **CPU normalisation.** `cpuCores` divided process jiffies by the host-wide
