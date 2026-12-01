@@ -81,8 +81,9 @@ impl HookType {
 
 /// Deserialized hook stdin. All fields optional; the dispatcher fills Node
 /// defaults. Unknown keys are ignored, and so is a known key whose value has
-/// an unexpected JSON type (or is `null`). Deserializing anything other than a
-/// JSON object fails.
+/// an unexpected JSON type (or is `null`). A key that appears more than once
+/// takes its last value. Deserializing anything other than a JSON object
+/// fails.
 #[derive(Debug, Clone, Default)]
 pub struct HookInput {
     /// `context.session_id`. Defaulted to `"unknown"` by the dispatcher when
@@ -140,13 +141,15 @@ impl HookInput {
             object,
             ignored: Vec::new(),
         };
+        // No `..Default::default()` here, on purpose: a new `HookInput`
+        // field that is not read from the payload is a compile error.
         let input = Self {
             session_id: fields.take("session_id"),
             cwd: fields.take("cwd").unwrap_or_default(),
             tool_name: fields.take("tool_name"),
-            tool_input: fields.take("tool_input"),
-            tool_result: fields.take("tool_result"),
-            tool_response: fields.take("tool_response"),
+            tool_input: fields.take_value("tool_input"),
+            tool_result: fields.take_value("tool_result"),
+            tool_response: fields.take_value("tool_response"),
             tool_error: fields.take("tool_error"),
             error: fields.take("error"),
             content: fields.take("content"),
@@ -179,6 +182,12 @@ impl LenientFields {
                 .inspect_err(|_| self.ignored.push(key))
                 .ok(),
         }
+    }
+
+    /// Take `key` as arbitrary JSON, moving the value out without a
+    /// round-trip. Missing or `null` → `None`; never ignored.
+    fn take_value(&mut self, key: &'static str) -> Option<Value> {
+        self.object.remove(key).filter(|value| !value.is_null())
     }
 }
 
@@ -221,30 +230,91 @@ mod tests {
     use super::*;
     use crate::hook::map_capture;
 
+    /// The fields that hold arbitrary JSON; every other field is a string.
+    const VALUE_FIELDS: [&str; 3] = ["tool_input", "tool_result", "tool_response"];
+
     fn parse(v: Value) -> HookInput {
         serde_json::from_value(v).expect("an object payload always parses")
     }
 
+    /// Every `HookInput` field name, discovered from its `Debug` output so a
+    /// newly added field is covered by the tests below without editing them.
+    fn discovered_fields() -> Vec<String> {
+        let fields: Vec<String> = format!("{:#?}", HookInput::default())
+            .lines()
+            .filter_map(|line| line.strip_prefix("    ")?.split_once(": "))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        assert!(
+            fields.len() > VALUE_FIELDS.len(),
+            "discovery found {fields:?}"
+        );
+        for value_field in VALUE_FIELDS {
+            assert!(
+                fields.iter().any(|f| f == value_field),
+                "{value_field} is not a field"
+            );
+        }
+        fields
+    }
+
+    /// Every field is read from the payload under its own key: a payload that
+    /// sets all of them populates all of them and ignores none. A field added
+    /// to the struct but read under a mistyped key fails here.
+    #[test]
+    fn every_field_is_read_from_its_key() {
+        let fields = discovered_fields();
+        let object: Map<String, Value> = fields
+            .iter()
+            .map(|name| (name.clone(), Value::String(format!("v-{name}"))))
+            .collect();
+        let (input, ignored) = HookInput::from_object(object);
+        assert!(ignored.is_empty(), "ignored: {ignored:?}");
+        // Compact form: `HookInput { session_id: Some("v-session_id"), cwd: "v-cwd", … }`.
+        let debug = format!("{input:?}");
+        let populated: Vec<(&str, &str)> = debug
+            .strip_prefix("HookInput { ")
+            .and_then(|rest| rest.strip_suffix(" }"))
+            .unwrap_or_else(|| panic!("unexpected Debug shape: {debug}"))
+            .split(", ")
+            .filter_map(|pair| pair.split_once(": "))
+            .collect();
+        assert_eq!(populated.len(), fields.len(), "{debug}");
+        for (name, value) in populated {
+            assert!(
+                value.contains(&format!("\"v-{name}\"")),
+                "{name} not populated: {value}"
+            );
+        }
+    }
+
+    /// A key repeated in the payload takes its last value.
+    #[test]
+    fn duplicate_key_takes_the_last_value() {
+        let input: HookInput =
+            serde_json::from_str(r#"{"prompt": "first", "cwd": "/repo", "prompt": "second"}"#)
+                .expect("duplicate keys parse");
+        assert_eq!(input.prompt.as_deref(), Some("second"));
+    }
+
     /// A wrong-typed value in any known string field costs only that field:
-    /// every other field still parses.
+    /// every other field still parses. Value fields accept any JSON.
     #[test]
     fn wrong_typed_string_field_is_dropped_not_the_event() {
-        let string_fields = [
-            "session_id",
-            "cwd",
-            "tool_name",
-            "tool_error",
-            "error",
-            "content",
-            "prompt",
-            "agent_type",
-            "output",
-            "task",
-            "stop_reason",
-            "reason",
-            "summary",
-        ];
-        for field in string_fields {
+        let fields = discovered_fields();
+        for field in fields.iter().map(String::as_str) {
+            if VALUE_FIELDS.contains(&field) {
+                for any in [json!(42), json!(true), json!({"k": "v"}), json!(["a"])] {
+                    let Value::Object(object) = json!({ field: any }) else {
+                        unreachable!()
+                    };
+                    assert!(
+                        HookInput::from_object(object).1.is_empty(),
+                        "{field} = {any}"
+                    );
+                }
+                continue;
+            }
             for bad in [json!(42), json!(true), json!({"k": "v"}), json!(["a"])] {
                 let mut payload = json!({
                     "session_id": "s1",
