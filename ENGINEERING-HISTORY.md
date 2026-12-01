@@ -31,6 +31,25 @@ at each release; older distribution approaches may now be superseded.
   idempotent additive migration 007 (`generic_events`, `generic_event_usage`,
   and usage triggers) and wire-range checks in both the Rust and TypeScript
   clients. No `generic-event` capability is advertised yet.
+- **Request timeout for `kindling-runtime` (#362).** `Runtime::start`
+  built its client with `Client::with_config`, so runtime embedders were
+  stuck with the 30 s `DEFAULT_REQUEST_TIMEOUT` from #341.
+  `RuntimeConfig::with_request_timeout(Duration)` and the getter
+  `RuntimeConfig::request_timeout()` set and read a private field, and
+  `Runtime::start` applies it with `Client::with_request_timeout` before the
+  health probe and before cloning the client into `SpooledClient`. So one
+  budget covers the probe, `client()` and spooled delivery; per-operation
+  budgets were not added. Adding the field is non-breaking because
+  `RuntimeConfig` is `#[non_exhaustive]`. The field, builder and getter are
+  behind the `client` feature, like `Runtime`, and the crate re-exports
+  `DEFAULT_REQUEST_TIMEOUT` there. `connect_timeout` stays 5 s and is not
+  exposed. Rustdoc and the README record the two trade-offs: a short budget
+  spools more appends, and a write can commit after the client gave up
+  under the store's 5 s busy timeout (spool replay is deduplicated by id).
+  `crates/kindling-runtime/tests/request_timeout.rs` checks the defaults,
+  the builder, the started client's budget, and that `Runtime::start`
+  against a listener that accepts and never replies fails with
+  `ClientError::Http` within 200 ms + 2 s instead of 30 s.
 - **Keyed durable write path, durability barrier, forget tombstone and
   export/import (KINTEG-015b, D-011, PR #326).** The store and service half of
   `generic-event@1`; routes are 015c and advertising 015d.
@@ -500,7 +519,7 @@ at each release; older distribution approaches may now be superseded.
     = 4 s per request, under the 5 s capture-hook timeout (one request) and
     the 10 s SessionStart/PreCompact/Stop timeout (at most two requests).
     `kindling-runtime` builds its client with `Client::with_config` and
-    inherits the 30 s default.
+    inherits the 30 s default; #362 adds `RuntimeConfig::with_request_timeout`.
   - **Tests.** `crates/kindling-client/tests/request_timeout.rs` runs
     listeners that accept and never reply (UDS and TCP), checks the error
     fires between the budget and budget + 2 s, checks a live daemon is
