@@ -146,18 +146,71 @@ async fn stalled_tcp_daemon_times_out() {
     assert_times_out(client.health()).await;
 }
 
+/// A daemon that sends the status line and headers, then never sends the
+/// promised body, is still cut off by the deadline: it covers reading the body,
+/// not just the handshake and the request. The connection is released, so the
+/// daemon side sees EOF once the client gives up.
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_response_body_times_out_and_releases_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("stalled-body.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind socket");
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        // Read the request head, then promise a body that never comes.
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.expect("read request");
+            assert!(n > 0, "client closed before sending its request");
+            request.extend_from_slice(&buf[..n]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  content-length: 1024\r\n\r\n{\"version\":",
+            )
+            .await
+            .expect("write partial response");
+        // Hold the connection open until the client drops it.
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = eof_tx.send(());
+    });
+
+    let client = Client::with_config(config(
+        socket_path,
+        dir.path().join("unused.port"),
+        Transport::Uds,
+    ))
+    .with_request_timeout(BUDGET);
+    assert_times_out(client.health()).await;
+
+    tokio::time::timeout(SLACK, eof_rx)
+        .await
+        .expect("connection still open after the timeout: not released")
+        .expect("listener task ended without seeing EOF");
+}
+
 /// A responsive daemon is unaffected by a tight (but realistic) budget, across
 /// bodyless, body-carrying, and data-endpoint calls on one client.
 #[cfg(unix)]
 #[tokio::test]
 async fn responsive_daemon_is_unaffected_by_request_timeout() {
     let daemon = TestDaemon::start().await;
-    let client = daemon
+    // Warm up with the default budget: the first data call creates the project
+    // database, which can take many seconds on a slow disk and is not what this
+    // test measures.
+    let capsule = daemon
         .client(PROJECT)
-        .with_request_timeout(Duration::from_secs(2));
-
-    client.health().await.expect("health within budget");
-    let capsule = client
         .open_capsule(
             kindling_client::CapsuleType::Session,
             "request timeout",
@@ -168,7 +221,12 @@ async fn responsive_daemon_is_unaffected_by_request_timeout() {
             None,
         )
         .await
-        .expect("open capsule within budget");
+        .expect("open capsule (creates the project database)");
+
+    let client = daemon
+        .client(PROJECT)
+        .with_request_timeout(Duration::from_secs(2));
+    client.health().await.expect("health within budget");
     client
         .append_observation(message_input("fits in the budget"), None, None)
         .await
