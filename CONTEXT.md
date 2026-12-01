@@ -199,10 +199,14 @@ apps.
 capture observations. Others request **injection context**.
 
 **Injection context**
-: Markdown the daemon builds for the `session-start` and `pre-compact` hooks so
-that Claude Code can re-read recent memory. The service puts the data together
-and the server formats it into Markdown. The output must match the original Node
-hooks byte for byte.
+: Markdown the daemon builds so that Claude Code can re-read recent memory: a
+session-start block (pins and recent activity) and a pre-compact block (pins and
+the latest summary). The `session-start` hook injects the first, and adds the
+second after compaction or on resume. The `pre-compact` hook injects nothing:
+Claude Code treats its output as instructions for the compaction summary, so it
+prints a fixed instruction instead. The service puts the data together and the
+server formats it into Markdown. The daemon-built blocks must match the original
+Node hooks byte for byte.
 
 **Adapter**
 : An integration that maps a host tool's events onto observations and capsules.
@@ -212,7 +216,7 @@ built into the binary.
 
 **Plugin**
 : The Claude Code plugin in `plugins/kindling-claude-code/`. It wires the hooks
-and provides slash commands such as `/memory`.
+and provides slash commands such as `/kindling:memory-search`.
 
 ## Contracts
 

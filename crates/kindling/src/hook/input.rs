@@ -117,7 +117,13 @@ pub struct HookInput {
     pub prompt: Option<String>,
     /// `context.agent_type` — subagent type (SubagentStop).
     pub agent_type: Option<String>,
-    /// `context.output` — subagent output (SubagentStop).
+    /// `context.agent_id` — the subagent's unique id (SubagentStop).
+    pub agent_id: Option<String>,
+    /// `context.last_assistant_message` — the subagent's final response text,
+    /// as Claude Code sends it in SubagentStop. Read through
+    /// [`HookInput::subagent_output`], which prefers it over `output`.
+    pub last_assistant_message: Option<String>,
+    /// `context.output` — subagent output (SubagentStop, legacy key).
     pub output: Option<String>,
     /// `context.task` — subagent task description (carried for parity; unused in
     /// the captured observation, matching Node's `mapSubagentStopEvent`).
@@ -128,6 +134,9 @@ pub struct HookInput {
     pub reason: Option<String>,
     /// `context.summary` — final summary (Stop).
     pub summary: Option<String>,
+    /// `context.source` — how the session started (SessionStart): `startup`,
+    /// `resume`, `clear`, `compact` or `fork`.
+    pub source: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for HookInput {
@@ -138,7 +147,7 @@ impl<'de> Deserialize<'de> for HookInput {
 
 /// The payload keys `HookInput` reads. Every other key is skipped unread. The
 /// tests check that each field is read through this list from its own key.
-const KNOWN_KEYS: [&str; 16] = [
+const KNOWN_KEYS: [&str; 19] = [
     "session_id",
     "cwd",
     "tool_name",
@@ -150,11 +159,14 @@ const KNOWN_KEYS: [&str; 16] = [
     "content",
     "prompt",
     "agent_type",
+    "agent_id",
+    "last_assistant_message",
     "output",
     "task",
     "stop_reason",
     "reason",
     "summary",
+    "source",
 ];
 
 /// Collects the values of the known keys of a payload object (last value wins)
@@ -214,11 +226,14 @@ impl HookInput {
             content: fields.take("content"),
             prompt: fields.take("prompt"),
             agent_type: fields.take("agent_type"),
+            agent_id: fields.take("agent_id"),
+            last_assistant_message: fields.take("last_assistant_message"),
             output: fields.take("output"),
             task: fields.take("task"),
             stop_reason: fields.take("stop_reason"),
             reason: fields.take("reason"),
             summary: fields.take("summary"),
+            source: fields.take("source"),
         };
         (input, fields.ignored)
     }
@@ -260,6 +275,21 @@ impl HookInput {
     /// Claude Code's `tool_response`.
     pub fn result(&self) -> Option<&Value> {
         self.tool_result.as_ref().or(self.tool_response.as_ref())
+    }
+
+    /// The subagent's final output: Claude Code's `last_assistant_message`
+    /// when it has text, otherwise the legacy `output` key. An empty or
+    /// whitespace-only value counts as absent.
+    ///
+    /// These are separate fields rather than a serde alias so that a payload
+    /// carrying both keys still deserializes (an alias would reject it as a
+    /// duplicate field, and the hook would drop the event).
+    pub fn subagent_output(&self) -> Option<&str> {
+        let non_blank = |s: &&str| !s.trim().is_empty();
+        self.last_assistant_message
+            .as_deref()
+            .filter(non_blank)
+            .or_else(|| self.output.as_deref().filter(non_blank))
     }
 
     /// `session_id`, defaulting to `"unknown"`.
