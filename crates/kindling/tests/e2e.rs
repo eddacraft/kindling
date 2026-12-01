@@ -963,12 +963,12 @@ async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
 #[tokio::test]
 async fn blank_and_padded_session_ids_never_orphan_a_capsule() {
     let daemon = Daemon::start().await;
-    let run = |hook_type: &'static str, session_id: &'static str| {
-        let payload = json!({ "session_id": session_id, "cwd": REPO_ROOT }).to_string();
+    let run = |hook_type: &'static str, id: &'static str| {
+        let payload = json!({ "session_id": id, "cwd": REPO_ROOT }).to_string();
         let daemon = &daemon;
         async move {
             let (ok, _) = daemon.run_hook(hook_type, &payload).await;
-            assert!(ok, "{hook_type} exits 0 for {session_id:?}");
+            assert!(ok, "{hook_type} exits 0");
         }
     };
 
