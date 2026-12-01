@@ -1,16 +1,16 @@
 /**
- * Shared helpers for the kindling `/memory` slash-command scripts.
+ * Shared helpers for the kindling memory slash-command scripts (`commands/memory-*.md`).
  *
  * These commands shell out to the `kindling` binary (the plugin's documented
  * prerequisite) and operate the per-project SQLite database in-process via the
  * binary's `--db <path>` flag — the same database the capture/injection hooks
- * (`kindling hook <type>`) write to. Using `--db` keeps `/memory` working
+ * (`kindling hook <type>`) write to. Using `--db` keeps these commands working
  * whether or not the `kindling serve` daemon is running, matching the old
  * in-process model.
  *
  * The project-root and database-path resolution below MUST stay byte-for-byte
  * identical to the hooks' path logic (formerly `hooks/lib/init.js`), so that
- * `/memory` targets exactly the DB the hooks populated:
+ * the commands target exactly the DB the hooks populated:
  *   - projectRoot: KINDLING_REPO_ROOT (only if cwd is under it) → git toplevel → resolved cwd
  *   - dbPath:      KINDLING_DB_PATH override → ~/.kindling/projects/<sha256(root)[:12]>/kindling.db
  */
@@ -119,13 +119,13 @@ function kindlingBin() {
  * Print a friendly "binary missing/failed" message and exit 0.
  *
  * The `kindling` binary is the plugin's documented prerequisite (see README).
- * Rather than throwing a stack trace at the user, the `/memory` commands fail
+ * Rather than throwing a stack trace at the user, the memory commands fail
  * soft with guidance.
  */
 function binaryUnavailable(detail) {
   console.log('kindling could not run the `kindling` binary.');
   console.log('');
-  console.log('The `kindling` binary is required for /memory commands.');
+  console.log('The `kindling` binary is required for the kindling memory commands.');
   console.log('Install it (see the plugin README) and ensure it is on your PATH,');
   console.log('or set KINDLING_BIN to its absolute path.');
   if (detail) {

@@ -47,7 +47,11 @@
 //!
 //! - [`ClientError::Unavailable`](crate::ClientError::Unavailable) and
 //!   [`ClientError::Http`](crate::ClientError::Http) → spool
-//!   ([`AppendOutcome::Spooled`]).
+//!   ([`AppendOutcome::Spooled`]). This includes a daemon that accepts the
+//!   connection but does not answer within the client's
+//!   [request timeout](crate::Client::with_request_timeout). The daemon may
+//!   still have committed that append; its replay carries the same id and is
+//!   deduplicated.
 //! - [`ClientError::Api`](crate::ClientError::Api),
 //!   [`ClientError::SchemaMismatch`](crate::ClientError::SchemaMismatch),
 //!   [`ClientError::Decode`](crate::ClientError::Decode),

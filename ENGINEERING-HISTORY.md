@@ -286,6 +286,40 @@ at each release; older distribution approaches may now be superseded.
   `crates/kindling/tests/pin_scope.rs` (daemon end-to-end through
   `hook session-start`, and embedded with a shared `--db`, including summary
   pins and `--repo`).
+- **Request deadline in `kindling-client` (#341).** `transport::send_http`
+  awaited the HTTP/1 handshake, `send_request` and the body `collect()` with
+  no timeout; only `ensure_connected{,_tcp}` was bounded, by
+  `connect_timeout`. The exchange now runs under `tokio::time::timeout`, so a
+  call takes at most `connect_timeout + request_timeout`. The connection
+  driver task is aborted through a drop guard on every exit path, including
+  the timeout.
+  - **API (additive).** `Client::with_request_timeout(Duration)`,
+    `Client::request_timeout()` and `DEFAULT_REQUEST_TIMEOUT` (30 s). The
+    setting lives on `Client`, not `ClientConfig`: `ClientConfig` has only
+    public fields and is not `#[non_exhaustive]`, so a new field would break
+    struct-literal construction.
+  - **Error mapping.** A timeout is `ClientError::Http` with a message naming
+    the method, path and budget. A new variant would break exhaustive matches,
+    because `ClientError` is not `#[non_exhaustive]` either. `Http` rather
+    than `Unavailable`, because the daemon was reached and the request may
+    already have been sent or committed. `SpooledClient` already treats `Http`
+    as a connectivity failure, so a timed-out append is spooled; its replay
+    carries the same id and the daemon deduplicates it.
+  - **Defaults.** 30 s for the SDK: a backstop, six times the store's 5 s
+    busy timeout, with room for a first-open migration or a large retrieval.
+    3 s for the Claude Code hooks (`HOOK_REQUEST_TIMEOUT`): 1 s connect + 3 s
+    = 4 s per request, under the 5 s capture-hook timeout (one request) and
+    the 10 s SessionStart/PreCompact/Stop timeout (at most two requests).
+    `kindling-runtime` builds its client with `Client::with_config` and
+    inherits the 30 s default.
+  - **Tests.** `crates/kindling-client/tests/request_timeout.rs` runs
+    listeners that accept and never reply (UDS and TCP), checks the error
+    fires between the budget and budget + 2 s, checks a live daemon is
+    unaffected under a 2 s budget, and checks a timed-out `SpooledClient`
+    append is spooled. `crates/kindling/tests/e2e.rs` runs the
+    `post-tool-use` hook against a stalled socket. It exits 0 in about 3 s
+    and logs the timeout; before the fix it hung until the test's 30 s guard.
+
 - **Benchmark resource sampling accuracy (#178).** Three fixes in
   `kindling-bench`'s `/proc` sampler (`crates/kindling-bench/src/resources.rs`):
   - **CPU normalisation.** `cpuCores` divided process jiffies by the host-wide
