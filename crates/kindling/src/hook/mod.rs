@@ -39,8 +39,9 @@ pub use project::project_root;
 
 /// Pure capture mapping: turn a hook context into the [`ObservationInput`] that
 /// would be appended, with no daemon involved. Returns `None` for hook types
-/// that do not append an observation (`session-start`, `pre-compact`, `stop`)
-/// or when a capture hook has nothing to store (an empty user prompt).
+/// that do not append an observation (`session-start`, `pre-compact`, `stop`,
+/// `session-end`) or when a capture hook has nothing to store (an empty user
+/// prompt).
 ///
 /// Exposed for byte-for-byte parity tests against the Node adapter fixtures;
 /// [`dispatch`] uses the same mapping internally before appending.
@@ -70,14 +71,16 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
             content.map(|content| mapping::map_user_prompt(input, content))
         }
         HookType::SubagentStop => Some(mapping::map_subagent_stop(input)),
-        HookType::SessionStart | HookType::PreCompact | HookType::Stop => None,
+        HookType::SessionStart | HookType::PreCompact | HookType::Stop | HookType::SessionEnd => {
+            None
+        }
     }
 }
 
 use std::process::ExitCode;
 use std::time::Duration;
 
-use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody};
+use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody, Spawner, Transport};
 use kindling_types::{CapsuleType, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -157,7 +160,7 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     // Resolve the project root for DB routing and build the client.
     let cwd = input.cwd_or_process();
     let root = project_root(&cwd);
-    let client = build_client(root).map_err(|e| (label, e))?;
+    let client = build_client(root, hook_type).map_err(|e| (label, e))?;
 
     // Dispatch and print any returned stdout.
     let output = dispatch(hook_type, &input, &client)
@@ -180,22 +183,49 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// Per-request timeout for hook calls to the daemon.
 ///
 /// Claude Code kills a hook after the plugin's `timeout`: 5 s for the capture
-/// hooks (one request each) and 10 s for SessionStart, PreCompact and Stop (at
-/// most two sequential requests). Each request costs at most the 1 s connect
-/// budget plus this timeout, so the worst case is 4 s for a capture hook and
-/// 8 s for a session hook. The hook then logs the timeout and exits 0 on its
-/// own, rather than being killed mid-request.
+/// hooks (one request each) and 10 s for SessionStart (at most two sequential
+/// requests). Each request costs at most the 1 s connect budget plus this
+/// timeout, so the worst case is 4 s for a capture hook and 8 s for
+/// SessionStart. The hook then logs the timeout and exits 0 on its own, rather
+/// than being killed mid-request. PreCompact and Stop make no request.
+///
+/// SessionEnd is the exception: Claude Code gives it about 1.5 s whatever the
+/// plugin says, so a hung daemon gets it killed before this bound. That is
+/// harmless: its output is discarded, it never starts the daemon, and a
+/// capsule left open stays open for recovery (#358).
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
 /// socket override when set, with the hook request budget.
-fn build_client(project_root: String) -> Result<Client, String> {
+///
+/// For `session-end` the client never starts the daemon. Claude Code gives
+/// SessionEnd hooks about 1.5 s in total, and a cold start can take up to the
+/// 1 s connect budget before the two requests that close the capsule, so the
+/// hook could be killed mid-close. See [`session_end`].
+fn build_client(project_root: String, hook_type: HookType) -> Result<Client, String> {
     let mut config = ClientConfig::defaults().map_err(|e| format!("client config: {e}"))?;
     config.project_root = project_root;
     if let Some(sock) = std::env::var_os("KINDLING_SOCK") {
         config.socket_path = sock.into();
     }
+    if hook_type == HookType::SessionEnd {
+        config.spawn = Spawner::custom(|| {
+            Err(std::io::Error::other(
+                "the daemon is not running, and session-end does not start it",
+            ))
+        });
+    }
     Ok(Client::with_config(config).with_request_timeout(HOOK_REQUEST_TIMEOUT))
+}
+
+/// Whether the daemon's endpoint (its socket, or its TCP port file) exists. A
+/// daemon that idled out removes it, so `false` means nothing is listening.
+fn daemon_endpoint_exists(config: &ClientConfig) -> bool {
+    match config.transport {
+        #[cfg(unix)]
+        Transport::Uds => config.socket_path.exists(),
+        Transport::Tcp => config.port_path.exists(),
+    }
 }
 
 /// The hook-event name Claude Code expects in the SessionStart injection
@@ -236,7 +266,9 @@ pub async fn dispatch(
         }
         HookType::UserPromptSubmit => user_prompt_submit(input, client).await,
         HookType::SubagentStop => subagent_stop(input, client).await,
-        HookType::Stop => stop(input, client).await,
+        // Stop is a turn end, not a session end: nothing to do.
+        HookType::Stop => Ok(None),
+        HookType::SessionEnd => session_end(input, client).await,
     }
 }
 
@@ -260,7 +292,8 @@ async fn session_start(input: &HookInput, client: &Client) -> Result<Option<Stri
         };
 
         // Open the capsule. A 409 means a capsule is already open for this
-        // session (e.g. a re-fired SessionStart) — treat as success, never error.
+        // session (a `resume` or `compact` SessionStart before SessionEnd):
+        // keep using it, never error.
         match client
             .open_capsule(CapsuleType::Session, SESSION_INTENT, scope, None)
             .await
@@ -368,21 +401,34 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
     Ok(None)
 }
 
-/// Stop: close the session's open capsule. No-op (success) when the payload
-/// has no session id or no capsule is open.
-async fn stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
+/// SessionEnd: close the session's open capsule. No-op (success) when the
+/// payload has no session id or no capsule is open. Only this session's
+/// capsule is closed, so concurrent sessions in the project are unaffected.
+///
+/// Claude Code discards SessionEnd output, so this prints nothing.
+///
+/// It only talks to a daemon that is already running. When none is, it logs
+/// and returns, leaving the capsule open, rather than spending SessionEnd's
+/// short budget starting one. ([`run_hook`] also gives this hook a client that
+/// refuses to spawn, which covers a stale socket left by a crashed daemon.)
+async fn session_end(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     let Some(session_id) = input.session_key() else {
         return Ok(None);
     };
+    if !daemon_endpoint_exists(client.config()) {
+        eprintln!(
+            "[kindling] SessionEnd: the daemon is not running; leaving the session capsule open"
+        );
+        return Ok(None);
+    }
     let capsule = client.get_open_capsule(session_id).await?;
     let Some(capsule) = capsule else {
-        // Node warns "session not found" and continues. Nothing to print.
+        // Nothing open for this session (never started, or already ended).
         return Ok(None);
     };
 
-    // Node `onStop` passes `{ reason, summaryContent: summary }`. The daemon's
-    // close body takes `generate_summary` + `summary_content`; generate a
-    // summary only when one was supplied.
+    // The daemon's close body takes `generate_summary` + `summary_content`;
+    // store a summary only when the caller supplied one.
     let summary = input.summary.clone();
     let body = CloseCapsuleBody {
         generate_summary: Some(summary.is_some()),
@@ -421,7 +467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hook_type_parses_all_seven() {
+    fn hook_type_parses_all() {
         for (s, expected) in [
             ("session-start", HookType::SessionStart),
             ("post-tool-use", HookType::PostToolUse),
@@ -429,6 +475,7 @@ mod tests {
             ("user-prompt-submit", HookType::UserPromptSubmit),
             ("subagent-stop", HookType::SubagentStop),
             ("stop", HookType::Stop),
+            ("session-end", HookType::SessionEnd),
             ("pre-compact", HookType::PreCompact),
         ] {
             assert_eq!(HookType::parse(s).unwrap(), expected);

@@ -333,6 +333,31 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Session capsule closes on `SessionEnd`, not `Stop` (#334).** Claude Code
+  fires `Stop` per turn ("when the main Claude Code agent has finished
+  responding") and `SessionEnd` once, with a `reason` (`clear`, `resume`,
+  `logout`, `prompt_input_exit`, `other`); SessionEnd output is discarded and
+  its hooks share a 1.5 s budget that plugin `timeout`s can't raise. Added
+  `HookType::SessionEnd` (`kindling hook session-end`), which closes the
+  session's open capsule by `session_key()` (passing a caller-supplied
+  `summary` through, as `stop` did) and never touches another session's
+  capsule. `HookType::Stop` stays parseable so existing registrations exit
+  cleanly, but dispatches to a no-op. `hooks.json` registers `SessionEnd` and
+  drops `Stop`, so no process is spawned per turn. A repeated SessionStart
+  for a still-open session (`compact`, `resume`) keeps reusing it through the
+  existing 409-as-success path; after `SessionEnd`, a resumed session opens a
+  new capsule because capsules never reopen. The `reason` isn't stored: the
+  close has no field for it and the schema is unchanged. `session-end` never
+  starts the daemon: a cold spawn can use the client's whole 1 s connect
+  budget before the two close requests, so it skips when the daemon's socket
+  (or port file) is missing and gives its client a spawner that refuses, which
+  covers a stale socket. The capsule then stays open for recovery (#358). This
+  uses the existing `Spawner::custom` hook rather than a new client option,
+  because `Spawner` and `ClientConfig` are exhaustive public types in the
+  published `kindling-client`. Hooks route by the payload `cwd`, so a session
+  whose cwd moves into a different repository mid-session captures unattached
+  events there and leaves its capsule open in the first project (routing is
+  tracked in #344).
 - **Hook capsule key without a session id (#335).** SessionStart fell back to
   `session-<epoch ms>` when the payload had no `session_id`, while Stop and the
   capture mapping fell back to `"unknown"`, so the capsule could never be found
