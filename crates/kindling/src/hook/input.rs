@@ -8,9 +8,12 @@
 //! The payload is read field by field: a known field whose JSON type is not the
 //! expected one is treated as absent rather than failing the whole parse, so a
 //! harness payload change costs that field, not the event. Only input that is
-//! not a JSON object is rejected.
+//! not a JSON object is rejected. Keys that are not known fields are skipped
+//! unread, so their values are never parsed or held in memory.
 
-use serde::de::DeserializeOwned;
+use std::fmt;
+
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
@@ -80,10 +83,13 @@ impl HookType {
 }
 
 /// Deserialized hook stdin. All fields optional; the dispatcher fills Node
-/// defaults. Unknown keys are ignored, and so is a known key whose value has
-/// an unexpected JSON type (or is `null`). A key that appears more than once
-/// takes its last value. Deserializing anything other than a JSON object
-/// fails.
+/// defaults.
+///
+/// The `Deserialize` impl is lenient for every caller. Unknown keys are
+/// skipped unread, whatever their value. A known key whose value has an
+/// unexpected JSON type is ignored, and `null` reads as absent. A known key
+/// that appears more than once takes its last value. Deserializing anything
+/// other than a JSON object (or map) fails.
 #[derive(Debug, Clone, Default)]
 pub struct HookInput {
     /// `context.session_id`. Defaulted to `"unknown"` by the dispatcher when
@@ -126,17 +132,70 @@ pub struct HookInput {
 
 impl<'de> Deserialize<'de> for HookInput {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let object = Map::deserialize(deserializer)?;
-        Ok(Self::from_object(object).0)
+        Ok(Self::deserialize_lenient(deserializer)?.0)
+    }
+}
+
+/// The payload keys `HookInput` reads. Every other key is skipped unread. The
+/// tests check that each field is read through this list from its own key.
+const KNOWN_KEYS: [&str; 16] = [
+    "session_id",
+    "cwd",
+    "tool_name",
+    "tool_input",
+    "tool_result",
+    "tool_response",
+    "tool_error",
+    "error",
+    "content",
+    "prompt",
+    "agent_type",
+    "output",
+    "task",
+    "stop_reason",
+    "reason",
+    "summary",
+];
+
+/// Collects the values of the known keys of a payload object (last value wins)
+/// and skips every other key with [`IgnoredAny`].
+struct KnownFieldsVisitor;
+
+impl<'de> Visitor<'de> for KnownFieldsVisitor {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut known = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if KNOWN_KEYS.contains(&key.as_str()) {
+                known.insert(key, map.next_value()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(known)
     }
 }
 
 impl HookInput {
-    /// Read a hook payload object field by field. Returns the input and the
-    /// names of the known fields that were ignored because their value had an
-    /// unexpected JSON type. A missing or `null` field is simply absent and is
-    /// not reported.
-    pub(crate) fn from_object(object: Map<String, Value>) -> (Self, Vec<&'static str>) {
+    /// Deserialize a hook payload, returning the input and the names of the
+    /// known fields that were ignored because their value had an unexpected
+    /// JSON type. Unknown keys are skipped unread; a missing or `null` field
+    /// is simply absent and is not reported.
+    pub(crate) fn deserialize_lenient<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<(Self, Vec<&'static str>), D::Error> {
+        let known = deserializer.deserialize_map(KnownFieldsVisitor)?;
+        Ok(Self::from_known_fields(known))
+    }
+
+    /// Read the known fields of a payload one by one. See
+    /// [`HookInput::deserialize_lenient`].
+    fn from_known_fields(object: Map<String, Value>) -> (Self, Vec<&'static str>) {
         let mut fields = LenientFields {
             object,
             ignored: Vec::new(),
@@ -237,6 +296,13 @@ mod tests {
         serde_json::from_value(v).expect("an object payload always parses")
     }
 
+    /// Parse the way the hook parses stdin, returning the ignored fields too.
+    fn parse_reporting(v: &Value) -> (HookInput, Vec<&'static str>) {
+        let text = v.to_string();
+        HookInput::deserialize_lenient(&mut serde_json::Deserializer::from_str(&text))
+            .expect("an object payload always parses")
+    }
+
     /// Every `HookInput` field name, discovered from its `Debug` output so a
     /// newly added field is covered by the tests below without editing them.
     fn discovered_fields() -> Vec<String> {
@@ -268,7 +334,7 @@ mod tests {
             .iter()
             .map(|name| (name.clone(), Value::String(format!("v-{name}"))))
             .collect();
-        let (input, ignored) = HookInput::from_object(object);
+        let (input, ignored) = parse_reporting(&Value::Object(object));
         assert!(ignored.is_empty(), "ignored: {ignored:?}");
         // Compact form: `HookInput { session_id: Some("v-session_id"), cwd: "v-cwd", … }`.
         let debug = format!("{input:?}");
@@ -305,12 +371,11 @@ mod tests {
         for field in fields.iter().map(String::as_str) {
             if VALUE_FIELDS.contains(&field) {
                 for any in [json!(42), json!(true), json!({"k": "v"}), json!(["a"])] {
-                    let Value::Object(object) = json!({ field: any }) else {
-                        unreachable!()
-                    };
+                    let (input, ignored) = parse_reporting(&json!({ field: any }));
+                    assert!(ignored.is_empty(), "{field} = {any}");
                     assert!(
-                        HookInput::from_object(object).1.is_empty(),
-                        "{field} = {any}"
+                        format!("{input:?}").contains(&format!("{field}: Some({any:?})")),
+                        "{field} = {any} not kept: {input:?}"
                     );
                 }
                 continue;
@@ -324,10 +389,7 @@ mod tests {
                     "tool_input": {"file_path": "/x.rs"},
                 });
                 payload[field] = bad.clone();
-                let Value::Object(object) = payload.clone() else {
-                    unreachable!()
-                };
-                assert_eq!(HookInput::from_object(object).1, [field], "{field} = {bad}");
+                assert_eq!(parse_reporting(&payload).1, [field], "{field} = {bad}");
                 let input: HookInput = serde_json::from_value(payload)
                     .unwrap_or_else(|e| panic!("{field} = {bad} dropped the event: {e}"));
                 if field != "tool_name" {
@@ -400,25 +462,67 @@ mod tests {
         assert!(map_capture(HookType::PostToolUse, &input).is_some());
     }
 
-    /// `from_object` reports the wrong-typed fields it dropped, in field
+    /// The hook's parse reports the wrong-typed fields it dropped, in field
     /// order, and does not report missing, `null` or unknown keys.
     #[test]
-    fn from_object_reports_only_wrong_typed_fields() {
-        let Value::Object(object) = json!({
+    fn parse_reports_only_wrong_typed_fields() {
+        let (input, ignored) = parse_reporting(&json!({
             "prompt": ["a"], "cwd": null, "session_id": 1,
             "tool_input": 5, "unknown_key": {}, "content": "hi",
-        }) else {
-            unreachable!()
-        };
-        let (input, ignored) = HookInput::from_object(object);
+        }));
         assert_eq!(ignored, ["session_id", "prompt"]);
         assert_eq!(input.content.as_deref(), Some("hi"));
         assert_eq!(input.tool_input, Some(json!(5)));
 
-        let Value::Object(valid) = json!({"session_id": "s1", "cwd": "/repo"}) else {
-            unreachable!()
+        assert!(
+            parse_reporting(&json!({"session_id": "s1", "cwd": "/repo"}))
+                .1
+                .is_empty()
+        );
+    }
+
+    /// Payloads whose valid known fields sit beside an unknown key holding a
+    /// value `serde_json::Value` cannot represent: a lone surrogate, invalid
+    /// UTF-8, an out-of-range number, or nesting deeper than serde_json's
+    /// recursion limit. The old derive skipped unknown keys unread.
+    fn unrepresentable_unknown_values() -> Vec<(&'static str, Vec<u8>)> {
+        let with = |unknown: &str| {
+            format!(r#"{{"session_id":"s1","zzz":{unknown},"cwd":"/repo","prompt":"hi"}}"#)
+                .into_bytes()
         };
-        assert!(HookInput::from_object(valid).1.is_empty());
+        let mut invalid_utf8 = with(r#""h~i""#);
+        let at = invalid_utf8.iter().position(|&b| b == b'~').unwrap();
+        invalid_utf8[at] = 0xFF;
+        let deep_array = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let deep_object = |n: usize| format!("{}null{}", "{\"a\":".repeat(n), "}".repeat(n));
+        vec![
+            ("lone leading surrogate", with(r#""\ud800""#)),
+            ("lone trailing surrogate", with(r#""\udc00""#)),
+            ("invalid UTF-8", invalid_utf8),
+            ("out-of-range number", with("1e999")),
+            ("array nested 127 deep", with(&deep_array(127))),
+            ("array nested 100000 deep", with(&deep_array(100_000))),
+            ("object nested 200 deep", with(&deep_object(200))),
+        ]
+    }
+
+    /// Unknown keys are skipped without being read into memory, so a value
+    /// under one never costs the event (the old derive's behaviour).
+    #[test]
+    fn unknown_key_with_unrepresentable_value_is_skipped() {
+        for (case, payload) in unrepresentable_unknown_values() {
+            let input: HookInput = serde_json::from_slice(&payload)
+                .unwrap_or_else(|e| panic!("{case}: dropped the event: {e}"));
+            assert_eq!(input.session_id.as_deref(), Some("s1"), "{case}");
+            assert_eq!(input.cwd, "/repo", "{case}");
+            assert_eq!(input.prompt.as_deref(), Some("hi"), "{case}");
+
+            let (input, ignored) =
+                HookInput::deserialize_lenient(&mut serde_json::Deserializer::from_slice(&payload))
+                    .unwrap_or_else(|e| panic!("{case}: hook parse dropped the event: {e}"));
+            assert!(ignored.is_empty(), "{case}: {ignored:?}");
+            assert_eq!(input.prompt.as_deref(), Some("hi"), "{case}");
+        }
     }
 
     /// Anything that is not a JSON object is still rejected: there is nothing

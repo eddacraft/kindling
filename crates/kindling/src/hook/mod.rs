@@ -140,9 +140,10 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     let (input, ignored) = if buf.iter().all(u8::is_ascii_whitespace) {
         (HookInput::default(), Vec::new())
     } else {
-        let object = serde_json::from_slice(&buf)
-            .map_err(|e| (label, format!("failed to parse stdin: {e}")))?;
-        HookInput::from_object(object)
+        let mut de = serde_json::Deserializer::from_slice(&buf);
+        HookInput::deserialize_lenient(&mut de)
+            .and_then(|parsed| de.end().map(|()| parsed))
+            .map_err(|e| (label, format!("failed to parse stdin: {e}")))?
     };
     if !ignored.is_empty() {
         eprintln!(
