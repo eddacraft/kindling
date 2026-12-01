@@ -18,13 +18,18 @@
 //! `packages/kindling-adapter-claude-code/src/claude-code/{mapping,provenance,
 //! events}.ts`, using the adapter filter port in [`mod@filter`] (see that module
 //! for why it does **not** reuse `kindling-filter`). Known fidelity gaps vs the
-//! Node path are documented on the relevant functions and in the task report:
-//!   - captured observations are **not** attached to the session capsule (the
-//!     daemon model appends with `capsuleId: None`);
+//! Node path are documented on the relevant functions:
 //!   - `scopeIds.repoId` is the **raw cwd** (the Node `mapping.ts` quirk),
 //!     while the *database* is routed by the git-toplevel project root;
 //!   - `Input keys` / `inputKeys` ordering follows the deserialized JSON object
 //!     key order.
+//!
+//! # Session capsule lifecycle
+//!
+//! `session-start` opens the session's capsule, every captured observation is
+//! attached to it while it is open, and `session-end` closes it. `stop` (a turn
+//! end) leaves it alone. Every step keys the capsule by
+//! [`HookInput::session_key`]; a payload without a session id has no capsule.
 
 mod error;
 mod filter;
@@ -81,7 +86,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody, Spawner, Transport};
-use kindling_types::{CapsuleType, ScopeIds};
+use kindling_types::{CapsuleType, Id, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Run a Claude Code hook end-to-end, owning a current-thread Tokio runtime.
@@ -183,17 +188,26 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// Per-request timeout for hook calls to the daemon.
 ///
 /// Claude Code kills a hook after the plugin's `timeout`: 5 s for the capture
-/// hooks (one request each) and 10 s for SessionStart (at most two sequential
-/// requests). Each request costs at most the 1 s connect budget plus this
-/// timeout, so the worst case is 4 s for a capture hook and 8 s for
-/// SessionStart. The hook then logs the timeout and exits 0 on its own, rather
-/// than being killed mid-request. PreCompact and Stop make no request.
+/// hooks and 10 s for SessionStart (at most two sequential requests). Each
+/// request costs at most the 1 s connect budget plus this timeout, so the worst
+/// case is 8 s for SessionStart. A capture hook makes two requests: the
+/// session-capsule lookup, capped as a whole at [`CAPSULE_LOOKUP_TIMEOUT`],
+/// then the append, so a stalled daemon costs it about 3.5 s, and a daemon
+/// that starts late and then stalls at most 0.5 s + 1 s + 3 s = 4.5 s. The
+/// hook then logs the timeout and exits 0 on its own, rather than being
+/// killed mid-request.
+/// PreCompact and Stop make no request.
 ///
 /// SessionEnd is the exception: Claude Code gives it about 1.5 s whatever the
 /// plugin says, so a hung daemon gets it killed before this bound. That is
 /// harmless: its output is discarded, it never starts the daemon, and a
 /// capsule left open stays open for recovery (#358).
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Cap on a capture hook's session-capsule lookup, connect included. A local
+/// lookup takes milliseconds; past this the observation is appended
+/// unattached rather than spending the append's share of the hook budget.
+const CAPSULE_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Build a [`Client`] routed at `project_root`, honouring the `KINDLING_SOCK`
 /// socket override when set, with the hook request budget.
@@ -363,11 +377,9 @@ async fn post_tool_use(
     client: &Client,
 ) -> Result<Option<String>, HookError> {
     if let Some(observation) = map_capture(hook_type, input) {
-        // capsuleId None: observations are not attached to the session capsule
-        // in the daemon model (known fidelity gap vs Node's attach). validate
-        // true.
+        let capsule_id = open_capsule_id(hook_type, input, client).await;
         client
-            .append_observation(observation, None, Some(true))
+            .append_observation(observation, capsule_id, Some(true))
             .await?;
     }
     Ok(None)
@@ -381,8 +393,9 @@ async fn user_prompt_submit(
 ) -> Result<Option<String>, HookError> {
     // Empty/whitespace prompts append nothing (Node's early return).
     if let Some(observation) = map_capture(HookType::UserPromptSubmit, input) {
+        let capsule_id = open_capsule_id(HookType::UserPromptSubmit, input, client).await;
         client
-            .append_observation(observation, None, Some(true))
+            .append_observation(observation, capsule_id, Some(true))
             .await?;
     }
     Ok(None)
@@ -394,11 +407,42 @@ async fn user_prompt_submit(
 /// (`last_assistant_message`, or the legacy `output` key) directly.
 async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     if let Some(observation) = map_capture(HookType::SubagentStop, input) {
+        let capsule_id = open_capsule_id(HookType::SubagentStop, input, client).await;
         client
-            .append_observation(observation, None, Some(true))
+            .append_observation(observation, capsule_id, Some(true))
             .await?;
     }
     Ok(None)
+}
+
+/// The id of the session's open capsule, for attaching a captured observation.
+///
+/// `None` when the payload has no session id, or when no capsule is open for
+/// it (the session started before an upgrade, or has already ended). The
+/// observation is then stored unattached: a capture hook never opens a
+/// capsule, because nothing would close one opened after `session-end`, and
+/// parallel tool hooks would race to open it.
+///
+/// A failed lookup is logged and also yields `None`, so attaching can never
+/// cost the observation itself.
+///
+/// The lookup is capped at [`CAPSULE_LOOKUP_TIMEOUT`], so it and the append
+/// together stay inside Claude Code's capture-hook timeout.
+async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client) -> Option<Id> {
+    let session_id = input.session_key()?;
+    let error =
+        match tokio::time::timeout(CAPSULE_LOOKUP_TIMEOUT, client.get_open_capsule(session_id))
+            .await
+        {
+            Ok(Ok(capsule)) => return capsule.map(|c| c.id),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("timed out after {CAPSULE_LOOKUP_TIMEOUT:?}"),
+        };
+    eprintln!(
+        "[kindling] {} warning: looking up the session capsule: {error}",
+        hook_type.log_label()
+    );
+    None
 }
 
 /// SessionEnd: close the session's open capsule. No-op (success) when the
@@ -506,6 +550,30 @@ mod tests {
         assert_eq!(with(None).session_id_or_unknown(), "unknown");
         assert_eq!(with(Some("s1")).session_id_or_unknown(), "s1");
         assert_eq!(with(Some(" s1 ")).session_id_or_unknown(), " s1 ");
+    }
+
+    /// A capsule lookup that can't reach the daemon yields `None` (the
+    /// observation is then appended unattached) instead of an error.
+    #[test]
+    fn open_capsule_id_is_none_when_the_daemon_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClientConfig::defaults().unwrap();
+        config.socket_path = dir.path().join("absent.sock");
+        config.port_path = dir.path().join("absent.port");
+        config.spawn_log_path = Some(dir.path().join("spawn.log"));
+        config.spawn = Spawner::custom(|| Err(std::io::Error::other("no daemon in this test")));
+        let client = Client::with_config(config);
+        let input = HookInput {
+            session_id: Some("s1".to_string()),
+            ..Default::default()
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let capsule_id = runtime.block_on(open_capsule_id(HookType::PostToolUse, &input, &client));
+        assert_eq!(capsule_id, None);
     }
 
     #[test]

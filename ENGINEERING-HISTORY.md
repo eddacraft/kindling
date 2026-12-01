@@ -356,6 +356,24 @@ at each release; older distribution approaches may now be superseded.
   `crates/kindling-service/src/export.rs` (tolerance boundary, each validator
   rule, mixed bundle, dry run, current-summary selection) and
   `crates/kindling/tests/cli.rs` (`import --json` with a future-dated summary).
+- **Hook observations attach to the session capsule (#333).** Every capture
+  hook (PostToolUse, PostToolUseFailure, UserPromptSubmit, SubagentStop)
+  appended with `capsuleId: None`. They now look up the session's open capsule
+  (`GET /v1/capsules/open?sessionId=`, keyed by `HookInput::session_key()`)
+  and pass its id to `append_observation`, so the service writes the
+  `capsule_observations` link in the same transaction as the observation. One
+  extra local daemon round trip per captured event; no API change (a
+  server-side "attach to the session's open capsule" option was rejected as a
+  daemon API change). With no session id or no open capsule the observation is
+  appended unattached. Capture hooks never open a capsule: nothing would close
+  one opened by an event that arrives after SessionEnd, and parallel tool
+  hooks would race to open it. A failed lookup is logged and the observation
+  is still appended unattached. The lookup is capped at 0.5 s, connect
+  included, so it and the append (1 s connect budget plus a 3 s request) together
+  stay inside the 5 s capture-hook timeout, at most 4.5 s, that #353's per-request deadline was sized for (one 3 s request per
+  capture hook). An event that races SessionEnd can attach to
+  the just-closed capsule (the store's attach doesn't check status), which is
+  the session it belongs to.
 - **Session capsule closes on `SessionEnd`, not `Stop` (#334).** Claude Code
   fires `Stop` per turn ("when the main Claude Code agent has finished
   responding") and `SessionEnd` once, with a `reason` (`clear`, `resume`,
