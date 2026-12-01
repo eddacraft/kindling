@@ -260,7 +260,7 @@ The terminal browser uses `eddacraft-tui`, the canonical TUI library for eddacra
 products, for themed containers, editable search, keyboard hints and terminal
 lifecycle management. Its ratatui and crossterm dependencies match the library.
 
-**Hook types:** `session-start`, `post-tool-use`, `post-tool-use-failure`, `user-prompt-submit`, `subagent-stop`, `stop`, `pre-compact`.
+**Hook types:** `session-start`, `post-tool-use`, `post-tool-use-failure`, `user-prompt-submit`, `subagent-stop`, `stop`, `session-end`, `pre-compact`. The session capsule opens on `session-start` and closes on `session-end`. `stop` is the end of a turn and doesn't touch the capsule.
 
 **Hook observation ids:** `post-tool-use` and `post-tool-use-failure` set the
 observation id to `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`

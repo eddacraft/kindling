@@ -196,8 +196,10 @@ apps.
 **Hook**
 : A Claude Code lifecycle entry point that the binary implements as `kindling hook
 <type>`. The types are `session-start`, `post-tool-use`, `post-tool-use-failure`,
-`user-prompt-submit`, `subagent-stop`, `stop`, and `pre-compact`. Some hooks
-capture observations. Others request **injection context**.
+`user-prompt-submit`, `subagent-stop`, `stop`, `session-end`, and `pre-compact`.
+`session-start` opens the session capsule and `session-end` closes it; `stop`
+marks the end of a turn and leaves the capsule open. Some hooks capture
+observations. Others request **injection context**.
 
 **Injection context**
 : Markdown the daemon builds so that Claude Code can re-read recent memory: a

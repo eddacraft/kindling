@@ -21,8 +21,8 @@ use serde_json::{Map, Value};
 
 use crate::hook::error::HookError;
 
-/// The seven Claude Code hook types this binary handles. The string forms are
-/// the `argv[1]` values the umbrella `kindling hook <type>` passes (PORT-013).
+/// The Claude Code hook types this binary handles. The string forms are the
+/// `argv[1]` values the umbrella `kindling hook <type>` passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookType {
     /// `session-start`: open the session capsule, then inject prior context.
@@ -35,8 +35,12 @@ pub enum HookType {
     UserPromptSubmit,
     /// `subagent-stop`: capture a subagent completion as an observation.
     SubagentStop,
-    /// `stop`: close the session capsule.
+    /// `stop`: the end of a turn (Claude Code fires `Stop` after every
+    /// response). Accepted so existing registrations keep exiting cleanly; it
+    /// does not touch the session capsule.
     Stop,
+    /// `session-end`: close the session capsule.
+    SessionEnd,
     /// `pre-compact`: inject pinned items + latest summary before compaction.
     PreCompact,
 }
@@ -51,6 +55,7 @@ impl HookType {
             "user-prompt-submit" => HookType::UserPromptSubmit,
             "subagent-stop" => HookType::SubagentStop,
             "stop" => HookType::Stop,
+            "session-end" => HookType::SessionEnd,
             "pre-compact" => HookType::PreCompact,
             other => return Err(HookError::UnknownHookType(other.to_string())),
         })
@@ -65,6 +70,7 @@ impl HookType {
             HookType::UserPromptSubmit => "user-prompt-submit",
             HookType::SubagentStop => "subagent-stop",
             HookType::Stop => "stop",
+            HookType::SessionEnd => "session-end",
             HookType::PreCompact => "pre-compact",
         }
     }
@@ -79,6 +85,7 @@ impl HookType {
             HookType::UserPromptSubmit => "UserPromptSubmit",
             HookType::SubagentStop => "SubagentStop",
             HookType::Stop => "Stop",
+            HookType::SessionEnd => "SessionEnd",
             HookType::PreCompact => "PreCompact",
         }
     }
@@ -136,9 +143,12 @@ pub struct HookInput {
     pub task: Option<String>,
     /// `context.stop_reason` — Stop reason (primary).
     pub stop_reason: Option<String>,
-    /// `context.reason` — Stop reason (alternate).
+    /// `context.reason` — why a session ended (SessionEnd: `clear`, `resume`,
+    /// `logout`, `prompt_input_exit`, `other`); also an alternate Stop reason.
+    /// Not stored: a capsule close has no field for it.
     pub reason: Option<String>,
-    /// `context.summary` — final summary (Stop).
+    /// `context.summary` — a caller-supplied session summary, stored when the
+    /// capsule closes (SessionEnd). Claude Code does not send one.
     pub summary: Option<String>,
     /// `context.source` — how the session started (SessionStart): `startup`,
     /// `resume`, `clear`, `compact` or `fork`.

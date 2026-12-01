@@ -107,7 +107,12 @@ fn lifecycle_hooks_map_to_none() {
         cwd: "/repo".to_string(),
         ..HookInput::default()
     };
-    for ht in [HookType::SessionStart, HookType::PreCompact, HookType::Stop] {
+    for ht in [
+        HookType::SessionStart,
+        HookType::PreCompact,
+        HookType::Stop,
+        HookType::SessionEnd,
+    ] {
         assert!(
             map_capture(ht, &input).is_none(),
             "{ht:?} should map to None"

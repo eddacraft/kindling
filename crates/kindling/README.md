@@ -40,7 +40,7 @@ For Claude Code hook usage:
 ```bash
 kindling hook session-start
 kindling hook post-tool-use
-kindling hook stop
+kindling hook session-end
 ```
 
 `post-tool-use` and `post-tool-use-failure` store an event that carries both
