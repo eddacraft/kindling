@@ -175,6 +175,65 @@ fn hook_subcommand_malformed_stdin_exits_zero_and_logs() {
     );
 }
 
+/// A known field with an unexpected type costs only that field, not the event:
+/// the prompt is still captured, the hook exits 0, and stderr names the
+/// ignored field. `null` reads as absent, so it is captured without a warning.
+#[test]
+fn hook_subcommand_wrong_typed_field_still_captures() {
+    let daemon = Daemon::start();
+
+    let wrong_type = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "hello",
+        "tool_error": { "message": "x" },
+    })
+    .to_string();
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &wrong_type);
+    assert!(out.status.success(), "hook should exit 0");
+    assert!(
+        out.stdout.is_empty(),
+        "nothing on the hook protocol channel"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[kindling] UserPromptSubmit warning:") && stderr.contains("tool_error"),
+        "expected a warning naming the ignored field, got {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("error:"),
+        "no error expected, got {stderr:?}"
+    );
+
+    let null_cwd =
+        json!({ "session_id": SESSION, "cwd": null, "prompt": "hello again" }).to_string();
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &null_cwd);
+    assert!(out.status.success(), "hook should exit 0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.is_empty(),
+        "null cwd is absent, not ignored: {stderr:?}"
+    );
+
+    // The wrong-typed payload routes to `REPO_ROOT`. With `cwd` absent the
+    // hook falls back to its process cwd (inherited from this test) and
+    // routes to that directory's project instead.
+    let fallback_cwd = std::env::current_dir().unwrap();
+    let fallback_root = kindling::hook::project_root(&fallback_cwd.to_string_lossy());
+    for (root, content) in [
+        (REPO_ROOT, "hello"),
+        (fallback_root.as_str(), "hello again"),
+    ] {
+        let path = project_db_path(&daemon.kindling_home, root);
+        let obs = SqliteKindlingStore::open(&path)
+            .expect("open project db")
+            .query_observations(None, None, None, 50)
+            .expect("query observations");
+        assert_eq!(obs.len(), 1, "one observation in the {root} project");
+        assert_eq!(obs[0].kind, ObservationKind::Message);
+        assert_eq!(obs[0].content, content);
+        assert_eq!(obs[0].scope_ids.session_id.as_deref(), Some(SESSION));
+    }
+}
+
 /// Non-UTF-8 `argv[2]` must not panic in `std::env::args()` before the hook
 /// always-zero handler. Unix-only: Windows `OsString` is WTF-8 and this
 /// byte sequence is not a representable process argument there.

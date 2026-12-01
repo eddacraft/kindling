@@ -134,11 +134,22 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
         .map_err(|e| (label, format!("reading stdin: {e}")))?;
 
     // Parse the hook context. An empty stdin is treated as an empty object.
-    let input: HookInput = if buf.iter().all(u8::is_ascii_whitespace) {
-        HookInput::default()
+    // Anything else must be a JSON object; its fields are then read one by
+    // one, so a wrong-typed field is dropped (and reported) instead of the
+    // whole event.
+    let (input, ignored) = if buf.iter().all(u8::is_ascii_whitespace) {
+        (HookInput::default(), Vec::new())
     } else {
-        serde_json::from_slice(&buf).map_err(|e| (label, format!("failed to parse stdin: {e}")))?
+        let object = serde_json::from_slice(&buf)
+            .map_err(|e| (label, format!("failed to parse stdin: {e}")))?;
+        HookInput::from_object(object)
     };
+    if !ignored.is_empty() {
+        eprintln!(
+            "[kindling] {label} warning: ignored field(s) with an unexpected type: {}",
+            ignored.join(", ")
+        );
+    }
 
     // Resolve the project root for DB routing and build the client.
     let cwd = input.cwd_or_process();
