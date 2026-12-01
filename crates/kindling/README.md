@@ -43,7 +43,7 @@ For Claude Code hook usage:
 ```bash
 kindling hook session-start
 kindling hook post-tool-use
-kindling hook stop
+kindling hook session-end
 ```
 
 Most users should start with the CLI and only move to the Rust SDK crates when building integrations.
