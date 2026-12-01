@@ -45,5 +45,5 @@ if (!hasPins && !hasCandidates) {
   console.log('No results found for: ' + query);
 } else {
   console.log('');
-  console.log('Use /memory forget <id> to redact an observation.');
+  console.log('Use /kindling:memory-forget <id> to redact an observation.');
 }

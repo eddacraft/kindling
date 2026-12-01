@@ -283,6 +283,125 @@ at each release; older distribution approaches may now be superseded.
   looked up trimmed. Captured
   observations still record `scopeIds.sessionId: "unknown"` (unchanged, Node
   parity). Covered by hook end-to-end tests in `crates/kindling/tests/e2e.rs`.
+- **CLI pins carry the project scope (#338).** `run_pin`
+  (`crates/kindling/src/commands/pin.rs`) passed `scope_ids: None` on both the
+  embedded and daemon paths, so `pins.repo_id` was `NULL`. Session-start and
+  pre-compact context select pins with `{ repoId: <project root> }` through
+  `list_active_pins`, an exact-match filter that `NULL` never satisfies, so
+  CLI pins (including the plugin's `/memory pin`, which shells out to
+  `kindling pin --db …`) were never injected. The pin's `repoId` now defaults
+  to `current_project_root()`, the hooks' resolver (`KINDLING_REPO_ROOT` when
+  cwd is inside it, else the raw Git toplevel, else cwd), which is also what
+  the CLI routes the daemon and per-project database by. `resolve_repo`, the
+  `log`/`search` default, was not reused: it yields no scope outside Git,
+  ignores `KINDLING_REPO_ROOT`, and uses native separators on Windows, so it
+  would not always match the injection scope. An additive `--repo <id>`
+  overrides the default. Existing unscoped pins are not migrated. Tests:
+  `crates/kindling/tests/pin_scope.rs` (daemon end-to-end through
+  `hook session-start`, and embedded with a shared `--db`, including summary
+  pins and `--repo`).
+- **FTS corruption from a repeat forget; schema revision 9 (#321).**
+  `observations_fts` is an external-content FTS5 table that leaves redacted
+  rows out. The `observations_fts_update` and `observations_fts_delete`
+  triggers always sent FTS5 a `'delete'` for the old row, even when it was
+  redacted and so had never been indexed. FTS5 doesn't check `'delete'` values
+  against what it stored, so the stray delete corrupted the index's statistics
+  and `bm25()` returned NULL for terms the row shared; retrieval then failed
+  with `InvalidColumnType(.., "fts_rank", Null)`. A repeat `forget` triggered
+  it, as did any update or delete of a redacted row.
+  - **Triggers:** both now use `INSERT … SELECT 'delete', … WHERE
+    OLD.redacted = 0`.
+  - **Store:** `redact_observation` updates only `WHERE redacted = 0`, so a
+    repeat forget fires no trigger and returns `Ok` (HTTP 204, unchanged).
+    Only an unknown id is `ObservationNotFound`.
+  - **Migration 009 (`009_fts_redacted_guard`, additive, `user_version`
+    stays 6):** in one `BEGIN IMMEDIATE` transaction, re-checking row 9 under
+    the lock, it drops and recreates the two triggers, repairs the index if it
+    is damaged, and records row 9. The repair is `'delete-all'` plus a
+    re-insert of the non-redacted rows. The issue proposed `'rebuild'`, but
+    that re-indexes every content row, redacted ones included. Legacy test
+    databases without `observations_fts` only record row 9.
+  - **Damage detection:** `'integrity-check'` can't be used (it flags every
+    selectively indexed table), and `fts5vocab` counts don't move. FTS5's
+    averages record (`observations_fts_data` block 1, first varint = indexed
+    row count) does: every stray `'delete'` lowers it by one. Migration 009
+    re-indexes only when that count differs from the non-redacted row count,
+    and skips the check when no row is redacted. A missing or unreadable
+    record counts as damaged, the safe direction. The record's layout is
+    FTS5-internal but has been stable since FTS5 shipped (SQLite 3.9, 2015).
+  - **Cost, measured on the 220k-row perf corpus (450 MB):** first open of a
+    store with a forgotten row but an intact index takes 0.14 s (the check is
+    about 26 ms); a damaged store's repair takes about 6.5 s, once. Later
+    opens take 4 ms. None of the 10 real stores sampled (up to 2.1k rows) had
+    a forgotten observation. An earlier draft re-indexed every store with a
+    redacted row (6.4 s on the same corpus).
+  - **Where the cost lands:** the daemon opens (and migrates) a project's
+    store lazily, inside the shared project registry lock in
+    `kindling-server` `state.rs` (`project_for`). A slow migration therefore
+    briefly delays first requests to every project, as revision 8's backfill
+    already did. Hook requests have no request timeout, so they wait rather
+    than drop.
+  - **Tests:** `crates/kindling-store/tests/schema_revision_9.rs` compares
+    `observations_fts` with a freshly built reference index term by term
+    (matching rowids and `bm25` scores).
+- **Current-summary tier reads closed capsules (#339).** The orchestrator
+  (`crates/kindling-provider/src/orchestrator.rs`) filled tier 2 only when
+  `scopeIds.sessionId` was set, from `get_open_capsule_for_session` and that
+  capsule's latest summary. `close_capsule` writes summaries in the same
+  transaction that closes the capsule, so the tier was empty outside imported
+  data. This port of the TS orchestrator contradicted
+  `docs/retrieval-contract.md`, which specifies the latest closed-capsule
+  summary scoped by `scopeIds`. New
+  `SqliteKindlingStore::latest_closed_summary_for_scope` joins `summaries` to
+  `capsules`, keeps `status = 'closed'`, applies each set scope dimension to
+  the capsule's columns (as pins and the provider do), and orders by
+  `created_at DESC, id DESC`, so ties never depend on insertion order. The
+  orchestrator calls it for every scope and still passes the summary id in
+  `exclude_ids`, so it is excluded before normalisation, as the contract
+  states. The provider is unchanged and every search parity case is
+  byte-identical. A summary that is already pinned in the request's scope
+  (matched on target type and id) is returned only as a pin and tier 2 is
+  left empty, so no entity appears in two tiers. In the frozen
+  TS parity goldens both capsules are open, so the three session retrieve
+  cases now expect no current summary. The session's summary joins the
+  candidates: it is ranked in two cases and cut off by `maxCandidates: 2` in
+  the third. In the `sess-2` case it also joins normalisation, and `obs-8`
+  scores 0.29 instead of 0.64. PreCompact's `latest_summary_for_scope` is
+  untouched (#337).
+- **Request deadline in `kindling-client` (#341).** `transport::send_http`
+  awaited the HTTP/1 handshake, `send_request` and the body `collect()` with
+  no timeout; only `ensure_connected{,_tcp}` was bounded, by
+  `connect_timeout`. The exchange now runs under `tokio::time::timeout`, so a
+  call takes at most `connect_timeout + request_timeout`. The connection
+  driver task is aborted through a drop guard on every exit path, including
+  the timeout.
+  - **API (additive).** `Client::with_request_timeout(Duration)`,
+    `Client::request_timeout()` and `DEFAULT_REQUEST_TIMEOUT` (30 s). The
+    setting lives on `Client`, not `ClientConfig`: `ClientConfig` has only
+    public fields and is not `#[non_exhaustive]`, so a new field would break
+    struct-literal construction.
+  - **Error mapping.** A timeout is `ClientError::Http` with a message naming
+    the method, path and budget. A new variant would break exhaustive matches,
+    because `ClientError` is not `#[non_exhaustive]` either. `Http` rather
+    than `Unavailable`, because the daemon was reached and the request may
+    already have been sent or committed. `SpooledClient` already treats `Http`
+    as a connectivity failure, so a timed-out append is spooled; its replay
+    carries the same id and the daemon deduplicates it.
+  - **Defaults.** 30 s for the SDK: a backstop, six times the store's 5 s
+    busy timeout, with room for a first-open migration or a large retrieval.
+    3 s for the Claude Code hooks (`HOOK_REQUEST_TIMEOUT`): 1 s connect + 3 s
+    = 4 s per request, under the 5 s capture-hook timeout (one request) and
+    the 10 s SessionStart/PreCompact/Stop timeout (at most two requests).
+    `kindling-runtime` builds its client with `Client::with_config` and
+    inherits the 30 s default.
+  - **Tests.** `crates/kindling-client/tests/request_timeout.rs` runs
+    listeners that accept and never reply (UDS and TCP), checks the error
+    fires between the budget and budget + 2 s, checks a live daemon is
+    unaffected under a 2 s budget, and checks a timed-out `SpooledClient`
+    append is spooled. `crates/kindling/tests/e2e.rs` runs the
+    `post-tool-use` hook against a stalled socket. It exits 0 in about 3 s
+    and logs the timeout; before the fix it hung until the test's 30 s guard.
+
 - **Benchmark resource sampling accuracy (#178).** Three fixes in
   `kindling-bench`'s `/proc` sampler (`crates/kindling-bench/src/resources.rs`):
   - **CPU normalisation.** `cpuCores` divided process jiffies by the host-wide
