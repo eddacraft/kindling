@@ -34,8 +34,9 @@ claude --plugin-dir ./plugins/kindling-claude-code
 ```
 
 The plugin has no build step and no npm dependencies — both the capture
-hooks and the `/memory` slash commands shell out to the `kindling` binary, so
-all you need is that binary on your `PATH` (see the prerequisite above).
+hooks and the memory slash commands (`/kindling:memory-search` and the others)
+shell out to the `kindling` binary, so all you need is that binary on your
+`PATH` (see the prerequisite above).
 
 ## What It Does
 
@@ -47,25 +48,29 @@ When you start a Claude Code session, kindling:
 4. **Captures your messages** as observations
 5. **Closes the capsule** when the session ends
 
+After compaction, or when you resume a session, kindling adds your pinned items
+and the latest session summary back to the context. Before compaction, it asks
+the summariser to keep the current task and its next steps.
+
 All captured data is stored in a project-scoped SQLite database with FTS5 full-text search.
 
 ## Commands
 
-| Command                         | Description                         |
-| ------------------------------- | ----------------------------------- |
-| `/memory search <query>`        | Search past sessions                |
-| `/memory status`                | Show database stats                 |
-| `/memory pin [note] [--ttl 7d]` | Pin last observation (optional TTL) |
-| `/memory pins`                  | List all pins                       |
-| `/memory unpin <id>`            | Remove a pin                        |
-| `/memory forget <id>`           | Redact an observation               |
+| Command                                  | Description                         |
+| ---------------------------------------- | ----------------------------------- |
+| `/kindling:memory-search <query>`        | Search past sessions                |
+| `/kindling:memory-status`                | Show database stats                 |
+| `/kindling:memory-pin [note] [--ttl 7d]` | Pin last observation (optional TTL) |
+| `/kindling:memory-pins`                  | List all pins                       |
+| `/kindling:memory-unpin <id>`            | Remove a pin                        |
+| `/kindling:memory-forget <id>`           | Redact an observation               |
 
 ## Use Cases
 
 ### Resume yesterday's work
 
 ```
-/memory search authentication
+/kindling:memory-search authentication
 ```
 
 Shows your recent work on auth, including files edited and commands run.
@@ -73,7 +78,7 @@ Shows your recent work on auth, including files edited and commands run.
 ### Pin important decisions
 
 ```
-/memory pin "Root cause: token expiry check was off by one"
+/kindling:memory-pin "Root cause: token expiry check was off by one"
 ```
 
 Pins the last observation for quick retrieval.
@@ -81,7 +86,7 @@ Pins the last observation for quick retrieval.
 ### Forget something sensitive
 
 ```
-/memory forget a3f2b1c4
+/kindling:memory-forget a3f2b1c4
 ```
 
 Redacts an observation from search results while preserving referential integrity.
@@ -112,13 +117,13 @@ Each project gets its own isolated database. No data is shared between projects 
 - **Secret filtering** — API keys and tokens are automatically masked
 - **Tool results** — Bash is the only tool whose result is stored: its output (stdout/stderr, or the raw result if it has another shape), with known secret patterns masked and capped at about 10,000 characters. Recognised tools record selected inputs (file path, search pattern, URL, query, subagent task), and other tools, such as MCP tools, record only their argument names, not values. No other tool's result is stored, so files read with Read and pages fetched with WebFetch are not stored. Anything a Bash command prints, such as `cat` of a file, is stored. Error messages are kept for every tool, and a subagent's final output is kept (capped at about 5,000 characters), both with known secret patterns masked. There is no setting to turn tool capture off; disable the plugin to stop capture.
 - **Per-project isolation** — projects don't share data
-- **You control it** — delete `~/.kindling/` to clear all memory, or use `/memory forget` for individual items
+- **You control it** — delete `~/.kindling/` to clear all memory, or use `/kindling:memory-forget` for individual items
 
 ## Requirements
 
 - Claude Code
-- The `kindling` binary on your `PATH` (powers both the capture/injection hooks and the `/memory` slash commands — see [Install](#install))
-- Node.js >= 18 (already required by Claude Code; the `/memory` slash commands are thin Node wrappers that shell out to the `kindling` binary)
+- The `kindling` binary on your `PATH` (powers both the capture/injection hooks and the memory slash commands — see [Install](#install))
+- Node.js >= 18 (already required by Claude Code; the memory slash commands are thin Node wrappers that shell out to the `kindling` binary)
 
 ## License
 

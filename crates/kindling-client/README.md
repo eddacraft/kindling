@@ -51,6 +51,16 @@ async fn main() -> Result<(), kindling_client::ClientError> {
 }
 ```
 
+## Timeouts
+
+Each call is bounded. `ClientConfig::connect_timeout` (default 1 s) covers reaching or auto-spawning the daemon. The request timeout (default 30 s) covers the exchange after that. A daemon that accepts the connection but never answers makes the call fail with `ClientError::Http` instead of hanging, and `SpooledClient` spools the observation. On a latency-sensitive path, set a tighter budget:
+
+```rust
+use std::time::Duration;
+
+let client = kindling_client::Client::new()?.with_request_timeout(Duration::from_secs(3));
+```
+
 ## When to use this crate
 
 Use `kindling-client` when you want:

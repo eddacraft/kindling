@@ -10,8 +10,8 @@ const db = dbPath(cwd);
 const obsId = process.argv[2] || '';
 
 if (!obsId) {
-  console.log('Usage: /memory forget <observation-id>');
-  console.log('Find observation IDs using /memory search');
+  console.log('Usage: /kindling:memory-forget <observation-id>');
+  console.log('Find observation IDs using /kindling:memory-search');
   process.exit(0);
 }
 
