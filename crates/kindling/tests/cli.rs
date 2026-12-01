@@ -651,6 +651,39 @@ fn browse_writes_html_without_opening_browser() {
 }
 
 #[test]
+fn browse_never_embeds_generic_events() {
+    let env = CliEnv::new();
+    assert_success(&env.run_db(&["log", "ordinary note", "--json"]));
+    {
+        let mut svc = kindling_service::KindlingService::open(&env.db_path).unwrap();
+        let event = kindling_types::GenericEvent {
+            envelope_version: 1,
+            schema_name: "example.audit".into(),
+            schema_version: 1,
+            key: "k".into(),
+            scope_ids: kindling_types::ScopeIds::default(),
+            payload: b"keyed-marker-payload-015b".to_vec(),
+        };
+        svc.append_generic_event("0123456789ab", &event, 1).unwrap();
+    }
+
+    let html_path = env.path("browse.html");
+    let path = html_path.to_string_lossy();
+    assert_success(&env.run_db(&["browse", "--no-open", "--output", &path]));
+    let html = read(&html_path);
+    assert!(html.contains("ordinary note"));
+    assert!(
+        !html.contains("genericEvents"),
+        "browse must not embed generic events"
+    );
+    assert!(
+        !html.contains("a2V5ZWQtbWFya2VyLXBheWxvYWQtMDE1Yg=="),
+        "payload leaked"
+    );
+    assert!(!html.contains("\"2.0\""), "browse bundles stay 1.0");
+}
+
+#[test]
 fn browse_escapes_script_breakout_in_embedded_json() {
     let env = CliEnv::new();
     let payload = "note </script><script>alert(1)</script> end";
