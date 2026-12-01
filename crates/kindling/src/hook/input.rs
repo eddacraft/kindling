@@ -103,7 +103,13 @@ pub struct HookInput {
     pub prompt: Option<String>,
     /// `context.agent_type` — subagent type (SubagentStop).
     pub agent_type: Option<String>,
-    /// `context.output` — subagent output (SubagentStop).
+    /// `context.agent_id` — the subagent's unique id (SubagentStop).
+    pub agent_id: Option<String>,
+    /// `context.last_assistant_message` — the subagent's final response text,
+    /// as Claude Code sends it in SubagentStop. Read through
+    /// [`HookInput::subagent_output`], which prefers it over `output`.
+    pub last_assistant_message: Option<String>,
+    /// `context.output` — subagent output (SubagentStop, legacy key).
     pub output: Option<String>,
     /// `context.task` — subagent task description (carried for parity; unused in
     /// the captured observation, matching Node's `mapSubagentStopEvent`).
@@ -126,6 +132,18 @@ impl HookInput {
     /// Claude Code's `tool_response`.
     pub fn result(&self) -> Option<&Value> {
         self.tool_result.as_ref().or(self.tool_response.as_ref())
+    }
+
+    /// The subagent's final output: Claude Code's `last_assistant_message`
+    /// when present, otherwise the legacy `output` key.
+    ///
+    /// These are separate fields rather than a serde alias so that a payload
+    /// carrying both keys still deserializes (an alias would reject it as a
+    /// duplicate field, and the hook would drop the event).
+    pub fn subagent_output(&self) -> Option<&str> {
+        self.last_assistant_message
+            .as_deref()
+            .or(self.output.as_deref())
     }
 
     /// `session_id`, defaulting to `"unknown"`.

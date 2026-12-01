@@ -209,6 +209,46 @@ async fn user_prompt_and_subagent_land_observations() {
     daemon.join().await;
 }
 
+/// A SubagentStop payload in Claude Code's documented shape stores the
+/// subagent's final text (`last_assistant_message`) and its `agent_id`.
+#[tokio::test]
+async fn subagent_stop_stores_last_assistant_message() {
+    let daemon = Daemon::start().await;
+
+    let (ok, stdout) = daemon
+        .run_hook(
+            "subagent-stop",
+            &json!({
+                "session_id": SESSION, "cwd": REPO_ROOT,
+                "hook_event_name": "SubagentStop", "stop_hook_active": false,
+                "agent_id": "a1b2c3", "agent_type": "Explore",
+                "agent_transcript_path": "/tmp/agent-a1b2c3.jsonl",
+                "last_assistant_message": "Found the bug in parser.rs"
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(ok);
+    assert!(
+        stdout.is_empty(),
+        "subagent-stop prints nothing: {stdout:?}"
+    );
+
+    let store = daemon.open_store();
+    let obs = store
+        .query_observations(Some(&repo_scope()), None, None, 50)
+        .expect("query observations");
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].kind, ObservationKind::NodeEnd);
+    assert_eq!(
+        obs[0].content,
+        "Subagent: Explore\n\nOutput:\nFound the bug in parser.rs"
+    );
+    assert_eq!(obs[0].provenance["agentId"], json!("a1b2c3"));
+
+    daemon.join().await;
+}
+
 /// (b) session-start emits the injection envelope with the daemon-formatted
 /// markdown (after seeding an observation so there is something to inject).
 #[tokio::test]
