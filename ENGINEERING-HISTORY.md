@@ -300,8 +300,12 @@ at each release; older distribution approaches may now be superseded.
   again. A per-process timestamp can't be shared between hook processes, and a
   fixed placeholder would let unrelated id-less sessions open and close each
   other's capsule, so there is now no fallback for the capsule key:
-  `HookInput::session_key()` returns the non-empty `session_id` or `None`, and
-  the capsule lifecycle hooks skip capsule work on `None`. Captured
+  `HookInput::session_key()` returns the trimmed `session_id`, or `None` when
+  it is missing, empty or blank, and the capsule lifecycle hooks skip capsule
+  work on `None`. Trimming matches the daemon's `GET /v1/capsules/open`, which
+  trims the id and rejects a blank one; without it a blank id opened a
+  capsule the close could never look up, and a padded id was opened padded but
+  looked up trimmed. Captured
   observations still record `scopeIds.sessionId: "unknown"` (unchanged, Node
   parity). Covered by hook end-to-end tests in `crates/kindling/tests/e2e.rs`.
 - **Benchmark resource sampling accuracy (#178).** Three fixes in

@@ -426,10 +426,16 @@ mod tests {
         assert_eq!(with(Some("s1")).session_key(), Some("s1"));
         assert_eq!(with(Some("")).session_key(), None);
         assert_eq!(with(None).session_key(), None);
+        // Blank ids have no key, and padding is trimmed, matching the daemon's
+        // trimmed `GET /v1/capsules/open?sessionId=` lookup.
+        assert_eq!(with(Some("   ")).session_key(), None);
+        assert_eq!(with(Some("\t\n")).session_key(), None);
+        assert_eq!(with(Some(" s1 ")).session_key(), Some("s1"));
         // Captured observations keep recording the `unknown` placeholder, which
-        // never doubles as a capsule key.
+        // never doubles as a capsule key, and the payload's id byte for byte.
         assert_eq!(with(None).session_id_or_unknown(), "unknown");
         assert_eq!(with(Some("s1")).session_id_or_unknown(), "s1");
+        assert_eq!(with(Some(" s1 ")).session_id_or_unknown(), " s1 ");
     }
 
     #[test]
