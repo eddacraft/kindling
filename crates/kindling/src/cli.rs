@@ -295,6 +295,11 @@ pub struct PinArgs {
     #[arg(long, value_name = "ms")]
     pub ttl: Option<i64>,
 
+    /// Repository scope ID (default: the project root, the scope session-start
+    /// context is read from).
+    #[arg(long, value_name = "id")]
+    pub repo: Option<String>,
+
     #[command(flatten)]
     pub common: CommonOpts,
 }

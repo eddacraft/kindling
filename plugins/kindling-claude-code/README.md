@@ -76,7 +76,8 @@ Shows your recent work on auth, including files edited and commands run.
 /memory pin "Root cause: token expiry check was off by one"
 ```
 
-Pins the last observation for quick retrieval.
+Pins the last observation for quick retrieval. The pin is scoped to the
+current project and is included in that project's session-start context.
 
 ### Forget something sensitive
 

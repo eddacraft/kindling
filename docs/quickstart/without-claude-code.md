@@ -125,6 +125,10 @@ Pin important findings so they always appear first in searches:
 kindling pin observation obs_abc123 --note "Root cause identified"
 ```
 
+A pin is scoped to the current project root (the same root the Claude Code
+hooks use), so it is also included in that project's session-start context.
+Pass `--repo <id>` to scope it to a different repository ID.
+
 ## Optional: daemon mode for multi-tool access
 
 When several tools or agents need to share the same project memory, start the
