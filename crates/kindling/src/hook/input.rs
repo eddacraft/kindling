@@ -433,6 +433,39 @@ mod tests {
         }
     }
 
+    /// The fields added by #357 (`agent_id`, `last_assistant_message`) and
+    /// #359 (`source`) are read leniently, named here so the check does not
+    /// depend on field discovery: a wrong-typed value drops only that field.
+    #[test]
+    fn subagent_and_session_start_fields_are_lenient() {
+        let valid = json!({
+            "session_id": "s1", "cwd": "/repo", "agent_id": "a1",
+            "last_assistant_message": "done", "source": "compact",
+        });
+        let (input, ignored) = parse_reporting(&valid);
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(input.agent_id.as_deref(), Some("a1"));
+        assert_eq!(input.last_assistant_message.as_deref(), Some("done"));
+        assert_eq!(input.source.as_deref(), Some("compact"));
+
+        for field in ["agent_id", "last_assistant_message", "source"] {
+            let mut payload = valid.clone();
+            payload[field] = json!(123);
+            let (input, ignored) = parse_reporting(&payload);
+            assert_eq!(ignored, [field]);
+            let kept = |name: &str, value: Option<&str>| {
+                assert_eq!(value.is_none(), name == field, "{field} = 123: {name}");
+            };
+            kept("agent_id", input.agent_id.as_deref());
+            kept(
+                "last_assistant_message",
+                input.last_assistant_message.as_deref(),
+            );
+            kept("source", input.source.as_deref());
+            assert_eq!(input.session_id.as_deref(), Some("s1"));
+        }
+    }
+
     /// `null` in a non-optional field (`cwd`) reads as absent, matching how
     /// serde already treats `null` for the optional fields.
     #[test]

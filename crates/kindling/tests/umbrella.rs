@@ -272,6 +272,39 @@ fn hook_subcommand_array_stdin_is_rejected() {
     assert_eq!(stored, 0, "array stdin must store nothing");
 }
 
+/// Trailing input after the JSON object is rejected on the live hook path:
+/// exit 0, nothing on stdout, nothing stored, and the parse error on stderr.
+#[test]
+fn hook_subcommand_trailing_input_is_rejected() {
+    let daemon = Daemon::start();
+    let payload = format!(
+        "{} x",
+        json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "hello" })
+    );
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &payload);
+    assert!(out.status.success(), "trailing input must still exit 0");
+    assert!(
+        out.stdout.is_empty(),
+        "nothing on the hook protocol channel"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[kindling] UserPromptSubmit error: failed to parse stdin:"),
+        "expected the parse error on stderr, got {stderr:?}"
+    );
+    let path = project_db_path(&daemon.kindling_home, REPO_ROOT);
+    let stored = if path.exists() {
+        SqliteKindlingStore::open(&path)
+            .expect("open project db")
+            .query_observations(None, None, None, 50)
+            .expect("query observations")
+            .len()
+    } else {
+        0
+    };
+    assert_eq!(stored, 0, "trailing input must store nothing");
+}
+
 /// A value under a key the hook does not know is skipped unread, as the old
 /// derived parser did, so content `serde_json::Value` cannot hold (a lone
 /// surrogate, invalid UTF-8, an out-of-range number, very deep nesting) does
