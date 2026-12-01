@@ -10,7 +10,11 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 import type { Capsule, Kindling, Observation } from '@eddacraft/kindling';
 
-import { WorkspaceCapture, resolveWorkspaceRoot } from '../src/workspace.js';
+import {
+  DEACTIVATE_CLOSE_SIGNALS,
+  WorkspaceCapture,
+  resolveWorkspaceRoot,
+} from '../src/workspace.js';
 
 function makeCapsule(overrides: Partial<Capsule> = {}): Capsule {
   return {
@@ -212,5 +216,41 @@ describe('WorkspaceCapture (mocked Kindling)', () => {
 
     expect(clients.get(app)!.openCapsule).toHaveBeenCalledOnce();
     expect(clients.get(app)!.appendObservation).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes every editor capsule on deactivate without a summary (#364)', async () => {
+    const app = resolve('/workspace/app');
+    const lib = resolve('/workspace/lib');
+    const folders = [app, lib];
+    await capture.captureSave(join(app, 'a.ts'), folders);
+    await capture.captureSave(join(lib, 'b.ts'), folders);
+
+    const appCapsuleId = (await vi.mocked(clients.get(app)!.openCapsule).mock.results[0]!.value).id;
+    const libCapsuleId = (await vi.mocked(clients.get(lib)!.openCapsule).mock.results[0]!.value).id;
+
+    await capture.closeOnDeactivate();
+
+    for (const [root, capsuleId] of [
+      [app, appCapsuleId],
+      [lib, libCapsuleId],
+    ] as const) {
+      const close = vi.mocked(clients.get(root)!.closeCapsule);
+      expect(close).toHaveBeenCalledOnce();
+      const [id, args] = close.mock.calls[0]!;
+      expect(id).toBe(capsuleId);
+      expect(args).toEqual({});
+      expect(args).not.toHaveProperty('generateSummary');
+      expect(args).not.toHaveProperty('summaryContent');
+      expect(args).not.toHaveProperty('confidence');
+    }
+    expect(capture.getActiveSessions()).toEqual([]);
+  });
+});
+
+describe('DEACTIVATE_CLOSE_SIGNALS', () => {
+  it('carries only the close reason, no summary fields (#364)', () => {
+    expect(DEACTIVATE_CLOSE_SIGNALS).toEqual({ reason: 'extension_deactivate' });
+    expect(DEACTIVATE_CLOSE_SIGNALS).not.toHaveProperty('summaryContent');
+    expect(DEACTIVATE_CLOSE_SIGNALS).not.toHaveProperty('summaryConfidence');
   });
 });

@@ -60,6 +60,15 @@ ended with v0.4.0.
   rebuilt; that takes a few seconds on very large stores (about 6.5 s for
   220,000 observations) and is unnoticeable on typical ones. Other stores open
   as before. Forgotten observations stay out of the index (#321).
+- **Closing VS Code no longer replaces the repo's current summary (#364).**
+  The editor extension closed every session capsule with the fixed summary
+  "VS Code editor session ended.". Since #339, the newest closed summary in a
+  repo is returned as the current summary, so that placeholder hid a real
+  summary written earlier by another tool, such as the OpenCode adapter or
+  `kindling capsule close --summary`. The extension now closes its capsules
+  without a summary. Placeholder summaries already in your store are left in
+  place and can still be the current summary until a newer real summary is
+  written.
 - **Retrieval now returns the current summary (#339).** The `currentSummary` tier was empty outside imported data, because it read the summary of the session's open capsule and summaries are only written when a capsule closes. It now holds the latest summary of a closed capsule in the requested scope, as the [retrieval contract](docs/retrieval-contract.md#tier-2-current-summary-non-evictable) describes. Every scope dimension that is set must match, as for pins and candidates. A repo-only or unscoped request therefore returns the latest closed summary across sessions, such as the previous session's. A request that includes a `sessionId` returns only that session's own closed capsules, and nothing while the session's only capsule is still open. The tier doesn't depend on the query, so a search that matches nothing still returns the current summary, and `kindling search` in text mode prints "Current Summary:" where it used to print "No results found." If that summary is pinned, it is returned only as a pin. Only a pin in the request's own scope can hide it; an unscoped request sees every pin.
   - That summary moves out of `candidates` into `currentSummary`. Because it no longer takes part in score normalisation, the scores of the remaining candidates can change when it matched the query. Their ranking formula is unchanged.
 - **Claude Code keeps kindling's context across compaction and resume (#337).** After compaction or when you resume a session, the SessionStart hook now adds your pinned items and the latest session summary to the context, after the usual recent activity. Before, the PreCompact hook returned that context in a form Claude Code ignores, so it was lost at compaction. The PreCompact hook now prints short instructions for the compaction summary instead: keep the current task and its next steps, and leave pinned items to kindling. Pinned items can appear twice in the context after compaction or resume, once in each section; #361 tracks listing them once.

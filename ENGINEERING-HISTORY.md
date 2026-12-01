@@ -269,6 +269,23 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **VS Code extension closes capsules without a placeholder summary (#364).**
+  `deactivate()` called `WorkspaceCapture.closeAll` with
+  `summaryContent: 'VS Code editor session ended.'` and
+  `summaryConfidence: 0.5`, so `EditorSessionManager.onSessionEnd` sent
+  `generateSummary: true` and the service wrote that text as a summary for
+  every touched workspace folder. After #351 (tier 2 returns the newest
+  closed-capsule summary in scope, `ORDER BY created_at DESC, id DESC`), that
+  placeholder became the current summary for any repo where VS Code closed
+  last. `workspace.ts` now exports `DEACTIVATE_CLOSE_SIGNALS`
+  (`{ reason: 'extension_deactivate' }`) and
+  `WorkspaceCapture.closeOnDeactivate()`, which `deactivate()` calls; each
+  close is `PATCH /v1/capsules/:id/close` with body `{}`, so no summary row is
+  written. `onSessionEnd` with explicit `summaryContent` is unchanged. Moving
+  the call into the `vscode`-free `workspace.ts` makes it unit-testable; a
+  live-daemon test checks that a repo-scoped retrieve keeps the earlier real
+  summary as `currentSummary`. Existing placeholder rows are not rewritten.
+  Opting the editor into the deterministic digest (#348) is a separate choice.
 - **FTS corruption from a repeat forget; schema revision 9 (#321).**
   `observations_fts` is an external-content FTS5 table that leaves redacted
   rows out. The `observations_fts_update` and `observations_fts_delete`
