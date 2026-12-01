@@ -432,6 +432,29 @@ fn pinned_latest_summary_is_returned_as_a_pin_not_as_current_summary() {
 }
 
 #[test]
+fn observation_pin_with_colliding_id_does_not_suppress_current_summary() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    insert_closed_with_summary(&store, "cap-1", session_scope("s1"), "shared-id", NOW);
+    // Observations and summaries live in separate tables, so ids can collide.
+    store
+        .insert_observation(&observation("shared-id", "Pinned observation", false))
+        .unwrap();
+    store
+        .insert_pin(&pin("pin-1", PinTargetType::Observation, "shared-id", None))
+        .unwrap();
+    let provider = MockProvider { results: vec![] };
+
+    let result = retrieve_at(&store, &provider, &retrieve_options("test"), NOW).unwrap();
+
+    assert_eq!(result.pins.len(), 1);
+    assert!(matches!(
+        result.pins[0].target,
+        RetrievedEntity::Observation(_)
+    ));
+    assert_eq!(current_summary_id(&result), Some("shared-id"));
+}
+
+#[test]
 fn current_summary_is_none_for_empty_string_scope_values() {
     let store = SqliteKindlingStore::open_in_memory().unwrap();
     insert_closed_with_summary(&store, "cap-1", session_scope("s1"), "sum-1", NOW);

@@ -88,11 +88,19 @@ pub fn retrieve_at(
     // open capsule has none to offer. No entity appears in two tiers: when
     // that summary is already pinned it is returned as a pin, and the tier is
     // left empty rather than falling back to an older summary.
+    // Match on target type too: observation and summary ids can collide.
     let current_summary = store
         .latest_closed_summary_for_scope(&options.scope_ids)?
-        .filter(|summary| !pinned_ids.contains(&summary.id));
+        .filter(|summary| {
+            !pin_results.iter().any(|result| {
+                result.pin.target_type == PinTargetType::Summary
+                    && result.pin.target_id == summary.id
+            })
+        });
     if let Some(summary) = &current_summary {
-        pinned_ids.push(summary.id.clone());
+        if !pinned_ids.contains(&summary.id) {
+            pinned_ids.push(summary.id.clone());
+        }
     }
 
     // Step 4: provider candidates, excluding pinned IDs and the current summary.
