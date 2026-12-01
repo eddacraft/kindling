@@ -14,7 +14,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use kindling_store::{project_db_path, SqliteKindlingStore};
-use kindling_types::{CapsuleStatus, ObservationKind, ScopeIds};
+use kindling_types::{CapsuleStatus, Observation, ObservationKind, Pin, PinTargetType, ScopeIds};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -69,11 +69,25 @@ impl Daemon {
     /// Run the hook binary for `hook_type` with `stdin_json` piped in. Returns
     /// (exit_ok, stdout). Always sets the socket/repo-root/TZ env.
     async fn run_hook(&self, hook_type: &str, stdin_json: &str) -> (bool, String) {
+        let (ok, stdout, _stderr) = self
+            .run_hook_on(&self.socket_path, hook_type, stdin_json)
+            .await;
+        (ok, stdout)
+    }
+
+    /// [`Self::run_hook`] against `socket_path` (e.g. a fault-injecting proxy in
+    /// front of this daemon). Returns (exit_ok, stdout, stderr).
+    async fn run_hook_on(
+        &self,
+        socket_path: &Path,
+        hook_type: &str,
+        stdin_json: &str,
+    ) -> (bool, String, String) {
         let exe = env!("CARGO_BIN_EXE_kindling");
         let mut child = Command::new(exe)
             .arg("hook")
             .arg(hook_type)
-            .env("KINDLING_SOCK", &self.socket_path)
+            .env("KINDLING_SOCK", socket_path)
             .env("KINDLING_REPO_ROOT", REPO_ROOT)
             .env("TZ", "UTC")
             .env_remove("KINDLING_MAX_CONTEXT")
@@ -104,7 +118,8 @@ impl Daemon {
             .unwrap_or_else(|_| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"))
             .expect("await hook");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        (output.status.success(), stdout)
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), stdout, stderr)
     }
 
     async fn join(self) {
@@ -381,22 +396,303 @@ async fn stop_without_open_capsule_is_ok() {
     daemon.join().await;
 }
 
-/// pre-compact forwards the daemon envelope (or nothing). Empty project → no
-/// envelope, exit 0.
+/// The exact PreCompact stdout: plain-text instructions for Claude Code's
+/// compaction summary. Kept in sync with the hook by hand on purpose, so a
+/// change to the wording shows up in review.
+const PRE_COMPACT_INSTRUCTIONS: &str = "Kindling memory: in the summary, keep the \
+current task, its progress and next steps, and any decisions or constraints the user \
+stated. You need not restate Kindling's pinned items or session summary: Kindling \
+adds them back to the context after compaction.";
+
+/// Claude Code caps a PreCompact hook's stdout at 10,000 characters.
+const PRE_COMPACT_STDOUT_LIMIT: usize = 10_000;
+
+/// pre-compact prints plain-text summary instructions, never the JSON context
+/// envelope (Claude Code uses PreCompact stdout as instructions for the
+/// compaction summary and has no `additionalContext` for this event). The
+/// output is identical whether or not the project has stored context.
 #[tokio::test]
-async fn pre_compact_empty_prints_nothing() {
+async fn pre_compact_prints_plain_text_instructions() {
     let daemon = Daemon::start().await;
+    let input = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT,
+        "trigger": "manual", "custom_instructions": null
+    })
+    .to_string();
+
+    let (ok, empty_project) = daemon.run_hook("pre-compact", &input).await;
+    assert!(ok, "pre-compact should exit 0");
+
+    seed_compaction_context(&daemon).await;
+    let (ok, seeded_project) = daemon.run_hook("pre-compact", &input).await;
+    assert!(ok, "pre-compact should exit 0");
+
+    for stdout in [&empty_project, &seeded_project] {
+        assert_eq!(stdout, PRE_COMPACT_INSTRUCTIONS);
+        assert!(
+            serde_json::from_str::<Value>(stdout).is_err(),
+            "stdout must be plain text, not JSON: {stdout:?}"
+        );
+        assert!(!stdout.contains("additionalContext"));
+        assert!(
+            stdout.chars().count() < PRE_COMPACT_STDOUT_LIMIT,
+            "stdout must stay under the PreCompact cap"
+        );
+        // No recalled content is embedded in the instructions.
+        assert!(!stdout.contains(SEEDED_SUMMARY));
+        assert!(!stdout.contains(SEEDED_CONTENT));
+    }
+
+    daemon.join().await;
+}
+
+const SEEDED_SUMMARY: &str = "Refactored the parser error path";
+const SEEDED_CONTENT: &str = "cargo test --workspace passes";
+/// 2023-11-14 22:13:20 UTC; the hooks run with `TZ=UTC`.
+const SEEDED_TS: i64 = 1_700_000_000_000;
+
+/// Seed the project with what the compaction context is built from: a closed
+/// session capsule with a summary (through the session-start and stop hooks),
+/// one observation at a fixed timestamp, and a pin on it.
+async fn seed_compaction_context(daemon: &Daemon) {
+    let (ok, _) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": "prior", "cwd": REPO_ROOT, "source": "startup" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let (ok, _) = daemon
+        .run_hook(
+            "stop",
+            &json!({ "session_id": "prior", "cwd": REPO_ROOT, "summary": SEEDED_SUMMARY })
+                .to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    store
+        .insert_observation(&Observation {
+            id: "obs-seeded".to_string(),
+            kind: ObservationKind::Command,
+            content: SEEDED_CONTENT.to_string(),
+            provenance: serde_json::Map::new(),
+            ts: SEEDED_TS,
+            scope_ids: ScopeIds {
+                session_id: Some("prior".to_string()),
+                repo_id: Some(REPO_ROOT.to_string()),
+                ..Default::default()
+            },
+            redacted: false,
+        })
+        .expect("insert observation");
+    store
+        .insert_pin(&Pin {
+            id: "pin-seeded".to_string(),
+            target_type: PinTargetType::Observation,
+            target_id: "obs-seeded".to_string(),
+            reason: Some("keep this".to_string()),
+            created_at: SEEDED_TS,
+            expires_at: None,
+            scope_ids: repo_scope(),
+        })
+        .expect("insert pin");
+}
+
+/// Run session-start with `source` and return its `additionalContext`.
+async fn session_start_context(daemon: &Daemon, source: &str) -> String {
     let (ok, stdout) = daemon
         .run_hook(
-            "pre-compact",
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": source }).to_string(),
+        )
+        .await;
+    assert!(ok, "session-start ({source}) should exit 0");
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(v["continue"], json!(true));
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext string")
+        .to_string()
+}
+
+/// The daemon's SessionStart block for the seeded project.
+const STARTUP_CONTEXT: &str = "# Prior Context (from Kindling)\n\n\
+The following is prior session context for this project:\n\
+## Pinned Items\n\
+- **keep this**: cargo test --workspace passes\n\
+## Recent Activity\n\
+- [11/14/2023, 10:13:20 PM] command: cargo test --workspace passes";
+
+/// The daemon's pre-compact block for the seeded project: the pins and the
+/// latest summary that SessionStart delivers after compaction or on resume.
+const COMPACTION_CONTEXT: &str = "## Pinned Items (preserve across compaction)\n\
+- **keep this**: cargo test --workspace passes\n\
+## Session Summary\n\
+Refactored the parser error path";
+
+/// session-start with `source: startup` injects the normal block: pins and
+/// recent activity, no session summary.
+#[tokio::test]
+async fn session_start_startup_injects_recent_context_only() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    let ctx = session_start_context(&daemon, "startup").await;
+    assert_eq!(ctx, STARTUP_CONTEXT);
+
+    daemon.join().await;
+}
+
+/// session-start after compaction (`source: compact`) and on resume
+/// (`source: resume`) also delivers the compaction context, including the
+/// latest session summary, after the normal block.
+#[tokio::test]
+async fn session_start_compact_and_resume_add_latest_summary() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    for source in ["compact", "resume"] {
+        let ctx = session_start_context(&daemon, source).await;
+        assert_eq!(
+            ctx,
+            format!("{STARTUP_CONTEXT}\n\n{COMPACTION_CONTEXT}"),
+            "source {source}"
+        );
+    }
+
+    daemon.join().await;
+}
+
+/// `clear`, `fork`, an unknown value and a missing `source` behave like
+/// `startup`.
+#[tokio::test]
+async fn session_start_other_sources_match_startup() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+
+    for source in ["clear", "fork", "something-new"] {
+        assert_eq!(
+            session_start_context(&daemon, source).await,
+            STARTUP_CONTEXT,
+            "source {source}"
+        );
+    }
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-start",
             &json!({ "session_id": SESSION, "cwd": REPO_ROOT }).to_string(),
         )
         .await;
     assert!(ok);
-    assert!(
-        stdout.is_empty(),
-        "nothing to inject → empty, got {stdout:?}"
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        STARTUP_CONTEXT
     );
+
+    daemon.join().await;
+}
+
+/// A Unix-socket proxy in front of the daemon that answers every request for
+/// `fail_path` with `500` and forwards everything else unchanged. The client
+/// opens one connection per request, so the first request line decides.
+fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDir, PathBuf) {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy_socket = dir.path().join("proxy.sock");
+    let listener = UnixListener::bind(&proxy_socket).expect("bind proxy socket");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let daemon_socket = daemon_socket.clone();
+            tokio::spawn(async move {
+                // Read until the request line is complete.
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(2).any(|w| w == b"\r\n") {
+                    match client.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&head);
+                let request_line = request_line.lines().next().unwrap_or_default();
+                if request_line.split(' ').nth(1) == Some(fail_path) {
+                    let body = r#"{"error":"injected failure"}"#;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\n\
+                         content-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = client.write_all(response.as_bytes()).await;
+                    let _ = client.shutdown().await;
+                    return;
+                }
+                let Ok(mut upstream) = UnixStream::connect(&daemon_socket).await else {
+                    return;
+                };
+                if upstream.write_all(&head).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    (dir, proxy_socket)
+}
+
+/// The compaction block is best-effort: if the daemon fails to build it, the
+/// SessionStart hook still injects the normal block, logs the failure to
+/// stderr and exits 0.
+#[tokio::test]
+async fn session_start_compact_keeps_startup_block_when_compaction_block_fails() {
+    let daemon = Daemon::start().await;
+    seed_compaction_context(&daemon).await;
+    let (_proxy_dir, proxy_socket) =
+        start_fault_proxy(daemon.socket_path.clone(), "/v1/context/pre-compact");
+
+    let (ok, stdout, stderr) = daemon
+        .run_hook_on(
+            &proxy_socket,
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": "compact" }).to_string(),
+        )
+        .await;
+    assert!(ok, "session-start should exit 0");
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    assert_eq!(
+        v["hookSpecificOutput"]["additionalContext"],
+        STARTUP_CONTEXT
+    );
+    assert!(
+        stderr.contains("[kindling] SessionStart error: compaction context:"),
+        "failure is logged: {stderr:?}"
+    );
+
+    daemon.join().await;
+}
+
+/// After compaction in an empty project there is nothing to inject: no
+/// envelope, exit 0.
+#[tokio::test]
+async fn session_start_compact_empty_prints_nothing() {
+    let daemon = Daemon::start().await;
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": "compact" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    assert!(stdout.is_empty(), "nothing to inject, got {stdout:?}");
     daemon.join().await;
 }
 

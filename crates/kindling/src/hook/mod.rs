@@ -1,7 +1,8 @@
 //! Claude Code hook handlers (Rust).
 //!
 //! Reads a Claude Code hook context from stdin (JSON), dispatches to the
-//! kindling daemon via [`kindling_client`], and writes the correct stdout JSON.
+//! kindling daemon via [`kindling_client`], and writes the hook's stdout (a
+//! JSON envelope, or plain text for PreCompact).
 //! Each hook is a fresh, short-lived process; the binary **always exits 0** so a
 //! hook can never block Claude Code (errors are logged to stderr instead).
 //!
@@ -87,7 +88,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 ///   - parses `type_arg` (the hook type string, normally `argv[1]`),
 ///   - reads the hook context JSON from stdin (empty stdin → empty object),
 ///   - resolves the project root and builds a daemon [`Client`],
-///   - dispatches and writes any stdout JSON,
+///   - dispatches and writes any stdout,
 ///   - logs ANY error to stderr in the Node format `[kindling] <Label> error:
 ///     <msg>` and **always returns [`ExitCode::SUCCESS`]** so a hook can never
 ///     block Claude Code.
@@ -146,7 +147,7 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     let root = project_root(&cwd);
     let client = build_client(root).map_err(|e| (label, e))?;
 
-    // Dispatch and print any returned stdout JSON.
+    // Dispatch and print any returned stdout.
     let output = dispatch(hook_type, &input, &client)
         .await
         .map_err(|e| (label, e.to_string()))?;
@@ -188,16 +189,23 @@ fn build_client(project_root: String) -> Result<Client, String> {
 /// The hook-event name Claude Code expects in the SessionStart injection
 /// envelope.
 const SESSION_START_EVENT: &str = "SessionStart";
-/// The hook-event name for the PreCompact injection envelope.
-const PRE_COMPACT_EVENT: &str = "PreCompact";
+/// PreCompact stdout. Claude Code uses a PreCompact hook's stdout as
+/// instructions for the compaction summary (not as context), capped at 10,000
+/// characters. It is fixed text with no recalled content embedded: the context
+/// itself is delivered by SessionStart after compaction (see
+/// [`session_start`]).
+const PRE_COMPACT_INSTRUCTIONS: &str = "Kindling memory: in the summary, keep the \
+current task, its progress and next steps, and any decisions or constraints the user \
+stated. You need not restate Kindling's pinned items or session summary: Kindling \
+adds them back to the context after compaction.";
 /// Default intent for the session capsule. Mirrors the adapter's
 /// `defaultIntent`.
 const SESSION_INTENT: &str = "Claude Code session";
 /// Default recent-observation cap when `KINDLING_MAX_CONTEXT` is unset.
 const DEFAULT_MAX_CONTEXT: u32 = 10;
 
-/// Dispatch a parsed hook context to the daemon and return the stdout JSON
-/// string to print, or `None` to print nothing.
+/// Dispatch a parsed hook context to the daemon and return the stdout to
+/// print, or `None` to print nothing.
 ///
 /// Never panics on daemon/content errors that the caller should swallow; those
 /// surface as [`HookError`] for the binary to log before exiting 0. The one
@@ -210,7 +218,7 @@ pub async fn dispatch(
 ) -> Result<Option<String>, HookError> {
     match hook_type {
         HookType::SessionStart => session_start(input, client).await,
-        HookType::PreCompact => pre_compact(client).await,
+        HookType::PreCompact => Ok(Some(pre_compact())),
         HookType::PostToolUse | HookType::PostToolUseFailure => {
             post_tool_use(hook_type, input, client).await
         }
@@ -222,6 +230,12 @@ pub async fn dispatch(
 
 /// SessionStart: open the session capsule (tolerating an already-open one),
 /// then return the daemon-assembled injection envelope when there is context.
+///
+/// After compaction (`source: "compact"`) and on resume (`source: "resume"`)
+/// the envelope also carries the daemon's pre-compact block (pinned items and
+/// the latest session summary), appended after the normal block. SessionStart
+/// `additionalContext` is the documented way to add context at those points;
+/// PreCompact output only shapes the compaction summary.
 async fn session_start(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     let session_id = session_start_session_id(input);
     let project_root = client.config().project_root.clone();
@@ -245,20 +259,49 @@ async fn session_start(input: &HookInput, client: &Client) -> Result<Option<Stri
 
     // Inject prior context. `KINDLING_MAX_CONTEXT` (default 10) caps recency.
     let max_results = max_context_from_env();
-    let ctx = client.session_start_context(Some(max_results)).await?;
-    match ctx {
+    let markdown = if restores_compaction_context(input) {
+        let (recent, compaction) = tokio::join!(
+            client.session_start_context(Some(max_results)),
+            client.pre_compact_context(),
+        );
+        // The compaction block is best-effort: if only it fails, still inject
+        // the normal block rather than dropping both.
+        let compaction = compaction.unwrap_or_else(|e| {
+            eprintln!(
+                "[kindling] {} error: compaction context: {e}",
+                HookType::SessionStart.log_label()
+            );
+            None
+        });
+        join_blocks(recent?, compaction)
+    } else {
+        client.session_start_context(Some(max_results)).await?
+    };
+    match markdown {
         Some(markdown) => Ok(Some(injection_envelope(SESSION_START_EVENT, &markdown)?)),
         None => Ok(None),
     }
 }
 
-/// PreCompact: forward the daemon-assembled pre-compact injection. Does NOT
-/// open or close capsules.
-async fn pre_compact(client: &Client) -> Result<Option<String>, HookError> {
-    match client.pre_compact_context().await? {
-        Some(markdown) => Ok(Some(injection_envelope(PRE_COMPACT_EVENT, &markdown)?)),
-        None => Ok(None),
+/// Whether this SessionStart follows a compaction or resumes a session, so the
+/// compaction context (pins plus the latest summary) should be re-injected.
+fn restores_compaction_context(input: &HookInput) -> bool {
+    matches!(input.source.as_deref(), Some("compact" | "resume"))
+}
+
+/// Join two optional markdown blocks with a blank line, keeping whichever are
+/// present.
+fn join_blocks(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
     }
+}
+
+/// PreCompact: print fixed plain-text instructions for the compaction summary.
+/// Needs no daemon call and does NOT open or close capsules.
+fn pre_compact() -> String {
+    PRE_COMPACT_INSTRUCTIONS.to_string()
 }
 
 /// PostToolUse / PostToolUseFailure: append a tool-use observation.
@@ -405,5 +448,44 @@ mod tests {
         assert_eq!(v["continue"], serde_json::json!(true));
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], "# md");
+    }
+
+    #[test]
+    fn compaction_context_only_for_compact_and_resume() {
+        let with_source = |source: Option<&str>| HookInput {
+            source: source.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(restores_compaction_context(&with_source(Some("compact"))));
+        assert!(restores_compaction_context(&with_source(Some("resume"))));
+        for source in [None, Some("startup"), Some("clear"), Some("fork"), Some("")] {
+            assert!(
+                !restores_compaction_context(&with_source(source)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_input_reads_source() {
+        let input: HookInput =
+            serde_json::from_str(r#"{"session_id":"s","source":"compact"}"#).unwrap();
+        assert_eq!(input.source.as_deref(), Some("compact"));
+    }
+
+    #[test]
+    fn join_blocks_keeps_present_blocks() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(join_blocks(s("a"), s("b")), s("a\n\nb"));
+        assert_eq!(join_blocks(s("a"), None), s("a"));
+        assert_eq!(join_blocks(None, s("b")), s("b"));
+        assert_eq!(join_blocks(None, None), None);
+    }
+
+    #[test]
+    fn pre_compact_instructions_are_plain_text_within_the_cap() {
+        let out = pre_compact();
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_err());
+        assert!(out.chars().count() < 10_000);
     }
 }

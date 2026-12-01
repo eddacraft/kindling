@@ -120,6 +120,9 @@ pub struct HookInput {
     pub reason: Option<String>,
     /// `context.summary` — final summary (Stop).
     pub summary: Option<String>,
+    /// `context.source` — how the session started (SessionStart): `startup`,
+    /// `resume`, `clear`, `compact` or `fork`.
+    pub source: Option<String>,
 }
 
 /// A normalized view of `HookInput` after applying the Node defaults shared by
