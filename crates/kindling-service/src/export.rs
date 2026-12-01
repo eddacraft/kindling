@@ -622,7 +622,8 @@ mod tests {
 
     #[test]
     fn import_rejects_summaries_that_fail_write_path_validation() {
-        let cases: [(&str, fn(&mut Summary)); 4] = [
+        type Case = (&'static str, fn(&mut Summary));
+        let cases: [Case; 4] = [
             ("content cannot be empty", |s| s.content = "  ".into()),
             ("capsuleId cannot be empty", |s| s.capsule_id = "".into()),
             ("createdAt must be non-negative", |s| s.created_at = -1),
