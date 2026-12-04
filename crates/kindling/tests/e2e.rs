@@ -786,6 +786,454 @@ async fn session_end_without_session_id_closes_no_capsule() {
     daemon.join().await;
 }
 
+/// Run `hook_type` for `session_id` with `extra` merged into the payload.
+async fn run_for(daemon: &Daemon, hook_type: &str, session_id: &str, extra: Value) {
+    let mut payload = json!({ "session_id": session_id, "cwd": REPO_ROOT });
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let (ok, stdout) = daemon.run_hook(hook_type, &payload.to_string()).await;
+    assert!(ok, "{hook_type} exits 0");
+    assert!(stdout.is_empty() || hook_type == "session-start");
+}
+
+/// One payload for each capture hook.
+fn capture_events() -> [(&'static str, Value); 4] {
+    [
+        (
+            "post-tool-use",
+            json!({ "tool_name": "Read", "tool_input": { "file_path": "/a.rs" } }),
+        ),
+        (
+            "post-tool-use-failure",
+            json!({ "tool_name": "Bash", "tool_input": { "command": "false" }, "error": "exit 1" }),
+        ),
+        ("user-prompt-submit", json!({ "prompt": "fix the parser" })),
+        (
+            "subagent-stop",
+            json!({ "agent_type": "code-reviewer", "output": "LGTM" }),
+        ),
+    ]
+}
+
+/// Ids of the observations stored for `session_id`, sorted.
+fn observation_ids_for(store: &SqliteKindlingStore, session_id: &str) -> Vec<String> {
+    let scope = ScopeIds {
+        session_id: Some(session_id.to_string()),
+        ..Default::default()
+    };
+    let mut ids: Vec<String> = store
+        .query_observations(Some(&scope), None, None, 50)
+        .expect("query observations")
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A capsule's attached observation ids, sorted.
+fn attached(capsule: &Capsule) -> Vec<String> {
+    let mut ids = capsule.observation_ids.clone();
+    ids.sort();
+    ids
+}
+
+/// Every capture hook attaches its observation to the session's open capsule,
+/// across turns.
+#[tokio::test]
+async fn capture_hooks_attach_to_the_session_capsule() {
+    let daemon = Daemon::start().await;
+    run_for(
+        &daemon,
+        "session-start",
+        SESSION,
+        json!({ "source": "startup" }),
+    )
+    .await;
+    for (hook_type, extra) in capture_events() {
+        run_for(&daemon, hook_type, SESSION, extra).await;
+        run_for(&daemon, "stop", SESSION, json!({})).await;
+    }
+    run_for(
+        &daemon,
+        "session-end",
+        SESSION,
+        json!({ "reason": "other" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    let observations = observation_ids_for(&store, SESSION);
+    assert_eq!(observations.len(), 4, "one observation per capture hook");
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(capsules.len(), 1);
+    assert_eq!(capsules[0].status, CapsuleStatus::Closed);
+    assert_eq!(
+        attached(&capsules[0]),
+        observations,
+        "every observation is attached"
+    );
+
+    daemon.join().await;
+}
+
+/// With no open capsule for the session (it never started under this
+/// version, or its capsule was already closed), capture still stores the
+/// observation, unattached, and opens no capsule.
+#[tokio::test]
+async fn capture_without_an_open_capsule_appends_unattached() {
+    let daemon = Daemon::start().await;
+
+    // Never started.
+    run_for(
+        &daemon,
+        "post-tool-use",
+        "never-started",
+        capture_events()[0].1.clone(),
+    )
+    .await;
+    // Already ended: a late event must not reopen or attach to anything.
+    run_for(&daemon, "session-start", SESSION, json!({})).await;
+    run_for(
+        &daemon,
+        "session-end",
+        SESSION,
+        json!({ "reason": "other" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "late" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    assert_eq!(observation_ids_for(&store, "never-started").len(), 1);
+    assert!(capsules_for(&store, "never-started").is_empty());
+    assert_eq!(observation_ids_for(&store, SESSION).len(), 1);
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(capsules.len(), 1, "no capsule opened for the late event");
+    assert!(capsules[0].observation_ids.is_empty());
+
+    daemon.join().await;
+}
+
+/// Observations attach only to their own session's capsule when sessions
+/// overlap in one project.
+#[tokio::test]
+async fn capture_attaches_only_to_its_own_session() {
+    let daemon = Daemon::start().await;
+    for session in ["sess-a", "sess-b"] {
+        run_for(&daemon, "session-start", session, json!({})).await;
+    }
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        "sess-a",
+        json!({ "prompt": "a" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        "sess-b",
+        json!({ "prompt": "b" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    for session in ["sess-a", "sess-b"] {
+        assert_eq!(
+            attached(&capsules_for(&store, session)[0]),
+            observation_ids_for(&store, session),
+            "each capsule holds only its own session's observations"
+        );
+    }
+
+    daemon.join().await;
+}
+
+/// A capture without a session id is stored under the `unknown` placeholder
+/// but never attached to a capsule, not even a real session named `unknown`.
+#[tokio::test]
+async fn capture_without_session_id_attaches_to_no_capsule() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", "unknown", json!({})).await;
+
+    let (ok, _) = daemon
+        .run_hook(
+            "user-prompt-submit",
+            &json!({ "cwd": REPO_ROOT, "prompt": "no session id" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+
+    let store = daemon.open_store();
+    assert_eq!(observation_ids_for(&store, "unknown").len(), 1);
+    assert!(capsules_for(&store, "unknown")[0]
+        .observation_ids
+        .is_empty());
+
+    daemon.join().await;
+}
+
+/// The capsule lookup uses the trimmed session key: a blank or wrong-typed
+/// `session_id` attaches to no capsule (not even a real session named
+/// `unknown`), and a padded one attaches to its own session's capsule.
+#[tokio::test]
+async fn capture_attaches_by_the_trimmed_session_key_only() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", "unknown", json!({})).await;
+    run_for(&daemon, "session-start", "sess-p", json!({})).await;
+
+    for session_id in [json!("   "), json!(""), json!(42), json!(null)] {
+        let payload = json!({ "session_id": session_id, "cwd": REPO_ROOT, "prompt": "no key" });
+        let (ok, _) = daemon
+            .run_hook("user-prompt-submit", &payload.to_string())
+            .await;
+        assert!(ok, "user-prompt-submit exits 0");
+    }
+    let payload = json!({ "session_id": "  sess-p  ", "cwd": REPO_ROOT, "prompt": "padded" });
+    let (ok, _) = daemon
+        .run_hook("user-prompt-submit", &payload.to_string())
+        .await;
+    assert!(ok, "user-prompt-submit exits 0");
+
+    let store = daemon.open_store();
+    assert!(
+        capsules_for(&store, "unknown")[0]
+            .observation_ids
+            .is_empty(),
+        "an observation without a usable session key attached to a capsule"
+    );
+    let padded = capsules_for(&store, "sess-p");
+    assert_eq!(padded.len(), 1);
+    assert_eq!(
+        padded[0].observation_ids.len(),
+        1,
+        "the padded id attaches to its trimmed session's capsule"
+    );
+
+    daemon.join().await;
+}
+
+/// After session-end, a resumed session gets a new capsule: later
+/// observations attach to it, and the closed capsule keeps only what was
+/// captured while it was open.
+#[tokio::test]
+async fn capture_after_resume_attaches_to_the_new_capsule_not_the_closed_one() {
+    let daemon = Daemon::start().await;
+    run_for(
+        &daemon,
+        "session-start",
+        SESSION,
+        json!({ "source": "startup" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "first" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "session-end",
+        SESSION,
+        json!({ "reason": "resume" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "between" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "session-start",
+        SESSION,
+        json!({ "source": "resume" }),
+    )
+    .await;
+    run_for(
+        &daemon,
+        "user-prompt-submit",
+        SESSION,
+        json!({ "prompt": "second" }),
+    )
+    .await;
+
+    let store = daemon.open_store();
+    assert_eq!(observation_ids_for(&store, SESSION).len(), 3);
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(
+        capsules.len(),
+        2,
+        "resume after session-end opens a new capsule"
+    );
+    let (closed, open): (Vec<_>, Vec<_>) = capsules
+        .iter()
+        .partition(|c| c.status == CapsuleStatus::Closed);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(open.len(), 1);
+    assert_eq!(
+        closed[0].observation_ids.len(),
+        1,
+        "nothing attaches to the capsule after it closes"
+    );
+    assert_eq!(
+        open[0].observation_ids.len(),
+        1,
+        "the resumed session's observation attaches to the new capsule"
+    );
+
+    daemon.join().await;
+}
+
+/// A proxy socket in front of the daemon that answers
+/// `GET /v1/capsules/open` with a 500 and forwards every other request. The
+/// client opens one connection per request, so the request line of each
+/// connection decides.
+async fn start_capsule_lookup_failing_proxy(dir: &Path, upstream: PathBuf) -> PathBuf {
+    start_capsule_lookup_proxy(dir, upstream, LookupFault::Error).await
+}
+
+/// How [`start_capsule_lookup_proxy`] breaks `GET /v1/capsules/open`.
+#[derive(Clone, Copy)]
+enum LookupFault {
+    /// Answer with a 500.
+    Error,
+    /// Hold the connection and never answer.
+    Stall,
+}
+
+/// A proxy socket in front of the daemon that breaks `GET /v1/capsules/open`
+/// as `fault` says and forwards every other request.
+async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: LookupFault) -> PathBuf {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    let proxy_path = dir.join("proxy.sock");
+    let listener = UnixListener::bind(&proxy_path).expect("bind proxy socket");
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match client.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with(b"GET /v1/capsules/open") {
+                    if let LookupFault::Stall = fault {
+                        // Hold the connection open without ever answering.
+                        std::future::pending::<()>().await;
+                    }
+                    let body = r#"{"error":"injected lookup failure"}"#;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = client.write_all(response.as_bytes()).await;
+                    return;
+                }
+                let Ok(mut server) = UnixStream::connect(&upstream).await else {
+                    return;
+                };
+                if server.write_all(&head).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+    proxy_path
+}
+
+/// When the capsule lookup fails, the hook logs a warning and still stores the
+/// observation, unattached.
+#[tokio::test]
+async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", SESSION, json!({})).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = start_capsule_lookup_failing_proxy(dir.path(), daemon.socket_path.clone()).await;
+    let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "still stored" });
+    let (ok, _stdout, stderr) = daemon
+        .run_hook_on(&proxy, "user-prompt-submit", &payload.to_string())
+        .await;
+    assert!(ok, "hook exits 0");
+    assert!(
+        stderr.contains("UserPromptSubmit warning: looking up the session capsule"),
+        "warning logged: {stderr:?}"
+    );
+
+    let store = daemon.open_store();
+    assert_eq!(
+        observation_ids_for(&store, SESSION).len(),
+        1,
+        "observation stored"
+    );
+    let capsules = capsules_for(&store, SESSION);
+    assert_eq!(capsules[0].status, CapsuleStatus::Open);
+    assert!(capsules[0].observation_ids.is_empty(), "stored unattached");
+
+    daemon.join().await;
+}
+
+/// A capsule lookup that never answers is abandoned after the lookup cap
+/// (#341's hook budget): the hook logs it, still stores the observation
+/// unattached, and does not spend a full request timeout on the lookup.
+#[tokio::test]
+async fn capture_abandons_a_stalled_capsule_lookup_and_still_stores() {
+    let daemon = Daemon::start().await;
+    run_for(&daemon, "session-start", SESSION, json!({})).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy =
+        start_capsule_lookup_proxy(dir.path(), daemon.socket_path.clone(), LookupFault::Stall)
+            .await;
+    let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "still stored" });
+    let start = Instant::now();
+    let (ok, _stdout, stderr) = daemon
+        .run_hook_on(&proxy, "user-prompt-submit", &payload.to_string())
+        .await;
+    let elapsed = start.elapsed();
+    assert!(ok, "hook exits 0");
+    assert!(
+        stderr.contains("looking up the session capsule: timed out after 500ms"),
+        "lookup timeout logged: {stderr:?}"
+    );
+    // The lookup cap is 0.5 s; the request timeout it replaces is 3 s.
+    assert!(
+        elapsed < Duration::from_millis(2000),
+        "lookup not capped: hook took {elapsed:?}"
+    );
+
+    let store = daemon.open_store();
+    assert_eq!(
+        observation_ids_for(&store, SESSION).len(),
+        1,
+        "observation stored"
+    );
+    assert!(
+        capsules_for(&store, SESSION)[0].observation_ids.is_empty(),
+        "stored unattached"
+    );
+
+    daemon.join().await;
+}
+
 /// A blank session id has no key: start opens no capsule and session-end
 /// closes nothing. A padded id keys the capsule by its trimmed form, so its
 /// start and end open and close the same capsule (the daemon trims the open-capsule
@@ -944,7 +1392,9 @@ async fn pre_compact_prints_plain_text_instructions() {
 
 const SEEDED_SUMMARY: &str = "Refactored the parser error path";
 const SEEDED_CONTENT: &str = "cargo test --workspace passes";
-/// 2023-11-14 22:13:20 UTC; the hooks run with `TZ=UTC`.
+/// 2023-11-14 22:13:20 UTC. The daemon renders it in its own local zone, and
+/// the daemon runs in the test process, so [`startup_context`] formats it the
+/// same way rather than assuming UTC (#375).
 const SEEDED_TS: i64 = 1_700_000_000_000;
 
 /// Seed the project with what the compaction context is built from: a closed
@@ -1014,13 +1464,23 @@ async fn session_start_context(daemon: &Daemon, source: &str) -> String {
         .to_string()
 }
 
-/// The daemon's SessionStart block for the seeded project.
-const STARTUP_CONTEXT: &str = "# Prior Context (from Kindling)\n\n\
+/// The daemon's SessionStart block for the seeded project. The timestamp is
+/// formatted with the daemon's own formatter and offset, because the in-process
+/// daemon uses the host's zone, not the hook child's `TZ=UTC`.
+fn startup_context() -> String {
+    let date = kindling_server::inject::format_local_datetime(
+        SEEDED_TS,
+        kindling_server::inject::local_offset_seconds(SEEDED_TS),
+    );
+    format!(
+        "# Prior Context (from Kindling)\n\n\
 The following is prior session context for this project:\n\
 ## Pinned Items\n\
 - **keep this**: cargo test --workspace passes\n\
 ## Recent Activity\n\
-- [11/14/2023, 10:13:20 PM] command: cargo test --workspace passes";
+- [{date}] command: cargo test --workspace passes"
+    )
+}
 
 /// The daemon's pre-compact block for the seeded project: the pins and the
 /// latest summary that SessionStart delivers after compaction or on resume.
@@ -1037,7 +1497,7 @@ async fn session_start_startup_injects_recent_context_only() {
     seed_compaction_context(&daemon).await;
 
     let ctx = session_start_context(&daemon, "startup").await;
-    assert_eq!(ctx, STARTUP_CONTEXT);
+    assert_eq!(ctx, startup_context());
 
     daemon.join().await;
 }
@@ -1054,7 +1514,7 @@ async fn session_start_compact_and_resume_add_latest_summary() {
         let ctx = session_start_context(&daemon, source).await;
         assert_eq!(
             ctx,
-            format!("{STARTUP_CONTEXT}\n\n{COMPACTION_CONTEXT}"),
+            format!("{}\n\n{COMPACTION_CONTEXT}", startup_context()),
             "source {source}"
         );
     }
@@ -1072,7 +1532,7 @@ async fn session_start_other_sources_match_startup() {
     for source in ["clear", "fork", "something-new"] {
         assert_eq!(
             session_start_context(&daemon, source).await,
-            STARTUP_CONTEXT,
+            startup_context(),
             "source {source}"
         );
     }
@@ -1086,7 +1546,7 @@ async fn session_start_other_sources_match_startup() {
     let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
     assert_eq!(
         v["hookSpecificOutput"]["additionalContext"],
-        STARTUP_CONTEXT
+        startup_context()
     );
 
     daemon.join().await;
@@ -1112,7 +1572,8 @@ async fn session_start_wrong_typed_source_still_injects() {
             panic!("source {bad}: no injection ({e}); stdout {stdout:?}, stderr {stderr:?}")
         });
         assert_eq!(
-            v["hookSpecificOutput"]["additionalContext"], STARTUP_CONTEXT,
+            v["hookSpecificOutput"]["additionalContext"],
+            startup_context(),
             "source {bad}"
         );
         assert_eq!(
@@ -1199,7 +1660,7 @@ async fn session_start_compact_keeps_startup_block_when_compaction_block_fails()
     let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
     assert_eq!(
         v["hookSpecificOutput"]["additionalContext"],
-        STARTUP_CONTEXT
+        startup_context()
     );
     assert!(
         stderr.contains("[kindling] SessionStart error: compaction context:"),
