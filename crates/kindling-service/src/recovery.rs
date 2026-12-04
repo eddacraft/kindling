@@ -6,6 +6,11 @@
 //! (or its two halves) to close capsules that have been idle for longer than a
 //! threshold. Idle time is the only criterion: a capsule is never closed
 //! because another session started, so concurrent live sessions are safe.
+//!
+//! Only capsules opened by the Claude Code hooks are eligible (intent
+//! [`kindling_types::CLAUDE_CODE_SESSION_INTENT`]). Editor, SDK and CLI
+//! capsules are held by a client that may come back to them, so recovery never
+//! closes them, however long they are idle.
 
 use kindling_store::StoreError;
 use kindling_types::{Id, ObservationInput, ObservationKind, Timestamp};
@@ -22,7 +27,7 @@ pub const RECOVERY_CLOSE_SOURCE_EVENT: &str = "recovery-close";
 const MS_PER_HOUR: i64 = 3_600_000;
 
 impl KindlingService {
-    /// Close every open `session` capsule idle for longer than `idle_ms` as of
+    /// Close every open hook `session` capsule idle for longer than `idle_ms` as of
     /// `now`, oldest first, at most `limit` per call. Returns the closed ids.
     ///
     /// A capsule's idle time runs from its last activity: the newest of its
@@ -45,7 +50,7 @@ impl KindlingService {
         Ok(closed)
     }
 
-    /// Ids of open `session` capsules idle for longer than `idle_ms` as of `now`,
+    /// Ids of open hook `session` capsules idle for longer than `idle_ms` as of `now`,
     /// oldest activity first, at most `limit`. Read-only.
     pub fn abandoned_session_capsules_at(
         &self,
@@ -62,7 +67,7 @@ impl KindlingService {
             .collect())
     }
 
-    /// Close one capsule if it is still an open `session` capsule idle for
+    /// Close one capsule if it is still an open hook `session` capsule idle for
     /// longer than `idle_ms` as of `now`. Returns whether it was closed.
     ///
     /// In one transaction: re-check the capsule (another writer may have

@@ -374,6 +374,9 @@ async fn session_start_emits_injection_envelope() {
         .expect("capsule should be open");
     assert_eq!(cap.status, CapsuleStatus::Open);
     assert_eq!(cap.intent, "Claude Code session");
+    // Recovery closes only capsules with this intent, so the hook and the
+    // daemon's eligibility rule must use the same constant.
+    assert_eq!(cap.intent, kindling_types::CLAUDE_CODE_SESSION_INTENT);
 
     daemon.join().await;
 }

@@ -438,8 +438,14 @@ mod tests {
             .as_millis() as i64
     }
 
-    /// Seed a session capsule opened 30 h ago whose last observation is 25 h old.
+    /// Seed a hook session capsule opened 30 h ago whose last observation is
+    /// 25 h old.
     fn seed_abandoned(state: &AppState, session: &str) -> String {
+        seed_abandoned_with_intent(state, kindling_types::CLAUDE_CODE_SESSION_INTENT, session)
+    }
+
+    /// As [`seed_abandoned`], with the capsule opened under `intent`.
+    fn seed_abandoned_with_intent(state: &AppState, intent: &str, session: &str) -> String {
         let writer = state.service_for(PROJECT).unwrap();
         let svc = writer.lock().unwrap();
         let scope = ScopeIds {
@@ -451,7 +457,7 @@ mod tests {
             .open_capsule_at(
                 OpenCapsuleOptions {
                     kind: CapsuleType::Session,
-                    intent: "seeded".to_string(),
+                    intent: intent.to_string(),
                     scope_ids: scope.clone(),
                     id: None,
                 },
@@ -538,7 +544,7 @@ mod tests {
             .unwrap()
             .open_capsule(OpenCapsuleOptions {
                 kind: CapsuleType::Session,
-                intent: "live".to_string(),
+                intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
                 scope_ids: ScopeIds {
                     session_id: Some("s-live".to_string()),
                     ..Default::default()
@@ -548,6 +554,7 @@ mod tests {
             .unwrap()
             .id;
         let abandoned = seed_abandoned(&state, "s-gone");
+        let editor = seed_abandoned_with_intent(&state, "VS Code editor session", "s-editor");
 
         let _task = AbortOnDrop(spawn_recovery_task(state.clone(), RECOVERY_PERIOD));
         tokio::time::advance(RECOVERY_PERIOD).await;
@@ -558,5 +565,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(status(&state, &live), CapsuleStatus::Open);
+        assert_eq!(
+            status(&state, &editor),
+            CapsuleStatus::Open,
+            "the hourly pass never closes a non-hook capsule"
+        );
     }
 }

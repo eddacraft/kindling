@@ -31,10 +31,15 @@ pub struct EvidenceSnippet {
 /// callers that have no opinion (matches the TS default parameter).
 pub const DEFAULT_SNIPPET_MAX_CHARS: usize = 200;
 
-/// Open `session` capsules with their last-activity time: the newest of
-/// `opened_at`, the newest observation in the capsule's session, and the
-/// newest observation attached to the capsule. Scalar `MAX` returns NULL when
-/// any argument is NULL, so each subquery falls back to `opened_at`.
+/// Open `session` capsules eligible for abandoned-capsule recovery, with their
+/// last-activity time: the newest of `opened_at`, the newest observation in
+/// the capsule's session, and the newest observation attached to the capsule.
+/// Scalar `MAX` returns NULL when any argument is NULL, so each subquery falls
+/// back to `opened_at`.
+///
+/// Only capsules opened by the Claude Code hooks are eligible: `:intent` is
+/// always bound to [`kindling_types::CLAUDE_CODE_SESSION_INTENT`]. Editor, SDK
+/// and CLI capsules have other intents and are never listed.
 const SESSION_CAPSULE_ACTIVITY_SQL: &str = "
     SELECT c.id AS id,
            MAX(
@@ -46,7 +51,7 @@ const SESSION_CAPSULE_ACTIVITY_SQL: &str = "
                        WHERE co.capsule_id = c.id), c.opened_at)
            ) AS last_activity
     FROM capsules c
-    WHERE c.status = 'open' AND c.type = 'session'";
+    WHERE c.status = 'open' AND c.type = 'session' AND c.intent = :intent";
 
 /// SQLite-based kindling store.
 pub struct SqliteKindlingStore {
@@ -624,7 +629,9 @@ impl SqliteKindlingStore {
         .collect()
     }
 
-    /// Open `session` capsules whose last activity is before `cutoff`, oldest
+    /// Open Claude Code hook `session` capsules (intent
+    /// [`kindling_types::CLAUDE_CODE_SESSION_INTENT`]) whose last activity is
+    /// before `cutoff`, oldest
     /// activity first (ties by id), at most `limit` of them. Each entry is the
     /// capsule id and its last-activity time.
     ///
@@ -640,29 +647,42 @@ impl SqliteKindlingStore {
     ) -> StoreResult<Vec<(String, Timestamp)>> {
         let sql = format!(
             "SELECT id, last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL})
-             WHERE last_activity < ?1
+             WHERE last_activity < :cutoff
              ORDER BY last_activity ASC, id ASC
-             LIMIT ?2"
+             LIMIT :limit"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map((cutoff, i64::from(limit)), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Timestamp>(1)?))
-        })?;
+        let rows = stmt.query_map(
+            named_params! {
+                ":intent": kindling_types::CLAUDE_CODE_SESSION_INTENT,
+                ":cutoff": cutoff,
+                ":limit": i64::from(limit),
+            },
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Timestamp>(1)?)),
+        )?;
         rows.map(|row| row.map_err(StoreError::from)).collect()
     }
 
-    /// Last-activity time of an **open `session`** capsule, computed as in
+    /// Last-activity time of an **open hook `session`** capsule, computed as in
     /// [`Self::abandoned_session_capsules`]. `None` when the capsule does not
-    /// exist, is closed, or is not a session capsule.
+    /// exist, is closed, is not a session capsule, or was not opened by the
+    /// Claude Code hooks (so it is not eligible for recovery).
     pub fn open_session_capsule_last_activity(
         &self,
         capsule_id: &str,
     ) -> StoreResult<Option<Timestamp>> {
         let sql =
-            format!("SELECT last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL}) WHERE id = ?1");
+            format!("SELECT last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL}) WHERE id = :id");
         Ok(self
             .conn
-            .query_row(&sql, [capsule_id], |row| row.get(0))
+            .query_row(
+                &sql,
+                named_params! {
+                    ":intent": kindling_types::CLAUDE_CODE_SESSION_INTENT,
+                    ":id": capsule_id,
+                },
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
@@ -1550,7 +1570,7 @@ mod tests {
         Capsule {
             id: id.to_string(),
             kind: CapsuleType::Session,
-            intent: "work".to_string(),
+            intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
             status: CapsuleStatus::Open,
             opened_at,
             closed_at: None,
@@ -1583,11 +1603,18 @@ mod tests {
         let store = SqliteKindlingStore::open_in_memory().unwrap();
         let sql = format!(
             "EXPLAIN QUERY PLAN SELECT id, last_activity FROM ({SESSION_CAPSULE_ACTIVITY_SQL})
-             WHERE last_activity < ?1 ORDER BY last_activity ASC, id ASC LIMIT ?2"
+             WHERE last_activity < :cutoff ORDER BY last_activity ASC, id ASC LIMIT :limit"
         );
         let mut stmt = store.connection().prepare(&sql).unwrap();
         let plan: Vec<String> = stmt
-            .query_map((0_i64, 500_i64), |row| row.get::<_, String>(3))
+            .query_map(
+                named_params! {
+                    ":intent": kindling_types::CLAUDE_CODE_SESSION_INTENT,
+                    ":cutoff": 0_i64,
+                    ":limit": 500_i64,
+                },
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -1660,6 +1687,27 @@ mod tests {
         assert_eq!(
             store.open_session_capsule_last_activity("bare").unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn abandoned_session_capsules_are_only_hook_sessions() {
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        store
+            .create_capsule(&session_capsule("hook", Some("s1"), 100))
+            .unwrap();
+        let mut editor = session_capsule("editor", Some("s2"), 100);
+        editor.intent = "VS Code editor session".to_string();
+        store.create_capsule(&editor).unwrap();
+
+        assert_eq!(
+            store.abandoned_session_capsules(500, 10).unwrap(),
+            vec![("hook".to_string(), 100)]
+        );
+        assert_eq!(
+            store.open_session_capsule_last_activity("editor").unwrap(),
+            None,
+            "the per-capsule re-check uses the same eligibility"
         );
     }
 }

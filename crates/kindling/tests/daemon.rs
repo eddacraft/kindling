@@ -241,7 +241,7 @@ fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) 
         svc.open_capsule_at(
             OpenCapsuleOptions {
                 kind: CapsuleType::Session,
-                intent: "idle".to_string(),
+                intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
                 scope_ids: scope.clone(),
                 id: Some("cap-idle".to_string()),
             },

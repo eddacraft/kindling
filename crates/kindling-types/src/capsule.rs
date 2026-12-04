@@ -56,6 +56,15 @@ pub struct Capsule {
     pub summary_id: Option<Id>,
 }
 
+/// The `intent` the Claude Code hooks open their `session` capsules with.
+///
+/// It is also the daemon's marker for abandoned-capsule recovery: only an open
+/// `session` capsule with exactly this intent may be closed for being idle.
+/// Capsules opened by editors, SDK adapters or the CLI carry other intents and
+/// are never closed by recovery. Changing this value would stop recovery from
+/// recognising capsules opened by older hooks.
+pub const CLAUDE_CODE_SESSION_INTENT: &str = "Claude Code session";
+
 /// Input for creating a new capsule. Optional fields are auto-generated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(TS), ts(export, export_to = "../bindings/"))]

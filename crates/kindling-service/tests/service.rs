@@ -1460,11 +1460,29 @@ const HOUR: i64 = 3_600_000;
 const NOW: i64 = 1_800_000_000_000;
 const DAY: i64 = 24 * HOUR;
 
+/// Open a capsule the way the Claude Code hook does (its session intent), the
+/// only kind recovery may close.
 fn open_at(svc: &KindlingService, kind: CapsuleType, scope: ScopeIds, opened_at: i64) -> String {
+    open_with_intent_at(
+        svc,
+        kind,
+        kindling_types::CLAUDE_CODE_SESSION_INTENT,
+        scope,
+        opened_at,
+    )
+}
+
+fn open_with_intent_at(
+    svc: &KindlingService,
+    kind: CapsuleType,
+    intent: &str,
+    scope: ScopeIds,
+    opened_at: i64,
+) -> String {
     svc.open_capsule_at(
         OpenCapsuleOptions {
             kind,
-            intent: "work".to_string(),
+            intent: intent.to_string(),
             scope_ids: scope,
             id: None,
         },
@@ -1682,6 +1700,60 @@ fn recovery_skips_non_session_and_closed_capsules_but_closes_legacy_ids() {
     assert_eq!(done_capsule.closed_at, Some(NOW - 47 * HOUR));
     assert!(done_capsule.observation_ids.is_empty());
     assert_eq!(status_of(&svc, &legacy), CapsuleStatus::Closed);
+}
+
+#[test]
+fn recovery_never_closes_capsules_opened_by_editors_sdks_or_the_cli() {
+    let svc = service();
+    // Each of these is idle for 30 days. Only the hook's intent is eligible.
+    let others: Vec<String> = [
+        "VS Code editor session",
+        "OpenCode session",
+        "fix the parser",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, intent)| {
+        open_with_intent_at(
+            &svc,
+            CapsuleType::Session,
+            intent,
+            session_scope(&format!("s-other-{i}")),
+            NOW - 30 * DAY,
+        )
+    })
+    .collect();
+    // Near misses of the hook intent are not the hook intent.
+    let near = open_with_intent_at(
+        &svc,
+        CapsuleType::Session,
+        "claude code session",
+        session_scope("s-near"),
+        NOW - 30 * DAY,
+    );
+    let hook = open_at(
+        &svc,
+        CapsuleType::Session,
+        session_scope("s-hook"),
+        NOW - 30 * DAY,
+    );
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![hook]);
+    for id in others.iter().chain(std::iter::once(&near)) {
+        assert_eq!(status_of(&svc, id), CapsuleStatus::Open, "capsule {id}");
+    }
+    assert!(svc
+        .abandoned_session_capsules_at(NOW, DAY, 500)
+        .expect("list")
+        .is_empty());
+    for id in &others {
+        assert!(!svc
+            .recover_abandoned_capsule_at(id, NOW, DAY)
+            .expect("recover one"));
+    }
 }
 
 #[test]

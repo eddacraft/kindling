@@ -26,15 +26,32 @@ fn session(id: &str) -> ScopeIds {
     }
 }
 
-/// Open a session capsule at `opened_ago` and log one observation at
+/// Open a hook session capsule at `opened_ago` and log one observation at
 /// `last_seen_ago` (both in hours before now), directly in the project DB.
 fn seed(svc: &KindlingService, scope: ScopeIds, opened_ago: i64, last_seen_ago: i64) -> String {
+    seed_with_intent(
+        svc,
+        kindling_types::CLAUDE_CODE_SESSION_INTENT,
+        scope,
+        opened_ago,
+        last_seen_ago,
+    )
+}
+
+/// As [`seed`], with the capsule opened under `intent`.
+fn seed_with_intent(
+    svc: &KindlingService,
+    intent: &str,
+    scope: ScopeIds,
+    opened_ago: i64,
+    last_seen_ago: i64,
+) -> String {
     let now = wall_now();
     let capsule = svc
         .open_capsule_at(
             OpenCapsuleOptions {
                 kind: CapsuleType::Session,
-                intent: "seeded".to_string(),
+                intent: intent.to_string(),
                 scope_ids: scope.clone(),
                 id: None,
             },
@@ -63,11 +80,18 @@ fn seed(svc: &KindlingService, scope: ScopeIds, opened_ago: i64, last_seen_ago: 
 async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
     let daemon = TestDaemon::start().await;
     let db_path = kindling_store::project_db_path(&daemon.kindling_home, PROJECT);
-    let (abandoned, live) = {
+    let (abandoned, live, not_hook) = {
         let svc = KindlingService::open(&db_path).unwrap();
         (
             seed(&svc, session("s-crashed"), 30, 25),
             seed(&svc, session("s-live"), 30, 0),
+            // Editor, SDK and CLI capsules idle for 30 days are never closed.
+            [
+                ("VS Code editor session", "s-vscode"),
+                ("OpenCode session", "s-opencode"),
+                ("refactor the parser", "s-cli"),
+            ]
+            .map(|(intent, sid)| seed_with_intent(&svc, intent, session(sid), 720, 720)),
         )
     };
 
@@ -109,6 +133,10 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
         svc.get_capsule(&live).unwrap().unwrap().status,
         CapsuleStatus::Open
     );
+    for id in &not_hook {
+        let capsule = svc.get_capsule(id).unwrap().unwrap();
+        assert_eq!(capsule.status, CapsuleStatus::Open, "{}", capsule.intent);
+    }
 
     // SessionStart recent activity leaves the recovery note out.
     let resp = c
