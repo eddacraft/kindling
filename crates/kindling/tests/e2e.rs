@@ -1392,7 +1392,9 @@ async fn pre_compact_prints_plain_text_instructions() {
 
 const SEEDED_SUMMARY: &str = "Refactored the parser error path";
 const SEEDED_CONTENT: &str = "cargo test --workspace passes";
-/// 2023-11-14 22:13:20 UTC; the hooks run with `TZ=UTC`.
+/// 2023-11-14 22:13:20 UTC. The daemon renders it in its own local zone, and
+/// the daemon runs in the test process, so [`startup_context`] formats it the
+/// same way rather than assuming UTC (#375).
 const SEEDED_TS: i64 = 1_700_000_000_000;
 
 /// Seed the project with what the compaction context is built from: a closed
@@ -1462,13 +1464,23 @@ async fn session_start_context(daemon: &Daemon, source: &str) -> String {
         .to_string()
 }
 
-/// The daemon's SessionStart block for the seeded project.
-const STARTUP_CONTEXT: &str = "# Prior Context (from Kindling)\n\n\
+/// The daemon's SessionStart block for the seeded project. The timestamp is
+/// formatted with the daemon's own formatter and offset, because the in-process
+/// daemon uses the host's zone, not the hook child's `TZ=UTC`.
+fn startup_context() -> String {
+    let date = kindling_server::inject::format_local_datetime(
+        SEEDED_TS,
+        kindling_server::inject::local_offset_seconds(SEEDED_TS),
+    );
+    format!(
+        "# Prior Context (from Kindling)\n\n\
 The following is prior session context for this project:\n\
 ## Pinned Items\n\
 - **keep this**: cargo test --workspace passes\n\
 ## Recent Activity\n\
-- [11/14/2023, 10:13:20 PM] command: cargo test --workspace passes";
+- [{date}] command: cargo test --workspace passes"
+    )
+}
 
 /// The daemon's pre-compact block for the seeded project: the pins and the
 /// latest summary that SessionStart delivers after compaction or on resume.
@@ -1485,7 +1497,7 @@ async fn session_start_startup_injects_recent_context_only() {
     seed_compaction_context(&daemon).await;
 
     let ctx = session_start_context(&daemon, "startup").await;
-    assert_eq!(ctx, STARTUP_CONTEXT);
+    assert_eq!(ctx, startup_context());
 
     daemon.join().await;
 }
@@ -1502,7 +1514,7 @@ async fn session_start_compact_and_resume_add_latest_summary() {
         let ctx = session_start_context(&daemon, source).await;
         assert_eq!(
             ctx,
-            format!("{STARTUP_CONTEXT}\n\n{COMPACTION_CONTEXT}"),
+            format!("{}\n\n{COMPACTION_CONTEXT}", startup_context()),
             "source {source}"
         );
     }
@@ -1520,7 +1532,7 @@ async fn session_start_other_sources_match_startup() {
     for source in ["clear", "fork", "something-new"] {
         assert_eq!(
             session_start_context(&daemon, source).await,
-            STARTUP_CONTEXT,
+            startup_context(),
             "source {source}"
         );
     }
@@ -1534,7 +1546,7 @@ async fn session_start_other_sources_match_startup() {
     let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
     assert_eq!(
         v["hookSpecificOutput"]["additionalContext"],
-        STARTUP_CONTEXT
+        startup_context()
     );
 
     daemon.join().await;
@@ -1560,7 +1572,8 @@ async fn session_start_wrong_typed_source_still_injects() {
             panic!("source {bad}: no injection ({e}); stdout {stdout:?}, stderr {stderr:?}")
         });
         assert_eq!(
-            v["hookSpecificOutput"]["additionalContext"], STARTUP_CONTEXT,
+            v["hookSpecificOutput"]["additionalContext"],
+            startup_context(),
             "source {bad}"
         );
         assert_eq!(
@@ -1647,7 +1660,7 @@ async fn session_start_compact_keeps_startup_block_when_compaction_block_fails()
     let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
     assert_eq!(
         v["hookSpecificOutput"]["additionalContext"],
-        STARTUP_CONTEXT
+        startup_context()
     );
     assert!(
         stderr.contains("[kindling] SessionStart error: compaction context:"),
