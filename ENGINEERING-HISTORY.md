@@ -403,6 +403,22 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **VS Code Search Memory renders all three retrieval tiers (#363).**
+  The `kindling.search` command rendered `result.candidates` inline in
+  `extension.ts` and never read `pins` or `currentSummary`. Once #351 filled
+  the current-summary tier from closed capsules, a repo-scoped search moved the
+  latest summary out of the candidates (the contract excludes it before
+  scoring), so the extension hid it and could print "No results found." for a
+  non-empty result. Rendering moved to a pure `formatSearchResult` in
+  `packages/kindling-adapter-vscode/src/search-format.ts` (no `vscode`
+  import, so it is unit-tested under vitest). It prints `Pins (N):` with
+  `[PIN] id (kind|summary)`, a preview and `Note: <reason>` when the reason is
+  non-empty; `Current summary:` with id and confidence; then `Candidates:` with
+  the unchanged `[id] (NN%)` entries. All tiers share one 200-character
+  preview rule. `currentSummary` is treated as absent when it is `undefined`
+  or `null`. The `Found:` line is relabelled `N candidates`, since
+  `provenance.totalCandidates` excludes pins and the current summary. The
+  retrieve request (repo-only scope, `maxCandidates` 10) is unchanged.
 - **VS Code extension closes capsules without a placeholder summary (#364).**
   `deactivate()` called `WorkspaceCapture.closeAll` with
   `summaryContent: 'VS Code editor session ended.'` and

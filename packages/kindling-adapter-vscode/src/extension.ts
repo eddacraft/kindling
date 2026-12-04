@@ -10,6 +10,7 @@ import * as vscode from 'vscode';
 
 import { Kindling } from '@eddacraft/kindling';
 
+import { formatSearchResult } from './search-format.js';
 import { WorkspaceCapture, resolveWorkspaceRoot } from './workspace.js';
 
 const OUTPUT_CHANNEL_NAME = 'Kindling';
@@ -85,27 +86,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       try {
         const result = await capture.search(query, repoId);
 
-        const lines: string[] = [
-          `Query: "${result.provenance.query}"`,
-          `Found: ${result.provenance.totalCandidates} (showing ${result.provenance.returnedCandidates})`,
-          '',
-        ];
-
-        for (const candidate of result.candidates) {
-          const preview =
-            candidate.entity.content.length > 200
-              ? `${candidate.entity.content.slice(0, 200)}...`
-              : candidate.entity.content;
-          lines.push(`[${candidate.entity.id}] (${(candidate.score * 100).toFixed(0)}%)`);
-          lines.push(preview);
-          lines.push('');
-        }
-
-        if (result.candidates.length === 0) {
-          lines.push('No results found.');
-        }
-
-        log(lines.join('\n'));
+        log(formatSearchResult(result));
         outputChannel?.show(true);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
