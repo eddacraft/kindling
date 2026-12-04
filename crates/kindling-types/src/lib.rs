@@ -24,7 +24,7 @@ pub use capability::{
     build_capability, kind_registry, supported_kind_names, Capability, CapabilityFeature,
     KindRegistryEntry, OBSERVATION_REQUIRED_FIELDS,
 };
-pub use capsule::{Capsule, CapsuleInput, CapsuleStatus, CapsuleType};
+pub use capsule::{Capsule, CapsuleInput, CapsuleStatus, CapsuleType, CLAUDE_CODE_SESSION_INTENT};
 pub use common::{Id, ScopeIds, Timestamp, ValidationError};
 pub use generic_event::{
     validate_event_key, validate_generic_event_envelope, validate_generic_event_scope_ids,

@@ -7,6 +7,9 @@
 //!    socket under a temp `HOME`, `kindling-cli --via-daemon log …` routes the
 //!    append through the client to the daemon, and the row lands in the
 //!    per-project DB the daemon owns.
+//! 3. `abandoned_capsule_threshold_*` — `KINDLING_ABANDONED_CAPSULE_HOURS`
+//!    sets how long a session capsule may idle before the daemon closes it in
+//!    the background after first opening the project.
 
 mod support;
 
@@ -208,6 +211,195 @@ fn via_daemon_with_db_is_rejected() {
             "error for {args:?} should mention both --db and --via-daemon, got: {err}"
         );
     }
+}
+
+/// Start `kindling serve` with `KINDLING_ABANDONED_CAPSULE_HOURS` set to
+/// `hours` (or removed), seed a hook session capsule idle for 2 h before the
+/// first request, and return its status as seen through the daemon once the
+/// background first pass has run, plus the daemon's stderr.
+///
+/// A sentinel capsule idle for 30 h (past any threshold used here) is seeded
+/// too. Its close shows the first pass has listed its candidates. The pass
+/// works oldest first, so the sentinel closes *before* the 2 h capsule: when
+/// `expect_idle_closed` is set, the helper keeps polling until the 2 h capsule
+/// itself is closed. Otherwise the 2 h capsule was below the threshold when
+/// the pass listed candidates, so it can never be closed by that pass, and one
+/// read after the sentinel closes is final.
+fn capsule_after_first_request(
+    hours: Option<&str>,
+    expect_idle_closed: bool,
+) -> (Option<String>, String) {
+    use kindling_service::{AppendObservationOptions, KindlingService, OpenCapsuleOptions};
+    use kindling_types::{CapsuleType, ObservationInput, ObservationKind, ScopeIds};
+
+    const PROJECT: &str = "/tmp/kindling-test/abandoned-threshold";
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("k.sock");
+
+    // Seed the project DB before the daemon opens it.
+    let db_path = kindling_store::project_db_path(home.path(), PROJECT);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let two_hours_ago = now - 2 * 3_600_000;
+    let scope = ScopeIds {
+        session_id: Some("s-idle".to_string()),
+        ..Default::default()
+    };
+    {
+        let svc = KindlingService::open(&db_path).unwrap();
+        svc.open_capsule_at(
+            OpenCapsuleOptions {
+                kind: CapsuleType::Session,
+                intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
+                scope_ids: scope.clone(),
+                id: Some("cap-idle".to_string()),
+            },
+            two_hours_ago,
+        )
+        .unwrap();
+        svc.append_observation_at(
+            ObservationInput {
+                id: None,
+                kind: ObservationKind::Message,
+                content: "last activity".to_string(),
+                provenance: None,
+                ts: Some(two_hours_ago),
+                scope_ids: scope,
+                redacted: None,
+            },
+            AppendObservationOptions::default(),
+            two_hours_ago,
+        )
+        .unwrap();
+        svc.open_capsule_at(
+            OpenCapsuleOptions {
+                kind: CapsuleType::Session,
+                intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
+                scope_ids: ScopeIds {
+                    session_id: Some("s-sentinel".to_string()),
+                    ..Default::default()
+                },
+                id: Some("cap-sentinel".to_string()),
+            },
+            now - 30 * 3_600_000,
+        )
+        .unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_kindling");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "serve",
+        "--socket",
+        socket.to_string_lossy().as_ref(),
+        "--kindling-home",
+        home.path().to_string_lossy().as_ref(),
+        "--idle-timeout",
+        "30",
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
+    match hours {
+        Some(value) => cmd.env("KINDLING_ABANDONED_CAPSULE_HOURS", value),
+        None => cmd.env_remove("KINDLING_ABANDONED_CAPSULE_HOURS"),
+    };
+    let mut child = ChildGuard::new(cmd.spawn().expect("spawn serve"));
+    for _ in 0..400 {
+        if socket.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(socket.exists(), "daemon never bound the socket");
+
+    let config = kindling_client::ClientConfig {
+        socket_path: socket.clone(),
+        port_path: home.path().join("unused.port"),
+        project_root: PROJECT.to_string(),
+        expected_schema_version: kindling_store::wire_version(),
+        connect_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(10),
+        spawn: kindling_client::Spawner::custom(|| {
+            panic!("spawner must not be called when the daemon is running")
+        }),
+        transport: kindling_client::Transport::default(),
+        spawn_log_path: None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = kindling_client::Client::with_config(config);
+    let open = runtime.block_on(async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while client
+            .get_open_capsule("s-sentinel")
+            .await
+            .expect("get sentinel capsule")
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first recovery pass never ran"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        loop {
+            let open = client
+                .get_open_capsule("s-idle")
+                .await
+                .expect("get open capsule");
+            if open.is_none() || !expect_idle_closed {
+                break open;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the 2 h capsule was never closed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let child = child.as_mut();
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut err = String::new();
+    use std::io::Read as _;
+    child
+        .stderr
+        .take()
+        .expect("piped stderr")
+        .read_to_string(&mut err)
+        .unwrap();
+    (open.map(|c| c.id), err)
+}
+
+#[test]
+fn abandoned_capsule_threshold_env_closes_capsule_idle_past_it() {
+    let (open, _) = capsule_after_first_request(Some("1"), true);
+    assert_eq!(open, None, "a capsule idle 2 h is past a 1 h threshold");
+}
+
+#[test]
+fn abandoned_capsule_threshold_defaults_to_24_hours() {
+    let (open, _) = capsule_after_first_request(None, false);
+    assert_eq!(open.as_deref(), Some("cap-idle"));
+}
+
+#[test]
+fn abandoned_capsule_threshold_invalid_value_warns_and_uses_default() {
+    let (open, err) = capsule_after_first_request(Some("soon"), false);
+    assert_eq!(open.as_deref(), Some("cap-idle"));
+    let warnings: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("KINDLING_ABANDONED_CAPSULE_HOURS"))
+        .collect();
+    assert_eq!(
+        warnings,
+        vec!["[kindling] invalid KINDLING_ABANDONED_CAPSULE_HOURS=soon, using 24"]
+    );
 }
 
 /// A `Child` that is killed and reaped on drop if it is still running, so an

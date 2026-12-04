@@ -176,6 +176,89 @@ at each release; older distribution approaches may now be superseded.
     window fallback above: those sessions held most of the repo's last 30
     days, so the search ranks exactly. `provenance` does not echo the list;
     a list past SQLite's parameter limit fails the request.
+- **Daemon recovery of abandoned session capsules (#358).** Nothing closed a
+  Claude Code session capsule whose session ended without `SessionEnd`. The
+  daemon now closes an open hook `session` capsule once its last activity is older
+  than the threshold (24 h, or `KINDLING_ABANDONED_CAPSULE_HOURS` in whole
+  hours; an invalid value logs one stderr line and uses 24). Last activity is
+  the newest of `opened_at`, the newest observation with the capsule's
+  `session_id` (one seek on `idx_obs_session_ts`) and the newest observation
+  attached to the capsule (a seek on the `capsule_observations` primary key),
+  so capsules without a session id are covered too. Idle time is the only
+  rule; a new session never closes another. No schema change.
+  - **Eligibility:** idle is not abandoned for a capsule a client still holds,
+    so only capsules opened by the Claude Code hooks are eligible. The
+    `capsules` table has no origin column, but the hook has always opened its
+    capsules with the intent `Claude Code session`, and the adapters use other
+    intents (`VS Code editor session`, `OpenCode session`; the CLI and SDK
+    callers pass their own). The intent is now one public constant,
+    `kindling_types::CLAUDE_CODE_SESSION_INTENT` (the one crate both the hook
+    and the store depend on), and the eligibility SQL binds it as
+    `c.intent = :intent` in both the candidate listing and the per-capsule
+    re-check. Legacy `session-<ms>` ids came from the hook's pre-#350 fallback
+    with the same intent, so they are closed too. A capsule with any other
+    intent stays open, as before. Closing SDK-held capsules waits until the
+    adapters handle expiry and reopening. The intent is reserved: a capsule
+    any other caller opens with it (`kindling capsule open --intent`) is
+    eligible.
+  - **After recovery:** capture hooks never open a capsule, so a session that
+    carries on stores its observations unattached (scoped by `session_id`,
+    searchable) until the next SessionStart (resume or compaction) opens a new
+    capsule. An append racing the close can be attached to the just-closed
+    capsule after the recovery note; it is kept.
+  - **Store:** `abandoned_session_capsules(cutoff, limit)`,
+    `open_session_capsule_last_activity(id)` and
+    `recent_observations_for_context(scope, limit)` (additive;
+    `query_observations` is unchanged).
+  - **Service** (`kindling-service/src/recovery.rs`):
+    `recover_abandoned_capsules_at`, and its halves
+    `abandoned_session_capsules_at` and `recover_abandoned_capsule_at`. Each
+    capsule is closed in its own transaction that re-checks it is still open
+    and idle, appends a `message` observation scoped like the capsule with
+    provenance `{"sourceEvent":"recovery-close","evidence":"inferred",
+    "lastActivityAt":…,"idleThresholdHours":…}`, attaches it, and closes the
+    capsule at the recovery time with no summary. A pass with nothing to close
+    writes nothing. `RECOVERY_CLOSE_SOURCE_EVENT` is exported, and
+    `session_start_context` skips observations carrying it.
+  - **Daemon:** opening a project starts one pass with `spawn_blocking` after
+    the registry lock is released; the opening request does not wait for it
+    (the hook's 3 s request and 500 ms capsule-lookup timeouts would otherwise
+    fail on a backlog). `serve` also spawns a task that runs a pass over every
+    open project each `RECOVERY_PERIOD` (1 h). Both run on the blocking pool
+    without a `RequestGuard`, so they never touch the idle-shutdown clock: with
+    the default 30-minute idle timeout the first-open pass does most of the
+    work, and a daemon with a longer timeout still shuts down. Aborting a tokio
+    task does not stop a closure already on the blocking pool, so `AppState`
+    carries an `Arc<AtomicBool>` cancel flag that `serve` sets on return; both
+    passes check it before each capsule. A pass lists candidates on a pooled
+    reader (safe because each close re-checks in its own write transaction),
+    closes at most 500 capsules, oldest first, and takes the writer lock per
+    capsule, pausing 1 ms after each release (`RECOVERY_CAPSULE_PAUSE`)
+    because `std::sync::Mutex` is not fair and a yield does not hand a futex
+    mutex to a waiter, so hook writes interleave with it. With 500 abandoned capsules the
+    first request returns in a few milliseconds in the test suite. The threshold is read from the
+    environment into a private `AppState` field because `ServerConfig` is not
+    `#[non_exhaustive]`. `kindling-runtime`'s in-process daemon gets the same
+    behaviour; embedded CLI paths do not sweep.
+  - The recovery note is an FTS-indexed `message`, so a search for words in it
+    can match it. That is intended: it explains the close.
+  - **Operations notes** (Council assurance, 2026-12-04). The idle threshold
+    is exclusive in both the listing and the re-check: activity exactly at the
+    threshold keeps a capsule open (service tests pin both comparisons). The
+    candidate listing scans the open hook capsules and computes their activity
+    with correlated subqueries; a probe with 2,000 open capsules of 300
+    attached observations each (320 MB) took about 0.7 s warm. It runs on a
+    pooled reader, so it blocks no append, but it holds one of the project's
+    four readers meanwhile and the cancel flag is not checked during it. On
+    shutdown `serve` sets the cancel flag and returns without awaiting the
+    blocking pass, after releasing the PID lock and socket. The pass can
+    therefore outlive `serve` by at most the rest of one listing or one
+    capsule transaction, and a newly auto-spawned daemon can briefly open the
+    same database meanwhile; SQLite's busy timeout serialises the two writers.
+    With the default 30-minute idle timeout the hourly pass seldom fires, so a
+    backlog above 500 drains about 500 capsules per daemon start. An
+    auto-spawned daemon discards stderr, so a pass leaves no log beyond its
+    recovery notes.
 
 ### Changed
 

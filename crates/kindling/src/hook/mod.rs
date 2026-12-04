@@ -254,9 +254,9 @@ const PRE_COMPACT_INSTRUCTIONS: &str = "Kindling memory: in the summary, keep th
 current task, its progress and next steps, and any decisions or constraints the user \
 stated. You need not restate Kindling's pinned items or session summary: Kindling \
 adds them back to the context after compaction.";
-/// Default intent for the session capsule. Mirrors the adapter's
-/// `defaultIntent`.
-const SESSION_INTENT: &str = "Claude Code session";
+/// Intent for the session capsule. Shared with the daemon: abandoned-capsule
+/// recovery closes only `session` capsules with this intent.
+const SESSION_INTENT: &str = kindling_types::CLAUDE_CODE_SESSION_INTENT;
 /// Default recent-observation cap when `KINDLING_MAX_CONTEXT` is unset.
 const DEFAULT_MAX_CONTEXT: u32 = 10;
 

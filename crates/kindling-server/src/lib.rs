@@ -44,6 +44,19 @@
 //! idle. The daemon shuts down after [`ServerConfig::idle_timeout`] of no
 //! in-flight and no recent requests, then removes the socket and PID file and
 //! releases the lock. The lock file itself is never deleted.
+//!
+//! # Abandoned session capsules
+//!
+//! A Claude Code hook `session` capsule (intent
+//! [`kindling_types::CLAUDE_CODE_SESSION_INTENT`]) left open by a session that
+//! ended without a `SessionEnd` hook is closed once it has been idle for longer
+//! than 24 hours (`KINDLING_ABANDONED_CAPSULE_HOURS` overrides it). Editor,
+//! SDK and CLI capsules are never closed by recovery. A pass starts in the
+//! background when the daemon first opens a project's database (the request
+//! that opened it does not wait), and then every [`RECOVERY_PERIOD`] for each
+//! open project. Passes are not request activity, so they never keep an idle
+//! daemon alive, and they stop at the next capsule once [`serve`] returns.
+//! Each close appends a `recovery-close` note to the capsule first.
 
 mod config;
 mod dto;
@@ -69,6 +82,42 @@ use axum::Router;
 /// Side-channel file holding the per-daemon TCP auth secret. Lives next to the
 /// port file ([`ServerConfig::port_path`]); written owner-only on the TCP path.
 const TOKEN_FILE: &str = "kindling.token";
+
+/// How often a running daemon re-checks its open projects for abandoned
+/// `session` capsules (besides the check when a project is first opened).
+pub const RECOVERY_PERIOD: Duration = Duration::from_secs(3600);
+
+/// Spawn the periodic abandoned-capsule recovery task. The first pass runs one
+/// `period` after the call (opening a project already ran one). Passes do not
+/// touch the activity tracker.
+fn spawn_recovery_task(state: AppState, period: Duration) -> tokio::task::JoinHandle<()> {
+    // Built before spawning so the schedule starts at the call, not at the
+    // task's first poll.
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::spawn(async move {
+        loop {
+            ticker.tick().await;
+            state.recover_all_projects().await;
+        }
+    })
+}
+
+/// Stops abandoned-capsule recovery when dropped, so background work ends
+/// with [`serve`] on every exit path: it cancels the state's recovery (a pass
+/// already running on the blocking pool stops before its next capsule) and
+/// aborts the hourly task.
+struct StopRecoveryOnDrop {
+    state: AppState,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StopRecoveryOnDrop {
+    fn drop(&mut self) {
+        self.state.cancel_recovery();
+        self.task.abort();
+    }
+}
 
 /// Generate a 256-bit per-daemon secret, hex-encoded (64 chars). Used to
 /// authenticate non-health requests over the loopback-TCP transport, which —
@@ -193,8 +242,13 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
 /// Resolves `Ok(())` on a clean idle shutdown, so callers (and tests) can wrap
 /// it in a `tokio::time::timeout`.
 pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
-    let _pid_guard = acquire_pid_lock(&config.pid_path)?;
     let state = AppState::new(config.kindling_home.clone());
+    serve_with_state(config, state).await
+}
+
+/// [`serve`] over a prepared [`AppState`] (tests install hooks on it).
+async fn serve_with_state(config: ServerConfig, state: AppState) -> Result<(), ServerError> {
+    let _pid_guard = acquire_pid_lock(&config.pid_path)?;
 
     // The loopback-TCP transport has no per-user boundary (any local process can
     // connect to 127.0.0.1:<port>), so it requires a per-daemon bearer secret;
@@ -205,6 +259,10 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         Transport::Uds => None,
     };
     let app = build_router(state.clone(), tcp_secret.clone());
+    let _recovery = StopRecoveryOnDrop {
+        state: state.clone(),
+        task: spawn_recovery_task(state.clone(), RECOVERY_PERIOD),
+    };
 
     match config.transport {
         #[cfg(unix)]
@@ -379,4 +437,485 @@ fn remove_unix_socket(path: &std::path::Path, bound: Option<BoundSocket>) -> std
         Some(_) | None => return Ok(()),
     }
     remove_path_if_exists(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kindling_service::{AppendObservationOptions, OpenCapsuleOptions};
+    use kindling_types::{CapsuleStatus, CapsuleType, ObservationInput, ObservationKind, ScopeIds};
+
+    const HOUR_MS: i64 = 3_600_000;
+    const PROJECT: &str = "/tmp/kindling-test/recovery-periodic";
+
+    fn wall_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    }
+
+    /// Seed a hook session capsule opened 30 h ago whose last observation is
+    /// 25 h old.
+    fn seed_abandoned(state: &AppState, session: &str) -> String {
+        seed_abandoned_with_intent(state, kindling_types::CLAUDE_CODE_SESSION_INTENT, session)
+    }
+
+    /// As [`seed_abandoned`], with the capsule opened under `intent`.
+    fn seed_abandoned_with_intent(state: &AppState, intent: &str, session: &str) -> String {
+        let writer = state.service_for(PROJECT).unwrap();
+        let svc = writer.lock().unwrap();
+        seed_into(&svc, intent, session)
+    }
+
+    /// Seed `count` abandoned hook capsules straight into the project database
+    /// under `home`, before any daemon opens it. Returns their ids.
+    fn seed_before_open(home: &std::path::Path, count: usize) -> Vec<String> {
+        let svc = kindling_service::KindlingService::open(&kindling_store::project_db_path(
+            home, PROJECT,
+        ))
+        .unwrap();
+        (0..count)
+            .map(|i| {
+                seed_into(
+                    &svc,
+                    kindling_types::CLAUDE_CODE_SESSION_INTENT,
+                    &format!("s-{i}"),
+                )
+            })
+            .collect()
+    }
+
+    /// A capsule opened 30 h ago whose last observation is 25 h old.
+    fn seed_into(svc: &kindling_service::KindlingService, intent: &str, session: &str) -> String {
+        let scope = ScopeIds {
+            session_id: Some(session.to_string()),
+            ..Default::default()
+        };
+        let now = wall_now();
+        let capsule = svc
+            .open_capsule_at(
+                OpenCapsuleOptions {
+                    kind: CapsuleType::Session,
+                    intent: intent.to_string(),
+                    scope_ids: scope.clone(),
+                    id: None,
+                },
+                now - 30 * HOUR_MS,
+            )
+            .unwrap();
+        svc.append_observation_at(
+            ObservationInput {
+                id: None,
+                kind: ObservationKind::Message,
+                content: "last words".to_string(),
+                provenance: None,
+                ts: Some(now - 25 * HOUR_MS),
+                scope_ids: scope,
+                redacted: None,
+            },
+            AppendObservationOptions::default(),
+            now - 25 * HOUR_MS,
+        )
+        .unwrap();
+        capsule.id
+    }
+
+    fn status(state: &AppState, capsule_id: &str) -> CapsuleStatus {
+        let writer = state.service_for(PROJECT).unwrap();
+        let svc = writer.lock().unwrap();
+        svc.get_capsule(capsule_id).unwrap().unwrap().status
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_pass_closes_capsules_abandoned_after_first_open() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf())
+            .with_abandoned_after(Duration::from_secs(24 * 3600));
+        // First open runs its own pass in the background on an empty project.
+        // Wait for it, then seed, so only the periodic pass can close it.
+        state.service_for(PROJECT).unwrap();
+        state.first_pass_finished(PROJECT).await;
+        let capsule = seed_abandoned(&state, "s-after-open");
+        assert_eq!(status(&state, &capsule), CapsuleStatus::Open);
+
+        // A real request guard would stamp last-activity with a nonzero time.
+        std::thread::sleep(Duration::from_millis(5));
+        let activity = Arc::clone(state.activity());
+        let last_active_before = activity.last_active_ms();
+
+        let task = StopRecoveryOnDrop {
+            state: state.clone(),
+            task: spawn_recovery_task(state.clone(), RECOVERY_PERIOD),
+        };
+
+        tokio::time::advance(RECOVERY_PERIOD - Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            status(&state, &capsule),
+            CapsuleStatus::Open,
+            "no pass before the period elapses"
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while status(&state, &capsule) == CapsuleStatus::Open {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "periodic pass never closed the abandoned capsule"
+            );
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(task);
+
+        assert_eq!(
+            activity.last_active_ms(),
+            last_active_before,
+            "a background pass must not reset the idle-shutdown clock"
+        );
+        assert_eq!(activity.in_flight(), 0);
+        assert!(activity.is_idle_for(Duration::from_millis(5)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_pass_leaves_active_capsules_open() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf())
+            .with_abandoned_after(Duration::from_secs(24 * 3600));
+        let writer = state.service_for(PROJECT).unwrap();
+        state.first_pass_finished(PROJECT).await;
+        let live = writer
+            .lock()
+            .unwrap()
+            .open_capsule(OpenCapsuleOptions {
+                kind: CapsuleType::Session,
+                intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
+                scope_ids: ScopeIds {
+                    session_id: Some("s-live".to_string()),
+                    ..Default::default()
+                },
+                id: None,
+            })
+            .unwrap()
+            .id;
+        let abandoned = seed_abandoned(&state, "s-gone");
+        let editor = seed_abandoned_with_intent(&state, "VS Code editor session", "s-editor");
+
+        let _task = StopRecoveryOnDrop {
+            state: state.clone(),
+            task: spawn_recovery_task(state.clone(), RECOVERY_PERIOD),
+        };
+        tokio::time::advance(RECOVERY_PERIOD).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while status(&state, &abandoned) == CapsuleStatus::Open {
+            assert!(std::time::Instant::now() < deadline, "pass never ran");
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(status(&state, &live), CapsuleStatus::Open);
+        assert_eq!(
+            status(&state, &editor),
+            CapsuleStatus::Open,
+            "the hourly pass never closes a non-hook capsule"
+        );
+    }
+
+    /// Longest a [`Gate`] holds a pass.
+    const GATE_MAX_HOLD: Duration = Duration::from_secs(10);
+
+    /// Gate for the recovery test hook, which runs before each capsule of a
+    /// pass. The call numbered `hold_at` (0-based, across all passes) blocks
+    /// until [`Gate::release`]; every other call passes straight through.
+    struct Gate {
+        state: std::sync::Mutex<GateState>,
+        changed: std::sync::Condvar,
+    }
+
+    struct GateState {
+        arrived: usize,
+        hold_at: Option<usize>,
+    }
+
+    impl Gate {
+        fn hold_at(call: usize) -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(GateState {
+                    arrived: 0,
+                    hold_at: Some(call),
+                }),
+                changed: std::sync::Condvar::new(),
+            })
+        }
+
+        fn hook(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+            let gate = Arc::clone(self);
+            Arc::new(move || {
+                let mut state = gate.state.lock().unwrap();
+                let me = state.arrived;
+                state.arrived += 1;
+                gate.changed.notify_all();
+                // Held at most `GATE_MAX_HOLD`, so a regression that makes a
+                // request wait for the pass fails the test instead of hanging
+                // it (runtime shutdown waits for blocking threads).
+                let (_state, timeout) = gate
+                    .changed
+                    .wait_timeout_while(state, GATE_MAX_HOLD, |s| s.hold_at == Some(me))
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "recovery gate held call {me} for {GATE_MAX_HOLD:?} without a release: \
+                     the test never released it, or a request waited for the pass"
+                );
+            })
+        }
+
+        /// Block until at least `calls` calls have reached the hook.
+        async fn arrived(self: &Arc<Self>, calls: usize) {
+            let gate = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let state = gate.state.lock().unwrap();
+                let (_state, timeout) = gate
+                    .changed
+                    .wait_timeout_while(state, Duration::from_secs(10), |s| s.arrived < calls)
+                    .unwrap();
+                assert!(!timeout.timed_out(), "the pass never reached call {calls}");
+            })
+            .await
+            .unwrap();
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().hold_at = None;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Statuses of `ids`, read on a fresh connection.
+    fn statuses(home: &std::path::Path, ids: &[String]) -> Vec<CapsuleStatus> {
+        let svc = kindling_service::KindlingService::open(&kindling_store::project_db_path(
+            home, PROJECT,
+        ))
+        .unwrap();
+        ids.iter()
+            .map(|id| svc.get_capsule(id).unwrap().unwrap().status)
+            .collect()
+    }
+
+    fn closed_count(home: &std::path::Path, ids: &[String]) -> usize {
+        statuses(home, ids)
+            .into_iter()
+            .filter(|s| *s == CapsuleStatus::Closed)
+            .count()
+    }
+
+    fn test_config(home: &std::path::Path, idle_timeout: Duration) -> ServerConfig {
+        ServerConfig {
+            socket_path: home.join("k.sock"),
+            kindling_home: home.to_path_buf(),
+            pid_path: home.join("k.pid"),
+            port_path: home.join("k.port"),
+            idle_timeout,
+            transport: Transport::default(),
+        }
+    }
+
+    async fn wait_for_socket(path: &std::path::Path) {
+        for _ in 0..400 {
+            if path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("daemon socket never appeared");
+    }
+
+    /// One HTTP/1 request on its own connection, closed afterwards. Fails the
+    /// test if the response takes longer than `budget`.
+    #[cfg(unix)]
+    async fn request_within(
+        socket: &std::path::Path,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+        budget: Duration,
+    ) -> axum::http::StatusCode {
+        use http_body_util::BodyExt;
+        let send = async {
+            let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            let conn = tokio::spawn(conn);
+            let req = hyper::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "kindling.local")
+                .header("content-type", "application/json")
+                .header(PROJECT_HEADER, PROJECT)
+                .body(body.map(|b| b.to_string()).unwrap_or_default())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status();
+            resp.into_body().collect().await.unwrap();
+            drop(sender);
+            let _ = conn.await;
+            status
+        };
+        tokio::time::timeout(budget, send)
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path} took longer than {budget:?}"))
+    }
+
+    const HOOK_BUDGET: Duration = Duration::from_millis(500);
+
+    /// The first request returns without waiting for the first pass, and an
+    /// append made while the pass is part-way through is not held behind it:
+    /// the writer is locked per capsule, never across the pass.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_pass_runs_in_the_background_and_lets_appends_through() {
+        let home = tempfile::tempdir().unwrap();
+        let ids = seed_before_open(home.path(), 3);
+        // The first capsule closes, then the pass stops before the second.
+        let gate = Gate::hold_at(1);
+        let state = AppState::new(home.path().to_path_buf()).with_recovery_hook(gate.hook());
+        let config = test_config(home.path(), Duration::from_secs(3600));
+        let socket = config.socket_path.clone();
+        let server = tokio::spawn(serve_with_state(config, state.clone()));
+        wait_for_socket(&socket).await;
+
+        // The request that opens the project returns while the pass is held.
+        let status = request_within(
+            &socket,
+            "GET",
+            "/v1/capsules/open?sessionId=s-unrelated",
+            None,
+            HOOK_BUDGET,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+
+        gate.arrived(2).await;
+        assert_eq!(closed_count(home.path(), &ids), 1, "the pass is mid-sweep");
+        let status = request_within(
+            &socket,
+            "POST",
+            "/v1/observations",
+            Some(serde_json::json!({
+                "kind": "message",
+                "content": "a hook capture during the sweep",
+                "scopeIds": { "sessionId": "s-live" },
+            })),
+            HOOK_BUDGET,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+
+        gate.release();
+        state.first_pass_finished(PROJECT).await;
+        assert_eq!(closed_count(home.path(), &ids), 3);
+        server.abort();
+    }
+
+    /// The first pass holds no request guard, so the daemon idles out while it
+    /// is still running; when `serve` returns, the pass stops at the next
+    /// capsule instead of finishing the backlog.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_shutdown_happens_during_a_pass_and_stops_it() {
+        let home = tempfile::tempdir().unwrap();
+        let ids = seed_before_open(home.path(), 3);
+        let gate = Gate::hold_at(1);
+        let state = AppState::new(home.path().to_path_buf()).with_recovery_hook(gate.hook());
+        let config = test_config(home.path(), Duration::from_millis(200));
+        let socket = config.socket_path.clone();
+        let server = tokio::spawn(serve_with_state(config, state.clone()));
+        wait_for_socket(&socket).await;
+
+        let status = request_within(
+            &socket,
+            "GET",
+            "/v1/capsules/open?sessionId=s-x",
+            None,
+            HOOK_BUDGET,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        gate.arrived(2).await;
+
+        // The pass is held mid-sweep, yet the daemon still shuts down on idle.
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("a running recovery pass must not keep the daemon alive")
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.activity().in_flight(), 0);
+
+        gate.release();
+        state.first_pass_finished(PROJECT).await;
+        assert_eq!(
+            closed_count(home.path(), &ids),
+            1,
+            "after serve returns the pass closes nothing more"
+        );
+    }
+
+    /// A cancelled state runs no hourly pass either.
+    #[tokio::test]
+    async fn cancelled_hourly_pass_closes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf());
+        state.service_for(PROJECT).unwrap();
+        state.first_pass_finished(PROJECT).await;
+        let capsule = seed_abandoned(&state, "s-cancelled");
+
+        state.cancel_recovery();
+        state.recover_all_projects().await;
+        assert_eq!(status(&state, &capsule), CapsuleStatus::Open);
+    }
+
+    /// A first pass and an hourly pass over the same backlog close each
+    /// capsule once, with one recovery note each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_passes_close_each_capsule_once() {
+        let home = tempfile::tempdir().unwrap();
+        let ids = seed_before_open(home.path(), 3);
+        // The first pass lists every capsule, then is held before closing any.
+        let gate = Gate::hold_at(0);
+        let state = AppState::new(home.path().to_path_buf()).with_recovery_hook(gate.hook());
+        state.service_for(PROJECT).unwrap();
+        gate.arrived(1).await;
+
+        // An hourly pass runs to completion meanwhile.
+        state.recover_all_projects().await;
+        assert_eq!(closed_count(home.path(), &ids), 3);
+
+        // The held first pass re-checks each capsule and writes nothing.
+        gate.release();
+        state.first_pass_finished(PROJECT).await;
+
+        let svc = kindling_service::KindlingService::open(&kindling_store::project_db_path(
+            home.path(),
+            PROJECT,
+        ))
+        .unwrap();
+        for id in &ids {
+            let capsule = svc.get_capsule(id).unwrap().unwrap();
+            assert_eq!(capsule.status, CapsuleStatus::Closed);
+            assert_eq!(capsule.observation_ids.len(), 1, "one note on {id}");
+        }
+        let notes: i64 = svc
+            .store()
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM observations
+                 WHERE json_extract(provenance, '$.sourceEvent') = 'recovery-close'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(notes, 3);
+    }
 }
