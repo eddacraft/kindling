@@ -141,6 +141,10 @@ vite.config.ts.timestamp-*
 .anvil/evidence/
 .anvil/*.log
 .anvil/first-run
+.anvil/gate-history.ndjson
+.anvil/gates.json
+.anvil/last-check.*
+.anvil/.gate-history.lock
 
 # clawpatch review tool state (machine + commit specific, regenerated)
 .clawpatch/
