@@ -229,6 +229,11 @@ pub struct SearchArgs {
     #[arg(long, value_name = "id")]
     pub session: Option<String>,
 
+    /// Leave this session's observations and summaries out of the ranked
+    /// results (repeatable). Pins and the current summary are still shown.
+    #[arg(long = "exclude-session", value_name = "id")]
+    pub exclude_session: Vec<String>,
+
     /// Filter by repository ID (default: the enclosing git repository root).
     #[arg(long, value_name = "id", conflicts_with = "all_repos")]
     pub repo: Option<String>,

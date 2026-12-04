@@ -476,6 +476,49 @@ fn export_then_import_dry_run_then_import_roundtrip() {
 }
 
 #[test]
+fn import_skips_a_future_dated_summary_and_reports_it() {
+    let src = CliEnv::new();
+    src.run_db(&["log", "exported observation", "--session", "s"]);
+    let open = src.run_db(&["capsule", "open", "--intent", "exported capsule", "--json"]);
+    let cap_id = json_stdout(&open)["id"].as_str().unwrap().to_string();
+    src.run_db(&[
+        "capsule",
+        "close",
+        &cap_id,
+        "--summary",
+        "a summary",
+        "--json",
+    ]);
+
+    let bundle_path = src.path("bundle.json");
+    let bundle_str = bundle_path.to_string_lossy().into_owned();
+    assert_success(&src.run_db(&["export", &bundle_str, "--json"]));
+
+    // Hand-edit the bundle: push the summary's createdAt far into the future.
+    let mut bundle: serde_json::Value = serde_json::from_str(&read(&bundle_path)).unwrap();
+    let summary = &mut bundle["dataset"]["summaries"][0];
+    let summary_id = summary["id"].as_str().unwrap().to_string();
+    summary["createdAt"] = json!(4_102_444_800_000i64); // 2100-01-01
+    std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+
+    let dest = CliEnv::new();
+    let imp = dest.run_db(&["import", &bundle_str, "--json"]);
+    assert_success(&imp);
+    let v = json_stdout(&imp);
+    assert_eq!(v["observations"], json!(1));
+    assert_eq!(v["capsules"], json!(1));
+    assert_eq!(v["summaries"], json!(0));
+    let errors = v["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = errors[0].as_str().unwrap();
+    assert!(error.contains(&summary_id), "{error}");
+    assert!(error.contains("more than 5 minutes"), "{error}");
+
+    let status = dest.run_db(&["status", "--json"]);
+    assert_eq!(json_stdout(&status)["counts"]["summaries"], json!(0));
+}
+
+#[test]
 fn import_via_daemon_is_rejected() {
     let env = CliEnv::new();
     // Build any bundle file first.
@@ -1279,4 +1322,76 @@ fn tui_rejects_json_before_opening_database() {
         .as_str()
         .unwrap()
         .contains("does not support --json"));
+}
+
+// --- GH-347: exclude sessions from retrieval candidates ----------------------
+
+/// Session ids of the candidates in a `search --json` result.
+fn candidate_sessions(v: &serde_json::Value) -> Vec<String> {
+    v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            c["entity"]["scopeIds"]["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn search_exclude_session_leaves_out_the_current_session() {
+    let env = CliEnv::new();
+    assert_success(&env.run_db(&[
+        "log",
+        "parser error path fixed by bounding the lookahead",
+        "--session",
+        "old-session",
+    ]));
+    // The issue captures these through `kindling hook post-tool-use`; `log`
+    // stores the same matching content in session `current` without a daemon.
+    assert_success(&env.run_db(&["log", "rg 'parser error' src/", "--session", "current"]));
+    assert_success(&env.run_db(&[
+        "log",
+        "kindling search parser error",
+        "--session",
+        "current",
+    ]));
+
+    let all = env.run_db(&["search", "parser error", "--all-repos", "--json"]);
+    assert_success(&all);
+    assert_eq!(candidate_sessions(&json_stdout(&all)).len(), 3);
+
+    let out = env.run_db(&[
+        "search",
+        "parser error",
+        "--all-repos",
+        "--exclude-session",
+        "current",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(candidate_sessions(&json_stdout(&out)), vec!["old-session"]);
+}
+
+#[test]
+fn search_exclude_session_is_repeatable() {
+    let env = CliEnv::new();
+    for session in ["a", "b", "c"] {
+        assert_success(&env.run_db(&["log", "lantern note", "--session", session]));
+    }
+    let out = env.run_db(&[
+        "search",
+        "lantern",
+        "--all-repos",
+        "--exclude-session",
+        "a",
+        "--exclude-session",
+        "b",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(candidate_sessions(&json_stdout(&out)), vec!["c"]);
 }

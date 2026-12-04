@@ -494,6 +494,7 @@ fn retrieve_options() -> RetrieveOptions {
         max_candidates: Some(20),
         include_redacted: Some(false),
         query_mode: None,
+        exclude_session_ids: Vec::new(),
     }
 }
 

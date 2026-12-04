@@ -125,6 +125,57 @@ at each release; older distribution approaches may now be superseded.
   only visible result rows are rendered. Scroll bounds use ratatui's rendered
   line count (the `unstable-rendered-line-info` feature) and are refreshed on
   resize. JSON output is rejected before opening the database.
+- **Exclude sessions from retrieval candidates (#347).** `RetrieveOptions`
+  and `ProviderSearchOptions` gain `exclude_session_ids: Vec<Id>`
+  (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`, wire
+  `excludeSessionIds`, ts-rs `excludeSessionIds?: Array<string>`). The CLI
+  adds `kindling search --exclude-session <id>` (repeatable) on both the
+  embedded and `--via-daemon` paths. `/v1/retrieve` needs no handler change;
+  the Rust client and the thin TS client forward the options unchanged.
+  - **Where it applies.** The orchestrator copies the list into
+    `ProviderSearchOptions`; pins and the current-summary tier ignore it.
+    `candidate_query` appends
+    `AND (x.session_id IS NULL OR x.session_id NOT IN (?, …))`, with `x` = `m`
+    (`observation_meta`, or `observations` on an unmigrated revision-7 store)
+    for observations and `c` (the summary's capsule) for summaries. The
+    `IS NULL` arm keeps session-less rows, which `NOT IN` alone would drop.
+    The parameters follow the `exclude_ids` ones. An empty list adds no SQL
+    and no parameters, so requests without it run the same statement as
+    before.
+  - **Ranking.** The filter sits in the candidate scan, so BM25 normalisation
+    runs over the filtered set, a limited result is a prefix of the unlimited
+    one, and the recent window counts only rows that survive it: excluding
+    the session that holds most window matches makes the window thin and the
+    search falls back to the exact path. The session rowid span is unchanged.
+  - **Semver.** The new field breaks struct-literal callers, as `query_mode`
+    does in this release, so both ship in 0.5.0, not a 0.4.x patch.
+    `ProviderSearchOptions` changes too because `RetrievalProvider::search`
+    only receives that struct. Both structs now derive `Default` (every field
+    is defaultable), so `..Default::default()` is the migration pattern and
+    keeps literals compiling when later optional fields arrive. Their rustdoc
+    says so; the line is gated off under the `ts-rs` feature so the TS
+    bindings stay unchanged. `#[non_exhaustive]` was rejected: adding it is
+    itself a break for struct-literal callers, not a workaround (maintainer
+    decision on #371).
+  - **Cost** (`retrieve_corpus`, 220k-observation corpus, `max_candidates`
+    10, median of three interleaved rounds of the p50 over 20 reps, host load
+    about 20; excluding 1 = the most recent session, 50 = repo0's 50 most
+    recent sessions):
+
+    | Scope, word share | `main`  | 0 ids   | 1 id    | 50 ids  |
+    | ----------------- | ------- | ------- | ------- | ------- |
+    | all, 50%          | 42.5 ms | 42.6 ms | 43.6 ms | 44.9 ms |
+    | all, 10%          | 12.7 ms | 12.6 ms | 12.9 ms | 13.2 ms |
+    | all, 1%           | 3.6 ms  | 3.6 ms  | 3.9 ms  | 4.0 ms  |
+    | repo, 50%         | 22.3 ms | 22.5 ms | 22.6 ms | 19.9 ms |
+    | repo, 10%         | 8.6 ms  | 8.6 ms  | 8.6 ms  | 17.4 ms |
+    | repo, 1%          | 2.4 ms  | 2.1 ms  | 2.3 ms  | 2.4 ms  |
+
+    With no ids, timings and candidate ids match `main`. One id costs up to
+    about 0.3 ms. The repo-scope 10% word with 50 ids is the
+    window fallback above: those sessions held most of the repo's last 30
+    days, so the search ranks exactly. `provenance` does not echo the list;
+    a list past SQLite's parameter limit fails the request.
 - **Daemon recovery of abandoned session capsules (#358).** Nothing closed a
   Claude Code session capsule whose session ended without `SessionEnd`. The
   daemon now closes an open hook `session` capsule once its last activity is older
@@ -414,6 +465,31 @@ at each release; older distribution approaches may now be superseded.
     span combined with the window; and prefix stability inside the window. The
     #306 ranking-contract tests pass unchanged.
 
+- **Deterministic ids for Claude Code tool events (#345).** `map_tool_use`
+  (`crates/kindling/src/hook/mapping.rs`) sets the observation id to
+  `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`
+  when the raw payload carries both values and neither is blank (whitespace-only
+  counts as missing, as for the session capsule); otherwise the id stays
+  `None` and the server assigns a random v4 id. The namespace is the fixed
+  constant `763d83a8-fae6-4fde-b246-2454b1e374d2`; changing it would re-key
+  every hook id and break dedup across versions. `HookInput` reads
+  `tool_use_id` through the lenient known-field list. The key uses the raw
+  `session_id`, not the sanitised scope value or the `"unknown"` default, so an
+  event without a session never collapses with another. Dedup is the existing
+  service path: `INSERT OR IGNORE` keeps the first row, and a re-send returns it
+  with `deduplicated: true` without re-masking or replacing it. No service,
+  store, schema or wire change; existing rows keep their ids. The binary crate
+  gains `uuid` with the `v5` feature (pulling `sha1_smol`), used only for id
+  derivation. User prompts and subagent stops keep server ids (no content
+  hashing).
+  - **Divergence from AGENT-7.** The 2026-11-15 multi-agent hook capture design
+    keyed on `(session, tool_use_id)` without the harness, so a second harness
+    copying Claude Code events would collapse with it. The 2026-12-01 decision
+    puts the harness in the key: a future harness wiring the same events dedups
+    against this one only if it uses the same `claude-code` key.
+  - Makes hook replay idempotent, which unblocks spooling hook events on daemon
+    failure (#346).
+
 ### Security
 
 - **Vite test tooling upgraded (PR #278).** The workspace uses Vite 8.3.8
@@ -435,6 +511,33 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Import validates summaries and rejects future `createdAt` (#366).**
+  `KindlingService::import` passed each bundle summary straight to
+  `Store::import_summary`, a plain `INSERT OR IGNORE`, so only the schema's
+  `confidence` CHECK and capsule FK applied. Since #351, tier 2 picks the
+  closed summary in scope with the newest `created_at`, so a far-future
+  imported summary stayed current indefinitely. A new crate-private
+  `validate_imported_summary` (`crates/kindling-service/src/validation.rs`)
+  runs the unchanged write-path `validate_summary` on the summary as given,
+  then rejects `created_at > now + 5 min` (`IMPORT_FUTURE_TOLERANCE_MS`; the
+  boundary itself is accepted). Rejection, not clamping, so no timestamp is
+  invented. Summaries are checked before the dry-run short-circuit, so a dry
+  run reports the same errors and counts only valid summaries; rejected ones
+  are skipped with `Failed to import summary <id>: <messages>` and the rest of
+  the bundle imports. `ImportOptions` and `ImportResult` are not
+  `#[non_exhaustive]`, so the import clock is injected through a new additive
+  `KindlingService::import_at(bundle, options, now)` following the service's
+  `*_at` convention; `import` delegates with the system clock. Observations,
+  capsules and pins are still not validated on import, direct writes are
+  unchanged, and tier-2 ordering is unchanged. A pin whose target summary was
+  rejected still imports and is skipped at retrieval. Tests:
+  `crates/kindling-service/src/export.rs` (tolerance boundary, each validator
+  rule, mixed bundle, dry run, current-summary selection) and
+  `crates/kindling/tests/cli.rs` (`import --json` with a future-dated summary).
+  The `v2_*` tests in `export.rs` cover "2.0" bundles with generic events: an
+  invalid summary is skipped while everything else commits, an invalid
+  generic row still fails the whole import, a dry run reports both, and
+  tombstone precedence is unchanged.
 - **VS Code Search Memory renders all three retrieval tiers (#363).**
   The `kindling.search` command rendered `result.candidates` inline in
   `extension.ts` and never read `pins` or `currentSummary`. Once #351 filled

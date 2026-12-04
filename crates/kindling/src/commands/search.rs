@@ -66,6 +66,7 @@ pub fn run(args: SearchArgs, via_daemon: bool) -> CliResult {
         max_candidates: Some(fetch_limit),
         include_redacted: None,
         query_mode: args.advanced.then_some(QueryMode::Advanced),
+        exclude_session_ids: args.exclude_session.clone(),
     };
 
     let mut result = if via_daemon {

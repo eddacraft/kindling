@@ -27,7 +27,10 @@ kindling stats
 
 Inside a git repository, `kindling search` is scoped to that repository's
 root by default (from any subdirectory). Pass `--repo <id>` to choose a
-repository explicitly, or `--all-repos` to search everything.
+repository explicitly, or `--all-repos` to search everything. Pass
+`--exclude-session <id>` (repeatable) to leave a session's observations and
+summaries out of the ranked results, for example the current one; pins and the
+current summary are still shown.
 
 To run the daemon:
 
@@ -42,6 +45,13 @@ kindling hook session-start
 kindling hook post-tool-use
 kindling hook session-end
 ```
+
+`post-tool-use` and `post-tool-use-failure` store an event that carries both
+`session_id` and `tool_use_id` under a deterministic id,
+`UUIDv5(763d83a8-fae6-4fde-b246-2454b1e374d2, "claude-code:<session_id>:<tool_use_id>")`.
+A re-delivered event is stored once: the first stored row wins, and a re-send
+with different content does not replace it. Other events get random ids.
+Existing rows keep their ids.
 
 Most users should start with the CLI and only move to the Rust SDK crates when building integrations.
 

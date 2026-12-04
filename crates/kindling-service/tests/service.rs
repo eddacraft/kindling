@@ -288,6 +288,7 @@ fn append_observation_happy_path_is_retrievable() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .expect("retrieve");
     assert!(result.candidates.iter().any(|c| matches!(
@@ -809,6 +810,7 @@ fn retrieve_surfaces_pinned_observation() {
                 max_candidates: None,
                 include_redacted: None,
                 query_mode: None,
+                exclude_session_ids: Vec::new(),
             },
             2_000,
         )
@@ -870,6 +872,7 @@ fn forget_twice_keeps_retrieval_working() {
                 max_candidates: None,
                 include_redacted: None,
                 query_mode: None,
+                exclude_session_ids: Vec::new(),
             })
             .unwrap_or_else(|e| panic!("retrieve {query:?} after double forget: {e:?}"));
         assert_eq!(result.candidates.len(), 4, "query {query:?}");

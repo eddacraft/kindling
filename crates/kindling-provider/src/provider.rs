@@ -615,13 +615,15 @@ fn candidate_query(
                  WHERE 1=1
                    {redacted_filter}
                    {scope_filter}
-                   {exclude_filter}",
+                   {exclude_filter}
+                   {session_filter}",
                 meta_table = if has_observation_meta {
                     "observation_meta"
                 } else {
                     "observations"
                 },
                 exclude_filter = exclude_id_filter("m", exclude_ids),
+                session_filter = exclude_session_filter("m", &options.exclude_session_ids),
                 span_filter = if rowid_span.is_some() {
                     "AND rowid BETWEEN ? AND ?"
                 } else {
@@ -644,8 +646,10 @@ fn candidate_query(
                  JOIN capsules c ON s.capsule_id = c.id
                  WHERE 1=1
                    {scope_filter}
-                   {exclude_filter}",
+                   {exclude_filter}
+                   {session_filter}",
                 exclude_filter = exclude_id_filter("s", exclude_ids),
+                session_filter = exclude_session_filter("c", &options.exclude_session_ids),
             )
         }
     };
@@ -659,6 +663,12 @@ fn candidate_query(
     params.push(SqlValue::Integer(MAX_AGE_MS));
     params.extend(scope_params);
     params.extend(exclude_ids.iter().map(|id| SqlValue::Text(id.clone())));
+    params.extend(
+        options
+            .exclude_session_ids
+            .iter()
+            .map(|id| SqlValue::Text(id.clone())),
+    );
     (sql, params)
 }
 
@@ -765,6 +775,17 @@ fn exclude_id_filter(prefix: &str, exclude_ids: &[Id]) -> String {
     }
     let placeholders = vec!["?"; exclude_ids.len()].join(",");
     format!("AND {prefix}.id NOT IN ({placeholders})")
+}
+
+/// `AND (<prefix>.session_id IS NULL OR <prefix>.session_id NOT IN (?, …))`
+/// for excluded sessions, or empty. Rows without a session id are kept:
+/// `NOT IN` alone would drop them, because it is NULL for a NULL column.
+fn exclude_session_filter(prefix: &str, session_ids: &[Id]) -> String {
+    if session_ids.is_empty() {
+        return String::new();
+    }
+    let placeholders = vec!["?"; session_ids.len()].join(",");
+    format!("AND ({prefix}.session_id IS NULL OR {prefix}.session_id NOT IN ({placeholders}))")
 }
 
 /// True for FTS5 query-syntax errors, which become
@@ -1005,6 +1026,7 @@ mod tests {
             exclude_ids: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         };
         let mut queries = vec![
             opts("auth", session(Some("a"), None)),
@@ -1063,6 +1085,7 @@ mod tests {
             exclude_ids: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         }
     }
 
@@ -1612,6 +1635,7 @@ mod tests {
             exclude_ids: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         };
         let plan = |span: Option<(i64, i64)>| -> String {
             let (sql, params) = super::candidate_query(
@@ -1715,5 +1739,59 @@ mod tests {
                 "{msg:?} should remain a malformed FTS query"
             );
         }
+    }
+
+    /// GH-347: an excluded session never appears, whether the recent window
+    /// is taken or turns out thin once the excluded rows are filtered out.
+    #[test]
+    fn excluded_sessions_never_appear_through_the_recent_window() {
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        insert(
+            &store,
+            "old-best",
+            "needle needle needle",
+            session(Some("old"), None),
+            NOW - 90 * DAY,
+        );
+        for i in 0..40 {
+            let ts = NOW - 29 * DAY + i as i64 * DAY / 2;
+            insert(
+                &store,
+                &format!("hot-{i:02}"),
+                &format!("needle hot {i}"),
+                session(Some("hot"), None),
+                ts,
+            );
+            if i % 8 == 0 {
+                insert(
+                    &store,
+                    &format!("other-{i:02}"),
+                    &format!("needle other {i}"),
+                    session(Some("other"), None),
+                    ts,
+                );
+            }
+        }
+        let excluding = |sessions: &[&str]| ProviderSearchOptions {
+            exclude_session_ids: sessions.iter().map(|s| s.to_string()).collect(),
+            ..needle(10, ScopeIds::default())
+        };
+
+        // Excluding the session that holds most window matches leaves a thin
+        // window, so the search ranks exactly and the old best match wins.
+        let opts = excluding(&["hot"]);
+        let windowed = ranked(&window_provider(&store, 20), &opts);
+        assert_eq!(windowed, ranked(&window_provider(&store, i64::MAX), &opts));
+        assert_eq!(windowed[0].0, "old-best");
+        assert!(windowed.iter().all(|(id, _)| !id.starts_with("hot-")));
+
+        // Excluding a minor session keeps the window, without that session.
+        let opts = excluding(&["other"]);
+        let windowed = ranked(&window_provider(&store, 20), &opts);
+        assert_eq!(windowed.len(), 10);
+        assert!(
+            windowed.iter().all(|(id, _)| id.starts_with("hot-")),
+            "{windowed:?}"
+        );
     }
 }

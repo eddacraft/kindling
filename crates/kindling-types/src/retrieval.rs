@@ -37,7 +37,13 @@ pub enum QueryMode {
 }
 
 /// Options for a retrieval request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Rust-only advice: kept out of the ts-rs bindings, which copy doc comments.
+#[cfg_attr(
+    not(feature = "ts-rs"),
+    doc = "\n\nWhen building it with a struct literal, end with `..Default::default()` \
+           so new optional fields do not break your code."
+)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(TS), ts(export, export_to = "../bindings/"))]
 #[serde(rename_all = "camelCase")]
 pub struct RetrieveOptions {
@@ -58,6 +64,13 @@ pub struct RetrieveOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub query_mode: Option<QueryMode>,
+    /// Session ids whose observations and summaries are left out of the
+    /// provider candidates (tier 3). Pins and the current summary ignore it.
+    /// Rows with no session id are never excluded. Empty (or omitted) means
+    /// no exclusion. Each id is one SQL parameter, so a list past SQLite's
+    /// parameter limit fails the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_session_ids: Vec<Id>,
 }
 
 /// Pin together with the observation or summary it points at.
@@ -108,7 +121,13 @@ pub struct RetrieveResult {
 }
 
 /// Search options for a retrieval provider.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Rust-only advice: kept out of the ts-rs bindings, which copy doc comments.
+#[cfg_attr(
+    not(feature = "ts-rs"),
+    doc = "\n\nWhen building it with a struct literal, end with `..Default::default()` \
+           so new optional fields do not break your code."
+)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(TS), ts(export, export_to = "../bindings/"))]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSearchOptions {
@@ -127,6 +146,11 @@ pub struct ProviderSearchOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub query_mode: Option<QueryMode>,
+    /// Session ids whose observations and summaries are left out of the
+    /// results. Rows with no session id are never excluded. Empty (or
+    /// omitted) means no exclusion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_session_ids: Vec<Id>,
 }
 
 /// A single result from a retrieval provider.
@@ -139,4 +163,39 @@ pub struct ProviderSearchResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(optional))]
     pub match_context: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retrieve_options_builds_with_default_update() {
+        let opts = RetrieveOptions {
+            query: "auth".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(opts.query, "auth");
+        assert_eq!(opts.scope_ids, ScopeIds::default());
+        assert_eq!(opts.token_budget, None);
+        assert_eq!(opts.max_candidates, None);
+        assert_eq!(opts.include_redacted, None);
+        assert_eq!(opts.query_mode, None);
+        assert!(opts.exclude_session_ids.is_empty());
+    }
+
+    #[test]
+    fn provider_search_options_builds_with_default_update() {
+        let opts = ProviderSearchOptions {
+            query: "auth".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(opts.query, "auth");
+        assert_eq!(opts.scope_ids, ScopeIds::default());
+        assert_eq!(opts.max_results, None);
+        assert_eq!(opts.exclude_ids, None);
+        assert_eq!(opts.include_redacted, None);
+        assert_eq!(opts.query_mode, None);
+        assert!(opts.exclude_session_ids.is_empty());
+    }
 }

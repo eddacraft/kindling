@@ -14,6 +14,7 @@
 
 use kindling_types::{ObservationInput, ObservationKind, ScopeIds};
 use serde_json::{Map, Value};
+use uuid::{uuid, Uuid};
 
 use crate::hook::filter::{
     extract_command_name, filter_content, filter_tool_result, sanitize_command_assignments,
@@ -64,8 +65,46 @@ fn capture_scope(hook: &HookInput) -> ScopeIds {
     }
 }
 
+/// The UUIDv5 namespace for deterministic hook observation ids (#345).
+///
+/// Fixed forever, like the `claude-code:<session_id>:<tool_use_id>` key
+/// format: changing either re-keys every hook id, so an event delivered by an
+/// older and a newer kindling would no longer dedup.
+pub(crate) const KINDLING_HOOK_NAMESPACE: Uuid = uuid!("763d83a8-fae6-4fde-b246-2454b1e374d2");
+
+/// The harness named in a hook id's key.
+const HOOK_HARNESS: &str = "claude-code";
+
+/// The deterministic id of a tool event:
+/// `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`,
+/// from the raw payload values. `None` (a server-assigned random id) unless
+/// both are present and not blank; a whitespace-only value counts as missing,
+/// as it does for the session capsule. A non-blank value goes into the key
+/// untrimmed.
+///
+/// The key joins the two ids with `:` and does not escape them. That is safe
+/// because Claude Code's session ids are UUIDs and its tool-use ids are
+/// `toolu_…`, neither containing `:`. A harness whose ids can contain `:` must
+/// not reuse this key (for example, give it its own prefix).
+///
+/// The daemon keeps the first row stored under an id, so a re-delivered event
+/// is stored once and a re-send cannot replace the stored row.
+fn tool_event_id(hook: &HookInput) -> Option<String> {
+    let session_id = hook
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    let tool_use_id = hook
+        .tool_use_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    let key = format!("{HOOK_HARNESS}:{session_id}:{tool_use_id}");
+    Some(Uuid::new_v5(&KINDLING_HOOK_NAMESPACE, key.as_bytes()).to_string())
+}
+
 /// Map a PostToolUse / PostToolUseFailure event to an observation. Ports
-/// `mapToolUseEvent` + `formatToolContent` + `extractToolUseProvenance`.
+/// `mapToolUseEvent` + `formatToolContent` + `extractToolUseProvenance`. The
+/// id is [`tool_event_id`]'s, so a re-delivered event is stored once.
 pub fn map_tool_use(hook: &HookInput) -> ObservationInput {
     let tool_name = hook.tool_name.as_deref().unwrap_or("unknown");
     let kind = tool_to_kind(tool_name);
@@ -73,7 +112,7 @@ pub fn map_tool_use(hook: &HookInput) -> ObservationInput {
     let provenance = extract_tool_use_provenance(hook, tool_name);
 
     ObservationInput {
-        id: None,
+        id: tool_event_id(hook),
         kind,
         content,
         provenance: Some(provenance),
@@ -882,5 +921,101 @@ mod tests {
             Value::Object(obs.provenance.unwrap()),
             json!({ "agentId": "a1b2c3", "hasOutput": true, "outputLength": 4 })
         );
+    }
+
+    /// A Bash tool event in session `session_id` with Claude Code's
+    /// `tool_use_id`.
+    fn tool_event(session_id: Option<&str>, tool_use_id: Option<&str>) -> HookInput {
+        HookInput {
+            session_id: session_id.map(String::from),
+            tool_use_id: tool_use_id.map(String::from),
+            ..hook_with("Bash", json!({ "command": "make" }), None, None)
+        }
+    }
+
+    fn tool_id(session_id: Option<&str>, tool_use_id: Option<&str>) -> Option<String> {
+        map_tool_use(&tool_event(session_id, tool_use_id)).id
+    }
+
+    /// #345 golden vectors: UUIDv5 under `KINDLING_HOOK_NAMESPACE` over
+    /// `claude-code:<session_id>:<tool_use_id>`, as computed by Python's
+    /// `uuid.uuid5`.
+    #[test]
+    fn tool_event_id_matches_golden_vectors() {
+        assert_eq!(
+            tool_id(Some("s1"), Some("toolu_01")).as_deref(),
+            Some("9058e31e-e2c9-5749-8ecc-f8d33cd4b31d")
+        );
+        assert_eq!(
+            tool_id(Some("s2"), Some("toolu_01")).as_deref(),
+            Some("13d0b892-40fe-561b-81ba-7a1ff0b59e11")
+        );
+        assert_eq!(
+            tool_id(Some("s1"), Some("toolu_02")).as_deref(),
+            Some("9edbfb99-977e-56d9-a8da-f91d7269992f")
+        );
+    }
+
+    /// The id is a version-5 UUID that does not carry the raw session id.
+    #[test]
+    fn tool_event_id_is_v5_and_hides_the_session() {
+        let id = tool_id(Some("session-secret"), Some("toolu_01")).unwrap();
+        let parsed = Uuid::parse_str(&id).unwrap();
+        assert_eq!(parsed.get_version_num(), 5);
+        assert!(!id.contains("session-secret"));
+    }
+
+    /// Without both a non-blank `session_id` and `tool_use_id`, the server
+    /// assigns a random id. Whitespace-only counts as missing, as it does for
+    /// the session capsule (`HookInput::session_key`).
+    #[test]
+    fn tool_event_without_both_ids_gets_no_id() {
+        for (session, tool_use) in [
+            (Some("s1"), None),
+            (Some("s1"), Some("")),
+            (None, Some("toolu_01")),
+            (Some(""), Some("toolu_01")),
+            (Some("  "), Some("toolu_01")),
+            (Some("s1"), Some(" \t")),
+            (None, None),
+        ] {
+            assert_eq!(tool_id(session, tool_use), None, "{session:?} {tool_use:?}");
+        }
+    }
+
+    /// PostToolUseFailure gets the same id as PostToolUse for the same pair.
+    #[test]
+    fn failure_event_gets_the_same_id() {
+        let hook = HookInput {
+            error: Some("exit 1".to_string()),
+            ..tool_event(Some("s1"), Some("toolu_01"))
+        };
+        let success = crate::hook::map_capture(crate::hook::HookType::PostToolUse, &hook);
+        let failure = crate::hook::map_capture(crate::hook::HookType::PostToolUseFailure, &hook);
+        assert_eq!(
+            failure.unwrap().id.as_deref(),
+            Some("9058e31e-e2c9-5749-8ecc-f8d33cd4b31d")
+        );
+        assert_eq!(
+            success.unwrap().id.as_deref(),
+            Some("9058e31e-e2c9-5749-8ecc-f8d33cd4b31d")
+        );
+    }
+
+    /// User prompts and subagent stops keep server-assigned ids even when the
+    /// payload carries a `tool_use_id`.
+    #[test]
+    fn prompt_and_subagent_events_get_no_id() {
+        let hook = HookInput {
+            prompt: Some("hello".to_string()),
+            agent_type: Some("Explore".to_string()),
+            ..tool_event(Some("s1"), Some("toolu_01"))
+        };
+        assert_eq!(map_user_prompt(&hook, "hello").id, None);
+        assert_eq!(map_subagent_stop(&hook).id, None);
+        let prompt = crate::hook::map_capture(crate::hook::HookType::UserPromptSubmit, &hook);
+        assert_eq!(prompt.unwrap().id, None);
+        let stop = crate::hook::map_capture(crate::hook::HookType::SubagentStop, &hook);
+        assert_eq!(stop.unwrap().id, None);
     }
 }
