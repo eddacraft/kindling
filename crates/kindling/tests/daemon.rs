@@ -219,9 +219,16 @@ fn via_daemon_with_db_is_rejected() {
 /// background first pass has run, plus the daemon's stderr.
 ///
 /// A sentinel capsule idle for 30 h (past any threshold used here) is seeded
-/// too. The pass works oldest first, so once the sentinel is closed the 2 h
-/// capsule has been considered as well.
-fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) {
+/// too. Its close shows the first pass has listed its candidates. The pass
+/// works oldest first, so the sentinel closes *before* the 2 h capsule: when
+/// `expect_idle_closed` is set, the helper keeps polling until the 2 h capsule
+/// itself is closed. Otherwise the 2 h capsule was below the threshold when
+/// the pass listed candidates, so it can never be closed by that pass, and one
+/// read after the sentinel closes is final.
+fn capsule_after_first_request(
+    hours: Option<&str>,
+    expect_idle_closed: bool,
+) -> (Option<String>, String) {
     use kindling_service::{AppendObservationOptions, KindlingService, OpenCapsuleOptions};
     use kindling_types::{CapsuleType, ObservationInput, ObservationKind, ScopeIds};
 
@@ -339,10 +346,20 @@ fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) 
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        client
-            .get_open_capsule("s-idle")
-            .await
-            .expect("get open capsule")
+        loop {
+            let open = client
+                .get_open_capsule("s-idle")
+                .await
+                .expect("get open capsule");
+            if open.is_none() || !expect_idle_closed {
+                break open;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the 2 h capsule was never closed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     });
 
     let child = child.as_mut();
@@ -361,19 +378,19 @@ fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) 
 
 #[test]
 fn abandoned_capsule_threshold_env_closes_capsule_idle_past_it() {
-    let (open, _) = capsule_after_first_request(Some("1"));
+    let (open, _) = capsule_after_first_request(Some("1"), true);
     assert_eq!(open, None, "a capsule idle 2 h is past a 1 h threshold");
 }
 
 #[test]
 fn abandoned_capsule_threshold_defaults_to_24_hours() {
-    let (open, _) = capsule_after_first_request(None);
+    let (open, _) = capsule_after_first_request(None, false);
     assert_eq!(open.as_deref(), Some("cap-idle"));
 }
 
 #[test]
 fn abandoned_capsule_threshold_invalid_value_warns_and_uses_default() {
-    let (open, err) = capsule_after_first_request(Some("soon"));
+    let (open, err) = capsule_after_first_request(Some("soon"), false);
     assert_eq!(open.as_deref(), Some("cap-idle"));
     let warnings: Vec<&str> = err
         .lines()

@@ -658,10 +658,15 @@ mod tests {
                 // Held at most `GATE_MAX_HOLD`, so a regression that makes a
                 // request wait for the pass fails the test instead of hanging
                 // it (runtime shutdown waits for blocking threads).
-                let _ = gate
+                let (_state, timeout) = gate
                     .changed
                     .wait_timeout_while(state, GATE_MAX_HOLD, |s| s.hold_at == Some(me))
                     .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "recovery gate held call {me} for {GATE_MAX_HOLD:?} without a release: \
+                     the test never released it, or a request waited for the pass"
+                );
             })
         }
 

@@ -179,6 +179,11 @@ const HOOK_BUDGET: Duration = Duration::from_millis(500);
 /// A backlog of 500 abandoned capsules does not delay the request that opens
 /// the project, or captures made while the sweep runs; the sweep still
 /// closes all of them, each once.
+///
+/// This is an end-to-end smoke test with a wall-clock budget. It cannot tell
+/// a background pass from a synchronous one (500 closes can finish inside
+/// the budget either way). The deterministic guards are the gated tests in
+/// `src/lib.rs`, which hold a pass mid-sweep with a test hook.
 #[tokio::test]
 async fn a_large_backlog_is_swept_without_delaying_requests() {
     let daemon = TestDaemon::start().await;

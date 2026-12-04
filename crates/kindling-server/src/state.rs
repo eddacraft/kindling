@@ -39,6 +39,14 @@ const DEFAULT_ABANDONED_HOURS: u64 = 24;
 /// converges over later passes, so one pass stays short.
 const RECOVERY_PASS_LIMIT: u32 = 500;
 
+/// Pause between capsules in a recovery pass, after the writer lock is
+/// released. `std::sync::Mutex` is not fair, and yielding does not hand a
+/// futex mutex to a waiter: the sweep could take the lock straight back and
+/// keep a capture waiting. A short sleep lets a waiting capture in. It adds
+/// at most about 0.5 s to a full 500-capsule pass, which runs in the
+/// background.
+const RECOVERY_CAPSULE_PAUSE: Duration = Duration::from_millis(1);
+
 /// Per-project handles: the single writer and the read-only pool.
 struct Project {
     /// The only read-write connection. `rusqlite::Connection` is
@@ -283,8 +291,8 @@ impl AppState {
     /// Close this project's abandoned hook `session` capsules: at most
     /// [`RECOVERY_PASS_LIMIT`], oldest first. Candidates are listed on a
     /// pooled reader; the writer lock is then taken once per capsule, never
-    /// across the pass, and the thread yields after releasing it so a waiting
-    /// capture gets the lock (`std::sync::Mutex` is not fair). The pass stops
+    /// across the pass, and the pass pauses for [`RECOVERY_CAPSULE_PAUSE`]
+    /// after releasing it so a waiting capture gets the lock. The pass stops
     /// before the next capsule once recovery is cancelled. Errors are logged,
     /// never raised.
     fn recover_abandoned(&self, project: &Project) {
@@ -328,7 +336,7 @@ impl AppState {
                     eprintln!("[kindling] could not close abandoned capsule {capsule_id}: {err}");
                 }
             }
-            std::thread::yield_now();
+            std::thread::sleep(RECOVERY_CAPSULE_PAUSE);
         }
     }
 
