@@ -8,8 +8,8 @@
 //!    append through the client to the daemon, and the row lands in the
 //!    per-project DB the daemon owns.
 //! 3. `abandoned_capsule_threshold_*` — `KINDLING_ABANDONED_CAPSULE_HOURS`
-//!    sets how long a session capsule may idle before the daemon closes it on
-//!    first opening the project.
+//!    sets how long a session capsule may idle before the daemon closes it in
+//!    the background after first opening the project.
 
 mod support;
 
@@ -214,9 +214,13 @@ fn via_daemon_with_db_is_rejected() {
 }
 
 /// Start `kindling serve` with `KINDLING_ABANDONED_CAPSULE_HOURS` set to
-/// `hours` (or removed), seed a session capsule idle for 2 h before the first
-/// request, and return its status as seen through the daemon plus the
-/// daemon's stderr.
+/// `hours` (or removed), seed a hook session capsule idle for 2 h before the
+/// first request, and return its status as seen through the daemon once the
+/// background first pass has run, plus the daemon's stderr.
+///
+/// A sentinel capsule idle for 30 h (past any threshold used here) is seeded
+/// too. The pass works oldest first, so once the sentinel is closed the 2 h
+/// capsule has been considered as well.
 fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) {
     use kindling_service::{AppendObservationOptions, KindlingService, OpenCapsuleOptions};
     use kindling_types::{CapsuleType, ObservationInput, ObservationKind, ScopeIds};
@@ -260,6 +264,19 @@ fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) 
             },
             AppendObservationOptions::default(),
             two_hours_ago,
+        )
+        .unwrap();
+        svc.open_capsule_at(
+            OpenCapsuleOptions {
+                kind: CapsuleType::Session,
+                intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
+                scope_ids: ScopeIds {
+                    session_id: Some("s-sentinel".to_string()),
+                    ..Default::default()
+                },
+                id: Some("cap-sentinel".to_string()),
+            },
+            now - 30 * 3_600_000,
         )
         .unwrap();
     }
@@ -307,9 +324,26 @@ fn capsule_after_first_request(hours: Option<&str>) -> (Option<String>, String) 
         .enable_all()
         .build()
         .unwrap();
-    let open = runtime
-        .block_on(kindling_client::Client::with_config(config).get_open_capsule("s-idle"))
-        .expect("get open capsule");
+    let client = kindling_client::Client::with_config(config);
+    let open = runtime.block_on(async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while client
+            .get_open_capsule("s-sentinel")
+            .await
+            .expect("get sentinel capsule")
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first recovery pass never ran"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        client
+            .get_open_capsule("s-idle")
+            .await
+            .expect("get open capsule")
+    });
 
     let child = child.as_mut();
     let _ = child.kill();

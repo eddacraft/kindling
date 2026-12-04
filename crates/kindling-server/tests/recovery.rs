@@ -1,4 +1,5 @@
-//! The daemon closes abandoned session capsules when it first opens a project.
+//! The daemon closes abandoned Claude Code hook session capsules in the
+//! background after it first opens a project, without delaying requests.
 
 mod support;
 
@@ -6,6 +7,7 @@ use hyper::StatusCode;
 use kindling_service::{AppendObservationOptions, KindlingService, OpenCapsuleOptions};
 use kindling_types::{CapsuleStatus, CapsuleType, ObservationInput, ObservationKind, ScopeIds};
 use serde_json::json;
+use std::time::{Duration, Instant};
 use support::TestDaemon;
 
 const PROJECT: &str = "/tmp/kindling-test/recovery";
@@ -95,21 +97,31 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
         )
     };
 
-    // Any data request opens the project, which runs the first pass.
+    // Any data request opens the project, which starts the first pass in the
+    // background. The abandoned capsule is the newest candidate, so once it is
+    // closed every older one (the 30-day non-hook capsules, were they
+    // eligible) has been considered too.
     let mut c = daemon.connect().await;
-    let resp = c
-        .send(
-            "GET",
-            "/v1/capsules/open?sessionId=s-crashed",
-            Some(PROJECT),
-            None,
-        )
-        .await;
-    assert_eq!(resp.status, StatusCode::OK);
-    assert!(
-        resp.json().is_null(),
-        "the abandoned capsule is closed before the request runs"
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let resp = c
+            .send(
+                "GET",
+                "/v1/capsules/open?sessionId=s-crashed",
+                Some(PROJECT),
+                None,
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK);
+        if resp.json().is_null() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the abandoned capsule was never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let resp = c
         .send(
             "GET",
@@ -158,4 +170,83 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
     );
     assert!(context.contains(&format!("work in {live}")), "{context}");
     assert!(!context.contains("kindling recovery"), "{context}");
+}
+
+/// Per-request budget for a hook (the hook's capsule lookup gives up after
+/// 500 ms).
+const HOOK_BUDGET: Duration = Duration::from_millis(500);
+
+/// A backlog of 500 abandoned capsules does not delay the request that opens
+/// the project, or captures made while the sweep runs; the sweep still
+/// closes all of them, each once.
+#[tokio::test]
+async fn a_large_backlog_is_swept_without_delaying_requests() {
+    let daemon = TestDaemon::start().await;
+    let db_path = kindling_store::project_db_path(&daemon.kindling_home, PROJECT);
+    {
+        let svc = KindlingService::open(&db_path).unwrap();
+        for i in 0..500 {
+            seed(&svc, session(&format!("s-backlog-{i}")), 30, 25);
+        }
+    }
+    let open_count = |svc: &KindlingService| -> i64 {
+        svc.store()
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM capsules WHERE status = 'open'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    let mut c = daemon.connect().await;
+    let append = |i: usize| {
+        json!({
+            "kind": "command",
+            "content": format!("capture {i} during the sweep"),
+            "scopeIds": { "sessionId": "s-live", "repoId": PROJECT },
+        })
+    };
+    let started = Instant::now();
+    let resp = c
+        .send("POST", "/v1/observations", Some(PROJECT), Some(append(0)))
+        .await;
+    let first = started.elapsed();
+    assert_eq!(resp.status, StatusCode::CREATED);
+    assert!(first < HOOK_BUDGET, "first request took {first:?}");
+
+    // Captures keep landing within budget while the sweep runs.
+    let svc = KindlingService::open(&db_path).unwrap();
+    let mut during_sweep = 0;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for i in 1.. {
+        let open = open_count(&svc);
+        if open == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{open} capsules still open");
+        let started = Instant::now();
+        let resp = c
+            .send("POST", "/v1/observations", Some(PROJECT), Some(append(i)))
+            .await;
+        let took = started.elapsed();
+        assert_eq!(resp.status, StatusCode::CREATED);
+        assert!(took < HOOK_BUDGET, "append {i} took {took:?}");
+        during_sweep += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!("first request {first:?}; {during_sweep} appends during the sweep");
+
+    let notes: i64 = svc
+        .store()
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM observations
+             WHERE json_extract(provenance, '$.sourceEvent') = 'recovery-close'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(notes, 500, "one recovery note per capsule");
 }
