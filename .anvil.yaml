@@ -1,0 +1,7 @@
+version: 1
+checks:
+  - secret-detection
+  - import-boundaries
+  - antipattern-scan
+thresholds:
+  overall_score: 80
