@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use rusqlite::OptionalExtension;
+
 use kindling_types::{
     Capsule, CapsuleStatus, CapsuleType, Observation, ObservationKind, Pin, PinTargetType,
     ScopeIds, Summary,
@@ -459,6 +461,140 @@ fn latest_closed_summary_for_scope_skips_open_capsules_and_breaks_ties_on_id() {
         .latest_closed_summary_for_scope(&scope("s2"))
         .unwrap()
         .is_none());
+}
+
+/// The capsule-driven query `latest_closed_summary_for_scope` used before the
+/// newest-first probe: the reference the probe must match exactly.
+fn reference_latest_closed_summary(
+    store: &SqliteKindlingStore,
+    scope: &ScopeIds,
+) -> Option<String> {
+    let mut sql = String::from(
+        "SELECT s.id FROM summaries s JOIN capsules c ON s.capsule_id = c.id
+         WHERE c.status = 'closed'",
+    );
+    let mut params: Vec<String> = Vec::new();
+    for (column, value) in [
+        ("session_id", &scope.session_id),
+        ("repo_id", &scope.repo_id),
+        ("agent_id", &scope.agent_id),
+        ("user_id", &scope.user_id),
+    ] {
+        if let Some(value) = value {
+            sql.push_str(&format!(" AND c.{column} = ?"));
+            params.push(value.clone());
+        }
+    }
+    sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
+    store
+        .connection()
+        .query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))
+        .optional()
+        .unwrap()
+}
+
+#[test]
+fn latest_closed_summary_for_scope_matches_the_capsule_driven_query() {
+    // Small deterministic PRNG, so a failure reproduces from its seed.
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+    let repos = ["busy-a", "busy-b", "quiet"];
+    for seed in 0..24_u64 {
+        let mut rng = Lcg(seed);
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        // Up to ~700 capsules, so many stores exceed the probe window.
+        let n = rng.below(700);
+        for i in 0..n {
+            // `quiet` only owns the oldest capsules: its newest summary sits
+            // behind every probed one, which forces the fallback.
+            let repo = if i < 5 {
+                "quiet"
+            } else {
+                repos[rng.below(2) as usize]
+            };
+            let closed = rng.below(4) != 0;
+            let capsule = Capsule {
+                id: format!("cap-{i:04}"),
+                kind: CapsuleType::Session,
+                intent: "differential".to_string(),
+                status: if closed {
+                    CapsuleStatus::Closed
+                } else {
+                    CapsuleStatus::Open
+                },
+                opened_at: i as i64,
+                closed_at: closed.then_some(i as i64 + 1),
+                scope_ids: ScopeIds {
+                    session_id: Some(format!("sess-{}", rng.below(40))),
+                    repo_id: Some(repo.to_string()),
+                    agent_id: Some(format!("agent-{}", rng.below(3))),
+                    user_id: None,
+                    task_id: None,
+                },
+                observation_ids: Vec::new(),
+                summary_id: None,
+            };
+            store.create_capsule(&capsule).unwrap();
+            if rng.below(5) != 0 {
+                // A narrow timestamp range forces ties on created_at, and a
+                // random id suffix makes the id tie-break disagree with
+                // insertion order.
+                let created_at = if i < 5 {
+                    0
+                } else {
+                    10 + rng.below(n / 4 + 1) as i64
+                };
+                store
+                    .insert_summary(&Summary {
+                        id: format!("sum-{:04}-{i:04}", rng.below(10_000)),
+                        capsule_id: capsule.id.clone(),
+                        content: "summary".to_string(),
+                        confidence: 0.5,
+                        created_at,
+                        evidence_refs: vec![],
+                    })
+                    .unwrap();
+            }
+        }
+
+        let mut scopes = vec![ScopeIds::default()];
+        for repo in repos.iter().chain(["absent"].iter()) {
+            scopes.push(ScopeIds {
+                repo_id: Some(repo.to_string()),
+                ..Default::default()
+            });
+            scopes.push(ScopeIds {
+                repo_id: Some(repo.to_string()),
+                agent_id: Some("agent-1".to_string()),
+                ..Default::default()
+            });
+        }
+        for session in 0..4 {
+            scopes.push(ScopeIds {
+                session_id: Some(format!("sess-{session}")),
+                ..Default::default()
+            });
+        }
+        for scope in &scopes {
+            let got = store
+                .latest_closed_summary_for_scope(scope)
+                .unwrap()
+                .map(|s| s.id);
+            assert_eq!(
+                got,
+                reference_latest_closed_summary(&store, scope),
+                "seed {seed}, {n} capsules, scope {scope:?}"
+            );
+        }
+    }
 }
 
 #[test]

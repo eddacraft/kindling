@@ -465,6 +465,43 @@ at each release; older distribution approaches may now be superseded.
     span combined with the window; and prefix stability inside the window. The
     #306 ranking-contract tests pass unchanged.
 
+- **Current-summary lookup probes the newest summaries first (#316).**
+  `SqliteKindlingStore::latest_closed_summary_for_scope` runs on every
+  `retrieve` (tier 2, since #339). SQLite drove it from `capsules`, through
+  `idx_caps_repo` or a full scan, and sorted every summary in scope in a temp
+  B-tree, so unscoped and repo-scoped calls were O(closed capsules in scope).
+  The schema already has `idx_summaries_created_at`, but the planner would not
+  drive from it, with or without `ANALYZE`. A probe now reads the 256 newest
+  summaries by `(created_at DESC, id DESC)` from that index and seeks each
+  one's capsule by id. `CROSS JOIN` pins that join order. If none is a closed
+  capsule in scope, the unchanged capsule-driven query runs. The probe orders
+  by the same total key as the result, so a hit is the newest match overall
+  and results are identical. A session scope skips the probe, because
+  `idx_caps_status_session` already makes it cheap. There is no schema or wire
+  change.
+
+  On bundled SQLite (release build, in memory, every capsule closed with one
+  summary, best of 15):
+
+  | Capsules | Scope                      | Before   | After    |
+  | -------- | -------------------------- | -------- | -------- |
+  | 20,000   | none                       | 11.1 ms  | 0.04 ms  |
+  | 20,000   | one of four repos          | 4.24 ms  | 0.05 ms  |
+  | 100,000  | none                       | 60.0 ms  | 0.04 ms  |
+  | 100,000  | one of four repos          | 23.5 ms  | 0.05 ms  |
+  | 100,000  | small repo, oldest 50 only | 0.06 ms  | 0.35 ms  |
+  | 100,000  | repo with no capsules      | 0.03 ms  | 0.26 ms  |
+  | 100,000  | session                    | 0.035 ms | 0.036 ms |
+
+  A probe that misses costs about 0.3 ms and then pays the old query. A
+  randomized differential test compares the method with the old query over 24
+  stores of up to 700 capsules. The stores include `created_at` ties, open
+  capsules, a repo that owns only the oldest capsules (which forces the
+  fallback) and a missing repo. Removing the fallback makes that test fail. A
+  unit test pins the probe's plan: the index scan on summaries, a seek by id
+  on capsules, and no capsule scan or scope index. `latest_summary_for_scope`
+  (PreCompact) is unchanged.
+
 - **Deterministic ids for Claude Code tool events (#345).** `map_tool_use`
   (`crates/kindling/src/hook/mapping.rs`) sets the observation id to
   `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`
