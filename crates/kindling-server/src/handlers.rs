@@ -104,7 +104,7 @@ pub async fn close_capsule(
 ///
 /// The session id comes from the `?sessionId=` query param or, equivalently,
 /// the `X-Kindling-Session` header (the query param wins if both are present).
-/// A missing/empty session id yields `400`. The Stop hook uses this to resolve
+/// A missing/empty session id yields `400`. The SessionEnd hook uses this to resolve
 /// the capsule it must close, since each hook is a fresh process holding only
 /// the session id.
 pub async fn get_open_capsule(

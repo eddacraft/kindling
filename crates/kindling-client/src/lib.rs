@@ -335,7 +335,7 @@ impl Client {
     /// `session_id`, or `None` when none is open.
     ///
     /// Each Claude Code hook is a fresh process holding only the session id, so
-    /// the Stop hook resolves the capsule it must close through this endpoint
+    /// the SessionEnd hook resolves the capsule it must close through this endpoint
     /// rather than tracking it in-process.
     pub async fn get_open_capsule(&self, session_id: &str) -> Result<Option<Capsule>, ClientError> {
         let path = format!("/v1/capsules/open?sessionId={}", percent_encode(session_id));

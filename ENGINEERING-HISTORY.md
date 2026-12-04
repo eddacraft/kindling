@@ -31,6 +31,25 @@ at each release; older distribution approaches may now be superseded.
   idempotent additive migration 007 (`generic_events`, `generic_event_usage`,
   and usage triggers) and wire-range checks in both the Rust and TypeScript
   clients. No `generic-event` capability is advertised yet.
+- **Request timeout for `kindling-runtime` (#362).** `Runtime::start`
+  built its client with `Client::with_config`, so runtime embedders were
+  stuck with the 30 s `DEFAULT_REQUEST_TIMEOUT` from #341.
+  `RuntimeConfig::with_request_timeout(Duration)` and the getter
+  `RuntimeConfig::request_timeout()` set and read a private field, and
+  `Runtime::start` applies it with `Client::with_request_timeout` before the
+  health probe and before cloning the client into `SpooledClient`. So one
+  budget covers the probe, `client()` and spooled delivery; per-operation
+  budgets were not added. Adding the field is non-breaking because
+  `RuntimeConfig` is `#[non_exhaustive]`. The field, builder and getter are
+  behind the `client` feature, like `Runtime`, and the crate re-exports
+  `DEFAULT_REQUEST_TIMEOUT` there. `connect_timeout` stays 5 s and is not
+  exposed. Rustdoc and the README record the two trade-offs: a short budget
+  spools more appends, and a write can commit after the client gave up
+  under the store's 5 s busy timeout (spool replay is deduplicated by id).
+  `crates/kindling-runtime/tests/request_timeout.rs` checks the defaults,
+  the builder, the started client's budget, and that `Runtime::start`
+  against a listener that accepts and never replies fails with
+  `ClientError::Http` within 200 ms + 2 s instead of 30 s.
 - **Keyed durable write path, durability barrier, forget tombstone and
   export/import (KINTEG-015b, D-011, PR #326).** The store and service half of
   `generic-event@1`; routes are 015c and advertising 015d.
@@ -371,6 +390,82 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **VS Code Search Memory renders all three retrieval tiers (#363).**
+  The `kindling.search` command rendered `result.candidates` inline in
+  `extension.ts` and never read `pins` or `currentSummary`. Once #351 filled
+  the current-summary tier from closed capsules, a repo-scoped search moved the
+  latest summary out of the candidates (the contract excludes it before
+  scoring), so the extension hid it and could print "No results found." for a
+  non-empty result. Rendering moved to a pure `formatSearchResult` in
+  `packages/kindling-adapter-vscode/src/search-format.ts` (no `vscode`
+  import, so it is unit-tested under vitest). It prints `Pins (N):` with
+  `[PIN] id (kind|summary)`, a preview and `Note: <reason>` when the reason is
+  non-empty; `Current summary:` with id and confidence; then `Candidates:` with
+  the unchanged `[id] (NN%)` entries. All tiers share one 200-character
+  preview rule. `currentSummary` is treated as absent when it is `undefined`
+  or `null`. The `Found:` line is relabelled `N candidates`, since
+  `provenance.totalCandidates` excludes pins and the current summary. The
+  retrieve request (repo-only scope, `maxCandidates` 10) is unchanged.
+- **VS Code extension closes capsules without a placeholder summary (#364).**
+  `deactivate()` called `WorkspaceCapture.closeAll` with
+  `summaryContent: 'VS Code editor session ended.'` and
+  `summaryConfidence: 0.5`, so `EditorSessionManager.onSessionEnd` sent
+  `generateSummary: true` and the service wrote that text as a summary for
+  every touched workspace folder. After #351 (tier 2 returns the newest
+  closed-capsule summary in scope, `ORDER BY created_at DESC, id DESC`), that
+  placeholder became the current summary for any repo where VS Code closed
+  last. `workspace.ts` now exports `DEACTIVATE_CLOSE_SIGNALS`
+  (`{ reason: 'extension_deactivate' }`) and
+  `WorkspaceCapture.closeOnDeactivate()`, which `deactivate()` calls; each
+  close is `PATCH /v1/capsules/:id/close` with body `{}`, so no summary row is
+  written. `onSessionEnd` with explicit `summaryContent` is unchanged. Moving
+  the call into the `vscode`-free `workspace.ts` makes it unit-testable; a
+  live-daemon test checks that a repo-scoped retrieve keeps the earlier real
+  summary as `currentSummary`. Existing placeholder rows are not rewritten.
+  Opting the editor into the deterministic digest (#348) is a separate choice.
+- **Hook observations attach to the session capsule (#333).** Every capture
+  hook (PostToolUse, PostToolUseFailure, UserPromptSubmit, SubagentStop)
+  appended with `capsuleId: None`. They now look up the session's open capsule
+  (`GET /v1/capsules/open?sessionId=`, keyed by `HookInput::session_key()`)
+  and pass its id to `append_observation`, so the service writes the
+  `capsule_observations` link in the same transaction as the observation. One
+  extra local daemon round trip per captured event; no API change (a
+  server-side "attach to the session's open capsule" option was rejected as a
+  daemon API change). With no session id or no open capsule the observation is
+  appended unattached. Capture hooks never open a capsule: nothing would close
+  one opened by an event that arrives after SessionEnd, and parallel tool
+  hooks would race to open it. A failed lookup is logged and the observation
+  is still appended unattached. The lookup is capped at 0.5 s, connect
+  included, so it and the append (1 s connect budget plus a 3 s request) together
+  stay inside the 5 s capture-hook timeout, at most 4.5 s, that #353's per-request deadline was sized for (one 3 s request per
+  capture hook). An event that races SessionEnd can attach to
+  the just-closed capsule (the store's attach doesn't check status), which is
+  the session it belongs to.
+- **Session capsule closes on `SessionEnd`, not `Stop` (#334).** Claude Code
+  fires `Stop` per turn ("when the main Claude Code agent has finished
+  responding") and `SessionEnd` once, with a `reason` (`clear`, `resume`,
+  `logout`, `prompt_input_exit`, `other`); SessionEnd output is discarded and
+  its hooks share a 1.5 s budget that plugin `timeout`s can't raise. Added
+  `HookType::SessionEnd` (`kindling hook session-end`), which closes the
+  session's open capsule by `session_key()` (passing a caller-supplied
+  `summary` through, as `stop` did) and never touches another session's
+  capsule. `HookType::Stop` stays parseable so existing registrations exit
+  cleanly, but dispatches to a no-op. `hooks.json` registers `SessionEnd` and
+  drops `Stop`, so no process is spawned per turn. A repeated SessionStart
+  for a still-open session (`compact`, `resume`) keeps reusing it through the
+  existing 409-as-success path; after `SessionEnd`, a resumed session opens a
+  new capsule because capsules never reopen. The `reason` isn't stored: the
+  close has no field for it and the schema is unchanged. `session-end` never
+  starts the daemon: a cold spawn can use the client's whole 1 s connect
+  budget before the two close requests, so it skips when the daemon's socket
+  (or port file) is missing and gives its client a spawner that refuses, which
+  covers a stale socket. The capsule then stays open for recovery (#358). This
+  uses the existing `Spawner::custom` hook rather than a new client option,
+  because `Spawner` and `ClientConfig` are exhaustive public types in the
+  published `kindling-client`. Hooks route by the payload `cwd`, so a session
+  whose cwd moves into a different repository mid-session captures unattached
+  events there and leaves its capsule open in the first project (routing is
+  tracked in #344).
 - **Hook capsule key without a session id (#335).** SessionStart fell back to
   `session-<epoch ms>` when the payload had no `session_id`, while Stop and the
   capture mapping fell back to `"unknown"`, so the capsule could never be found
@@ -495,7 +590,7 @@ at each release; older distribution approaches may now be superseded.
     = 4 s per request, under the 5 s capture-hook timeout (one request) and
     the 10 s SessionStart/PreCompact/Stop timeout (at most two requests).
     `kindling-runtime` builds its client with `Client::with_config` and
-    inherits the 30 s default.
+    inherits the 30 s default; #362 adds `RuntimeConfig::with_request_timeout`.
   - **Tests.** `crates/kindling-client/tests/request_timeout.rs` runs
     listeners that accept and never reply (UDS and TCP), checks the error
     fires between the budget and budget + 2 s, checks a live daemon is

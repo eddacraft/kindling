@@ -86,7 +86,9 @@ pub use kindling_types::{
 };
 
 #[cfg(feature = "client")]
-pub use kindling_client::{Client, ClientConfig, ClientError, Spawner, Transport};
+pub use kindling_client::{
+    Client, ClientConfig, ClientError, Spawner, Transport, DEFAULT_REQUEST_TIMEOUT,
+};
 
 #[cfg(feature = "spool")]
 pub use kindling_client::spool::{AppendOutcome, FlushReport, SpoolError, SpooledClient};
@@ -120,8 +122,10 @@ pub enum SpawnStrategy {
 /// Configuration for a [`Runtime`].
 ///
 /// `#[non_exhaustive]`: build via [`RuntimeConfig::embedded`],
-/// [`RuntimeConfig::with_home`], or [`RuntimeConfig::from_default_home`] (then
-/// mutate fields), so new fields can be added without a breaking change.
+/// [`RuntimeConfig::with_home`], or [`RuntimeConfig::from_default_home`], then
+/// mutate the public fields or use the builders (such as
+/// `with_request_timeout`, with the `client` feature), so new fields can be
+/// added without a breaking change.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RuntimeConfig {
@@ -137,6 +141,10 @@ pub struct RuntimeConfig {
     pub spool_path: Option<PathBuf>,
     /// How to obtain the daemon. Defaults to [`SpawnStrategy::Embedded`].
     pub spawn: SpawnStrategy,
+    /// Per-request budget of the runtime's client. Set it with
+    /// [`with_request_timeout`](Self::with_request_timeout).
+    #[cfg(feature = "client")]
+    request_timeout: Duration,
 }
 
 impl RuntimeConfig {
@@ -152,6 +160,8 @@ impl RuntimeConfig {
             project_root: project_root.into(),
             spool_path: None,
             spawn: SpawnStrategy::default(),
+            #[cfg(feature = "client")]
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
 
@@ -169,6 +179,8 @@ impl RuntimeConfig {
             project_root: project_root.into(),
             spool_path: None,
             spawn: SpawnStrategy::Embedded,
+            #[cfg(feature = "client")]
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 
@@ -184,7 +196,53 @@ impl RuntimeConfig {
             project_root: project_root.into(),
             spool_path: None,
             spawn,
+            #[cfg(feature = "client")]
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// Set the per-request time budget of the client the runtime builds.
+    ///
+    /// One budget covers every operation: the start-up `health` probe in
+    /// [`Runtime::start`], every call through [`Runtime::client`], and every
+    /// delivery and flush through [`Runtime::spooled_client`]. The default is
+    /// [`DEFAULT_REQUEST_TIMEOUT`] (30 s). It bounds the HTTP exchange once a
+    /// connection is accepted; reaching or spawning the daemon has its own 5 s
+    /// connect budget, so the worst case per call is up to 5 s plus this value.
+    /// A very small budget makes every call fail, including the start probe.
+    ///
+    /// Trade-offs of a short budget:
+    ///
+    /// - **More spooled appends.** A timed-out append through the spooled
+    ///   client counts as a connectivity failure and is written to the spool
+    ///   for later replay, so a short budget means more spooled entries.
+    /// - **A write can commit after the client gave up.** Under SQLite lock
+    ///   contention the daemon waits up to its 5 s busy timeout, so a write can
+    ///   still commit after a shorter client budget expired. Replay is deduped
+    ///   by observation id, so the spooled copy does not duplicate it; a
+    ///   timed-out write through the plain [`Runtime::client`] returns an error
+    ///   although it may have been stored.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use kindling_runtime::RuntimeConfig;
+    ///
+    /// let config = RuntimeConfig::embedded("/path/to/project")
+    ///     .with_request_timeout(Duration::from_secs(3));
+    /// assert_eq!(config.request_timeout(), Duration::from_secs(3));
+    /// ```
+    #[cfg(feature = "client")]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// The per-request timeout the runtime's client will use (see
+    /// [`with_request_timeout`](Self::with_request_timeout)). Defaults to
+    /// [`DEFAULT_REQUEST_TIMEOUT`] (30 s).
+    #[cfg(feature = "client")]
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
     /// The effective spool path: the configured one, or `<home>/spool.ndjson`.
@@ -302,7 +360,8 @@ impl Runtime {
             spawn_log_path: None,
         };
 
-        let client = Client::with_config(client_config);
+        let client =
+            Client::with_config(client_config).with_request_timeout(config.request_timeout);
 
         // Probe: this triggers attach-or-spawn. A running daemon answers without
         // the spawner firing; otherwise the strategy decides what happens.
