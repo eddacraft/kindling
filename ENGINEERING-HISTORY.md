@@ -147,10 +147,16 @@ at each release; older distribution approaches may now be superseded.
     one, and the recent window counts only rows that survive it: excluding
     the session that holds most window matches makes the window thin and the
     search falls back to the exact path. The session rowid span is unchanged.
-  - **Semver.** Neither struct is `#[non_exhaustive]`; struct-literal callers
-    must add `exclude_session_ids: Vec::new()`, as with `query_mode` in this
-    release. `ProviderSearchOptions` changes too because
-    `RetrievalProvider::search` only receives that struct.
+  - **Semver.** The new field breaks struct-literal callers, as `query_mode`
+    does in this release, so both ship in 0.5.0, not a 0.4.x patch.
+    `ProviderSearchOptions` changes too because `RetrievalProvider::search`
+    only receives that struct. Both structs now derive `Default` (every field
+    is defaultable), so `..Default::default()` is the migration pattern and
+    keeps literals compiling when later optional fields arrive. Their rustdoc
+    says so; the line is gated off under the `ts-rs` feature so the TS
+    bindings stay unchanged. `#[non_exhaustive]` was rejected: adding it is
+    itself a break for struct-literal callers, not a workaround (maintainer
+    decision on #371).
   - **Cost** (`retrieve_corpus`, 220k-observation corpus, `max_candidates`
     10, median of three interleaved rounds of the p50 over 20 reps, host load
     about 20; excluding 1 = the most recent session, 50 = repo0's 50 most
