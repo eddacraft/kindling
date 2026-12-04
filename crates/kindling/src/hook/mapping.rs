@@ -67,8 +67,9 @@ fn capture_scope(hook: &HookInput) -> ScopeIds {
 
 /// The UUIDv5 namespace for deterministic hook observation ids (#345).
 ///
-/// Fixed forever: changing it re-keys every hook id, so an event delivered
-/// by an older and a newer kindling would no longer dedup.
+/// Fixed forever, like the `claude-code:<session_id>:<tool_use_id>` key
+/// format: changing either re-keys every hook id, so an event delivered by an
+/// older and a newer kindling would no longer dedup.
 pub(crate) const KINDLING_HOOK_NAMESPACE: Uuid = uuid!("763d83a8-fae6-4fde-b246-2454b1e374d2");
 
 /// The harness named in a hook id's key.

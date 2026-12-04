@@ -270,6 +270,13 @@ re-delivered event is stored once and a re-send cannot replace it. Every other
 hook observation gets a server-assigned random id. Rows stored before this rule
 keep their ids.
 
+The namespace and the key format are a permanent contract: changing either
+re-keys every hook id, so events from older and newer kindling versions would
+no longer dedup. A re-delivery never re-masks or replaces the stored row, and
+a row that was forgotten stays redacted when its event is delivered again.
+Redaction only ever comes from an explicit `forget`, never as a side effect of
+a replay.
+
 ## Data Flow
 
 ### Ingestion (Write Path)

@@ -1437,6 +1437,48 @@ async fn duplicate_tool_event_is_stored_once() {
     daemon.join().await;
 }
 
+/// #345: a forgotten tool event stays forgotten when Claude Code re-delivers
+/// it. The first stored row wins, so the replay neither restores the content
+/// nor stores a second copy: redaction only ever comes from an explicit
+/// forget, never as a side effect of a replay.
+#[tokio::test]
+async fn redelivered_tool_event_does_not_undo_forget() {
+    let daemon = Daemon::start().await;
+
+    let ctx = tool_event("s1", Some("toolu_01"), "first output").to_string();
+    let (ok, _) = daemon.run_hook("post-tool-use", &ctx).await;
+    assert!(ok, "hook should exit 0");
+    // UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:s1:toolu_01").
+    let id = "9058e31e-e2c9-5749-8ecc-f8d33cd4b31d";
+    daemon
+        .open_store()
+        .redact_observation(id)
+        .expect("forget the stored event");
+
+    // The same event again, and a re-send whose content differs.
+    let resend = tool_event("s1", Some("toolu_01"), "second output").to_string();
+    for payload in [&ctx, &resend] {
+        let (ok, _) = daemon.run_hook("post-tool-use", payload).await;
+        assert!(ok, "hook should exit 0");
+    }
+
+    // `all_observations` skips redacted rows, so it must now be empty: the
+    // replay stored no second, unredacted copy.
+    assert!(
+        all_observations(&daemon).is_empty(),
+        "a replay stores no second copy"
+    );
+    let row = daemon
+        .open_store()
+        .get_observation_by_id(id)
+        .expect("look up the forgotten row")
+        .expect("the forgotten row still exists");
+    assert!(row.redacted, "the forgotten row stays redacted");
+    assert_eq!(row.content, "[redacted]");
+
+    daemon.join().await;
+}
+
 /// #345: events with different `tool_use_id`s in one session, or the same
 /// `tool_use_id` in different sessions, are distinct rows.
 #[tokio::test]
