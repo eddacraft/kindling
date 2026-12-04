@@ -1056,18 +1056,24 @@ mod tests {
         assert!(result.errors.is_empty(), "{:?}", result.errors);
     }
 
-    #[test]
-    fn import_rejects_summaries_that_fail_write_path_validation() {
-        type Case = (&'static str, fn(&mut Summary));
-        let cases: [Case; 4] = [
+    /// An expected error fragment and the mutation that triggers it.
+    type SummaryCase = (&'static str, fn(&mut Summary));
+
+    /// Summaries the write path would refuse, beyond the future-time rule.
+    fn write_path_summary_cases() -> [SummaryCase; 4] {
+        [
             ("content cannot be empty", |s| s.content = "  ".into()),
             ("capsuleId cannot be empty", |s| s.capsule_id = "".into()),
             ("createdAt must be non-negative", |s| s.created_at = -1),
             ("confidence must be between 0.0 and 1.0", |s| {
                 s.confidence = 1.5
             }),
-        ];
-        for (message, mutate) in cases {
+        ]
+    }
+
+    #[test]
+    fn import_rejects_summaries_that_fail_write_path_validation() {
+        for (message, mutate) in write_path_summary_cases() {
             let mut bundle = seeded().export(export_opts()).unwrap();
             mutate(&mut bundle.dataset.summaries[0]);
             let (_, result) = import_now(&bundle, false);
@@ -1697,5 +1703,277 @@ mod tests {
         clash.dataset.generic_events.as_mut().unwrap()[0].event_id = a_id;
         let err = target.import(&clash, ImportOptions::default()).unwrap_err();
         assert!(err.to_string().contains("\"z\""), "names the key: {err}");
+    }
+
+    // ===== summary validation in "2.0" bundles (#366) =====
+
+    fn future_summary(s: &mut Summary) {
+        s.created_at = NOW + FIVE_MINUTES + 1;
+    }
+
+    /// Every summary rejection, the future-time rule first.
+    fn invalid_summary_cases() -> impl Iterator<Item = SummaryCase> {
+        let future: SummaryCase = ("more than 5 minutes after the import time", future_summary);
+        std::iter::once(future).chain(write_path_summary_cases())
+    }
+
+    /// A "2.0" bundle (live row `a`, tombstone `b`, the seeded entities) plus
+    /// one extra summary `s-bad` changed by `mutate`.
+    fn v2_bundle_with_bad_summary(mutate: fn(&mut Summary)) -> ExportBundle {
+        let (svc, _) = seeded_with_generic();
+        let mut bundle = svc.export(export_opts()).unwrap();
+        assert_eq!(bundle.bundle_version, "2.0");
+        let mut extra = bundle.dataset.summaries[0].clone();
+        extra.id = "s-bad".into();
+        mutate(&mut extra);
+        bundle.dataset.summaries.push(extra);
+        bundle
+    }
+
+    fn assert_nothing_written(target: &mut KindlingService, what: &str) {
+        let stats = target.store().database_stats().unwrap();
+        assert_eq!(
+            (
+                stats.observations,
+                stats.capsules,
+                stats.summaries,
+                stats.pins
+            ),
+            (0, 0, 0, 0),
+            "{what}: entities written"
+        );
+        for key in ["a", "b"] {
+            assert_eq!(
+                lookup(target, key),
+                kindling_types::GenericEventLookup::NotFound,
+                "{what}: {key} written"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_import_skips_an_invalid_summary_and_commits_everything_else() {
+        for (message, mutate) in invalid_summary_cases() {
+            let bundle = v2_bundle_with_bad_summary(mutate);
+            let mut target = KindlingService::open_in_memory().unwrap();
+            let result = target
+                .import_at(&bundle, ImportOptions::default(), NOW)
+                .unwrap();
+            assert_eq!(result.errors.len(), 1, "{message}: {:?}", result.errors);
+            assert!(
+                result.errors[0].starts_with("Failed to import summary s-bad: "),
+                "{message}: {:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[0].contains(message),
+                "{message}: {:?}",
+                result.errors
+            );
+            assert_eq!(
+                (
+                    result.observations,
+                    result.capsules,
+                    result.summaries,
+                    result.pins
+                ),
+                (1, 1, 1, 1),
+                "{message}"
+            );
+            assert_eq!(
+                (result.generic_events, result.generic_events_redacted),
+                (2, 1),
+                "{message}"
+            );
+            let ids: Vec<String> = target
+                .export(export_opts())
+                .unwrap()
+                .dataset
+                .summaries
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+            assert_eq!(ids, vec!["s1".to_string()], "{message}");
+            assert!(matches!(
+                lookup(&mut target, "a"),
+                kindling_types::GenericEventLookup::Found { .. }
+            ));
+            assert!(matches!(
+                lookup(&mut target, "b"),
+                kindling_types::GenericEventLookup::Redacted { .. }
+            ));
+            // Re-import is idempotent and still reports the rejection.
+            let again = target
+                .import_at(&bundle, ImportOptions::default(), NOW)
+                .unwrap();
+            assert_eq!(
+                (again.summaries, again.generic_events, again.errors.len()),
+                (0, 0, 1),
+                "{message}: re-import"
+            );
+        }
+    }
+
+    #[test]
+    fn v2_invalid_generic_row_fails_the_whole_import_despite_an_invalid_summary() {
+        for variant in 0..4 {
+            let mut bundle = v2_bundle_with_bad_summary(future_summary);
+            let mut target = KindlingService::open_in_memory().unwrap();
+            let rows = bundle.dataset.generic_events.as_mut().unwrap();
+            let expect = match variant {
+                0 => {
+                    let a = rows.iter_mut().find(|r| r.key == "a").unwrap();
+                    a.payload = Some(GenericPayload(b"tampered".to_vec()));
+                    "digest"
+                }
+                1 => {
+                    rows.iter_mut().find(|r| r.key == "a").unwrap().key = "has space".into();
+                    "invalid"
+                }
+                2 => {
+                    let a_id = rows.iter().find(|r| r.key == "a").unwrap().event_id.clone();
+                    rows.iter_mut().find(|r| r.key == "b").unwrap().event_id = a_id;
+                    "eventId"
+                }
+                _ => {
+                    // Found inside the transaction, against a stored row.
+                    append(&mut target, "a", b"different payload");
+                    "conflicts with a stored row"
+                }
+            };
+            let err = target
+                .import_at(&bundle, ImportOptions::default(), NOW)
+                .unwrap_err();
+            assert!(err.to_string().contains(expect), "variant {variant}: {err}");
+            if variant == 3 {
+                let stats = target.store().database_stats().unwrap();
+                assert_eq!(
+                    (
+                        stats.observations,
+                        stats.capsules,
+                        stats.summaries,
+                        stats.pins
+                    ),
+                    (0, 0, 0, 0),
+                    "variant {variant}: entities written"
+                );
+                assert_eq!(
+                    lookup(&mut target, "b"),
+                    kindling_types::GenericEventLookup::NotFound
+                );
+            } else {
+                assert_nothing_written(&mut target, &format!("variant {variant}"));
+            }
+        }
+    }
+
+    #[test]
+    fn v2_dry_run_reports_summary_errors_and_generic_findings_without_writing() {
+        // Invalid summary, valid generic rows.
+        let bundle = v2_bundle_with_bad_summary(future_summary);
+        let mut target = KindlingService::open_in_memory().unwrap();
+        let dry = target
+            .import_at(&bundle, ImportOptions { dry_run: true }, NOW)
+            .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(
+            (dry.observations, dry.capsules, dry.summaries, dry.pins),
+            (1, 1, 1, 1)
+        );
+        assert_eq!((dry.generic_events, dry.generic_events_redacted), (2, 1));
+        assert_eq!(dry.errors.len(), 1, "{:?}", dry.errors);
+        assert!(dry.errors[0].contains("s-bad"));
+        assert_nothing_written(&mut target, "dry run");
+        let real = target
+            .import_at(&bundle, ImportOptions::default(), NOW)
+            .unwrap();
+        assert_eq!(real.errors, dry.errors, "dry-run parity of errors");
+        assert_eq!(real.summaries, dry.summaries, "dry-run parity of summaries");
+
+        // Invalid summary and invalid generic row: both reported, no Err.
+        let mut bundle = v2_bundle_with_bad_summary(future_summary);
+        bundle
+            .dataset
+            .generic_events
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.key == "a")
+            .unwrap()
+            .payload = Some(GenericPayload(b"tampered".to_vec()));
+        let mut target = KindlingService::open_in_memory().unwrap();
+        let dry = target
+            .import_at(&bundle, ImportOptions { dry_run: true }, NOW)
+            .unwrap();
+        assert_eq!(dry.errors.len(), 2, "{:?}", dry.errors);
+        assert!(dry.errors[0].contains("s-bad"), "{:?}", dry.errors);
+        assert!(dry.errors[1].contains("digest"), "{:?}", dry.errors);
+        assert_eq!(dry.summaries, 1);
+        assert_nothing_written(&mut target, "dry run with an invalid generic row");
+    }
+
+    #[test]
+    fn v2_tombstone_precedence_holds_with_an_invalid_summary_in_the_bundle() {
+        use kindling_types::GenericEventLookup as L;
+        let mut source = seeded();
+        append(&mut source, "l", b"live");
+        let live_export = source.export(export_opts()).unwrap();
+        let mut bad = live_export.dataset.summaries[0].clone();
+        bad.id = "s-bad".into();
+        future_summary(&mut bad);
+
+        // Incoming live row against a stored tombstone: never resurrected.
+        let mut live_bundle = live_export.clone();
+        live_bundle.dataset.summaries.push(bad.clone());
+        let mut target = KindlingService::open_in_memory().unwrap();
+        target
+            .import_at(&live_export, ImportOptions::default(), NOW)
+            .unwrap();
+        target
+            .forget_generic_event("example.audit", "l", 400)
+            .unwrap();
+        let result = target
+            .import_at(&live_bundle, ImportOptions::default(), NOW)
+            .unwrap();
+        assert_eq!(
+            (result.generic_events, result.generic_events_redacted),
+            (0, 0)
+        );
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(matches!(
+            lookup(&mut target, "l"),
+            L::Redacted {
+                redacted_at: 400,
+                ..
+            }
+        ));
+
+        // Incoming tombstone against a stored live row: redacts; the summary
+        // is still rejected.
+        let mut target = KindlingService::open_in_memory().unwrap();
+        target
+            .import_at(&live_export, ImportOptions::default(), NOW)
+            .unwrap();
+        assert!(matches!(lookup(&mut target, "l"), L::Found { .. }));
+        source
+            .forget_generic_event("example.audit", "l", 300)
+            .unwrap();
+        let mut tomb_bundle = source.export(export_opts()).unwrap();
+        tomb_bundle.dataset.summaries.push(bad);
+        let result = target
+            .import_at(&tomb_bundle, ImportOptions::default(), NOW)
+            .unwrap();
+        assert_eq!(
+            (result.generic_events, result.generic_events_redacted),
+            (0, 1)
+        );
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(matches!(
+            lookup(&mut target, "l"),
+            L::Redacted {
+                redacted_at: 300,
+                ..
+            }
+        ));
     }
 }

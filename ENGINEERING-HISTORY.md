@@ -375,6 +375,10 @@ at each release; older distribution approaches may now be superseded.
   `crates/kindling-service/src/export.rs` (tolerance boundary, each validator
   rule, mixed bundle, dry run, current-summary selection) and
   `crates/kindling/tests/cli.rs` (`import --json` with a future-dated summary).
+  The `v2_*` tests in `export.rs` cover "2.0" bundles with generic events: an
+  invalid summary is skipped while everything else commits, an invalid
+  generic row still fails the whole import, a dry run reports both, and
+  tombstone precedence is unchanged.
 - **VS Code Search Memory renders all three retrieval tiers (#363).**
   The `kindling.search` command rendered `result.candidates` inline in
   `extension.ts` and never read `pins` or `currentSummary`. Once #351 filled
