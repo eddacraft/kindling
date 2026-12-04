@@ -127,7 +127,7 @@ at each release; older distribution approaches may now be superseded.
   resize. JSON output is rejected before opening the database.
 - **Daemon recovery of abandoned session capsules (#358).** Nothing closed a
   Claude Code session capsule whose session ended without `SessionEnd`. The
-  daemon now closes an open `session` capsule once its last activity is older
+  daemon now closes an open hook `session` capsule once its last activity is older
   than the threshold (24 h, or `KINDLING_ABANDONED_CAPSULE_HOURS` in whole
   hours; an invalid value logs one stderr line and uses 24). Last activity is
   the newest of `opened_at`, the newest observation with the capsule's
@@ -135,6 +135,19 @@ at each release; older distribution approaches may now be superseded.
   attached to the capsule (a seek on the `capsule_observations` primary key),
   so capsules without a session id are covered too. Idle time is the only
   rule; a new session never closes another. No schema change.
+  - **Eligibility:** idle is not abandoned for a capsule a client still holds,
+    so only capsules opened by the Claude Code hooks are eligible. The
+    `capsules` table has no origin column, but the hook has always opened its
+    capsules with the intent `Claude Code session`, and the adapters use other
+    intents (`VS Code editor session`, `OpenCode session`; the CLI and SDK
+    callers pass their own). The intent is now one public constant,
+    `kindling_types::CLAUDE_CODE_SESSION_INTENT` (the one crate both the hook
+    and the store depend on), and the eligibility SQL binds it as
+    `c.intent = :intent` in both the candidate listing and the per-capsule
+    re-check. Legacy `session-<ms>` ids came from the hook's pre-#350 fallback
+    with the same intent, so they are closed too. A capsule with any other
+    intent stays open, as before. Closing SDK-held capsules waits until the
+    adapters handle expiry and reopening.
   - **Store:** `abandoned_session_capsules(cutoff, limit)`,
     `open_session_capsule_last_activity(id)` and
     `recent_observations_for_context(scope, limit)` (additive;
@@ -149,15 +162,22 @@ at each release; older distribution approaches may now be superseded.
     capsule at the recovery time with no summary. A pass with nothing to close
     writes nothing. `RECOVERY_CLOSE_SOURCE_EVENT` is exported, and
     `session_start_context` skips observations carrying it.
-  - **Daemon:** the request that first opens a project runs one pass after the
-    registry lock is released. `serve` also spawns a task that runs a pass over
-    every open project each `RECOVERY_PERIOD` (1 h) and is aborted when `serve`
-    returns. That task runs on the blocking pool without a `RequestGuard`, so
-    it never touches the idle-shutdown clock: with the default 30-minute idle
-    timeout the first-open pass does most of the work, and a daemon with a
-    longer timeout still shuts down. A pass closes at most 500 capsules, oldest
-    first, and takes the writer lock per capsule rather than for the whole
-    pass, so hook writes interleave with it. The threshold is read from the
+  - **Daemon:** opening a project starts one pass with `spawn_blocking` after
+    the registry lock is released; the opening request does not wait for it
+    (the hook's 3 s request and 500 ms capsule-lookup timeouts would otherwise
+    fail on a backlog). `serve` also spawns a task that runs a pass over every
+    open project each `RECOVERY_PERIOD` (1 h). Both run on the blocking pool
+    without a `RequestGuard`, so they never touch the idle-shutdown clock: with
+    the default 30-minute idle timeout the first-open pass does most of the
+    work, and a daemon with a longer timeout still shuts down. Aborting a tokio
+    task does not stop a closure already on the blocking pool, so `AppState`
+    carries an `Arc<AtomicBool>` cancel flag that `serve` sets on return; both
+    passes check it before each capsule. A pass lists candidates on a pooled
+    reader (safe because each close re-checks in its own write transaction),
+    closes at most 500 capsules, oldest first, and takes the writer lock per
+    capsule, yielding after each release because `std::sync::Mutex` is not
+    fair, so hook writes interleave with it. With 500 abandoned capsules the
+    first request returns in a few milliseconds in the test suite. The threshold is read from the
     environment into a private `AppState` field because `ServerConfig` is not
     `#[non_exhaustive]`. `kindling-runtime`'s in-process daemon gets the same
     behaviour; embedded CLI paths do not sweep.
