@@ -147,7 +147,14 @@ at each release; older distribution approaches may now be superseded.
     re-check. Legacy `session-<ms>` ids came from the hook's pre-#350 fallback
     with the same intent, so they are closed too. A capsule with any other
     intent stays open, as before. Closing SDK-held capsules waits until the
-    adapters handle expiry and reopening.
+    adapters handle expiry and reopening. The intent is reserved: a capsule
+    any other caller opens with it (`kindling capsule open --intent`) is
+    eligible.
+  - **After recovery:** capture hooks never open a capsule, so a session that
+    carries on stores its observations unattached (scoped by `session_id`,
+    searchable) until the next SessionStart (resume or compaction) opens a new
+    capsule. An append racing the close can be attached to the just-closed
+    capsule after the recovery note; it is kept.
   - **Store:** `abandoned_session_capsules(cutoff, limit)`,
     `open_session_capsule_last_activity(id)` and
     `recent_observations_for_context(scope, limit)` (additive;
@@ -175,8 +182,9 @@ at each release; older distribution approaches may now be superseded.
     passes check it before each capsule. A pass lists candidates on a pooled
     reader (safe because each close re-checks in its own write transaction),
     closes at most 500 capsules, oldest first, and takes the writer lock per
-    capsule, yielding after each release because `std::sync::Mutex` is not
-    fair, so hook writes interleave with it. With 500 abandoned capsules the
+    capsule, pausing 1 ms after each release (`RECOVERY_CAPSULE_PAUSE`)
+    because `std::sync::Mutex` is not fair and a yield does not hand a futex
+    mutex to a waiter, so hook writes interleave with it. With 500 abandoned capsules the
     first request returns in a few milliseconds in the test suite. The threshold is read from the
     environment into a private `AppState` field because `ServerConfig` is not
     `#[non_exhaustive]`. `kindling-runtime`'s in-process daemon gets the same

@@ -55,7 +55,11 @@ activity for 24 hours (`KINDLING_ABANDONED_CAPSULE_HOURS`), which covers
 sessions that ended without a `SessionEnd`. It first attaches a `message`
 observation with provenance `sourceEvent: "recovery-close"` that explains the
 close. Capsules opened by an editor, an SDK adapter or the CLI are never closed
-this way.
+this way. The intent `Claude Code session` is reserved for the hooks: a capsule
+opened with it by any other caller (for example `kindling capsule open
+--intent`) is eligible for recovery. If the session carries on after recovery,
+its new observations are stored unattached (still scoped by `session_id` and
+searchable) until the next SessionStart opens a new capsule.
 
 **Summary**
 : A condensed description of a capsule. It has `content`, a `confidence` in
@@ -159,8 +163,8 @@ HTTP/1 over a Unix domain socket (`~/.kindling/kindling.sock`, mode `0600`). On
 Windows it uses loopback TCP with a bearer token. It keeps one service per
 project and shuts down after 30 idle minutes by default. When it opens a
 project, and then hourly, it closes abandoned hook session capsules in the
-background (see **Capsule status**). All data goes through the daemon so that several tools can write at
-once safely.
+background (see **Capsule status**). All data goes through the daemon so that
+several tools can write at once safely.
 
 **Embedded**
 : Running `kindling-service` in-process, with no daemon and no IPC. Use it only
