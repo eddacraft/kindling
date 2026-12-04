@@ -1154,6 +1154,7 @@ mod tests {
                     max_candidates: None,
                     include_redacted: None,
                     query_mode: None,
+                    ..Default::default()
                 },
                 NOW,
             )
