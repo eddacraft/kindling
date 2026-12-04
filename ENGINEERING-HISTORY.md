@@ -191,6 +191,23 @@ at each release; older distribution approaches may now be superseded.
     behaviour; embedded CLI paths do not sweep.
   - The recovery note is an FTS-indexed `message`, so a search for words in it
     can match it. That is intended: it explains the close.
+  - **Operations notes** (Council assurance, 2026-12-04). The idle threshold
+    is exclusive in both the listing and the re-check: activity exactly at the
+    threshold keeps a capsule open (service tests pin both comparisons). The
+    candidate listing scans the open hook capsules and computes their activity
+    with correlated subqueries; a probe with 2,000 open capsules of 300
+    attached observations each (320 MB) took about 0.7 s warm. It runs on a
+    pooled reader, so it blocks no append, but it holds one of the project's
+    four readers meanwhile and the cancel flag is not checked during it. On
+    shutdown `serve` sets the cancel flag and returns without awaiting the
+    blocking pass, after releasing the PID lock and socket. The pass can
+    therefore outlive `serve` by at most the rest of one listing or one
+    capsule transaction, and a newly auto-spawned daemon can briefly open the
+    same database meanwhile; SQLite's busy timeout serialises the two writers.
+    With the default 30-minute idle timeout the hourly pass seldom fires, so a
+    backlog above 500 drains about 500 capsules per daemon start. An
+    auto-spawned daemon discards stderr, so a pass leaves no log beyond its
+    recovery notes.
 
 ### Changed
 

@@ -1816,6 +1816,75 @@ fn recovery_pass_with_nothing_to_do_writes_nothing() {
     );
 }
 
+/// Idle means idle for *more than* the threshold: activity exactly `idle_ms`
+/// ago keeps a capsule open, and one millisecond earlier closes it. Pins the
+/// listing query's boundary.
+#[test]
+fn recovery_threshold_boundary_is_exclusive() {
+    let svc = service();
+    let at_limit_scope = session_scope("s-at-limit");
+    let past_limit_scope = session_scope("s-past-limit");
+    let at_limit = open_at(
+        &svc,
+        CapsuleType::Session,
+        at_limit_scope.clone(),
+        NOW - 30 * HOUR,
+    );
+    let past_limit = open_at(
+        &svc,
+        CapsuleType::Session,
+        past_limit_scope.clone(),
+        NOW - 30 * HOUR,
+    );
+    observe_at(&svc, at_limit_scope, NOW - DAY, None);
+    observe_at(&svc, past_limit_scope, NOW - DAY - 1, None);
+
+    let listed = svc
+        .abandoned_session_capsules_at(NOW, DAY, 500)
+        .expect("list");
+    assert_eq!(listed, vec![past_limit.clone()]);
+
+    let closed = svc
+        .recover_abandoned_capsules_at(NOW, DAY, 500)
+        .expect("recover");
+    assert_eq!(closed, vec![past_limit.clone()]);
+    assert_eq!(status_of(&svc, &at_limit), CapsuleStatus::Open);
+    assert_eq!(status_of(&svc, &past_limit), CapsuleStatus::Closed);
+}
+
+/// The per-capsule re-check uses the same exclusive boundary as the listing,
+/// so a capsule whose last activity is exactly `idle_ms` ago is not closed
+/// even when it is passed in directly.
+#[test]
+fn recover_one_capsule_keeps_activity_exactly_at_the_threshold() {
+    let svc = service();
+    let at_limit_scope = session_scope("s-at-limit");
+    let past_limit_scope = session_scope("s-past-limit");
+    let at_limit = open_at(
+        &svc,
+        CapsuleType::Session,
+        at_limit_scope.clone(),
+        NOW - 30 * HOUR,
+    );
+    let past_limit = open_at(
+        &svc,
+        CapsuleType::Session,
+        past_limit_scope.clone(),
+        NOW - 30 * HOUR,
+    );
+    observe_at(&svc, at_limit_scope, NOW - DAY, None);
+    observe_at(&svc, past_limit_scope, NOW - DAY - 1, None);
+
+    assert!(!svc
+        .recover_abandoned_capsule_at(&at_limit, NOW, DAY)
+        .expect("recover at limit"));
+    assert_eq!(status_of(&svc, &at_limit), CapsuleStatus::Open);
+    assert!(svc
+        .recover_abandoned_capsule_at(&past_limit, NOW, DAY)
+        .expect("recover past limit"));
+    assert_eq!(status_of(&svc, &past_limit), CapsuleStatus::Closed);
+}
+
 #[test]
 fn recover_one_capsule_rechecks_activity_since_it_was_listed() {
     let svc = service();
