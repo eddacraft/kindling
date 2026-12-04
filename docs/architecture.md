@@ -169,7 +169,7 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 
 **v1 endpoints** (camelCase JSON; `X-Kindling-Project` required on all data endpoints, not on health):
 
-`/v1/retrieve` takes `RetrieveOptions`. Its optional `queryMode` is `"literal"` (the default) or `"advanced"` (FTS5 syntax); see [Query interpretation](retrieval-contract.md#query-interpretation).
+`/v1/retrieve` takes `RetrieveOptions`. Its optional `queryMode` is `"literal"` (the default) or `"advanced"` (FTS5 syntax); see [Query interpretation](retrieval-contract.md#query-interpretation). Its optional `excludeSessionIds` (a string array, empty by default) drops those sessions' observations and summaries from the search hits (tier 3); pins and the current summary are unaffected. See [Excluding Sessions](retrieval-contract.md#excluding-sessions).
 
 | Method | Path                          | Purpose                                             |
 | ------ | ----------------------------- | --------------------------------------------------- |
