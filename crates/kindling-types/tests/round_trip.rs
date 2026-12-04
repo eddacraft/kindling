@@ -433,3 +433,37 @@ fn retrieve_query_mode_wire_format() {
     )
     .is_err());
 }
+
+#[test]
+fn retrieve_exclude_session_ids_wire_format() {
+    let absent_json = json!({"query": "q", "scopeIds": {}});
+    let absent: RetrieveOptions =
+        serde_json::from_value(absent_json.clone()).expect("exclusion list is optional");
+    assert!(absent.exclude_session_ids.is_empty());
+    // Absent and empty both re-serialise without the key, byte-identical.
+    assert_eq!(serde_json::to_value(&absent).unwrap(), absent_json);
+    let empty: RetrieveOptions =
+        serde_json::from_value(json!({"query": "q", "scopeIds": {}, "excludeSessionIds": []}))
+            .unwrap();
+    assert_eq!(empty, absent);
+
+    let set_json = json!({"query": "q", "scopeIds": {}, "excludeSessionIds": ["a", "b"]});
+    let set: RetrieveOptions = serde_json::from_value(set_json.clone()).unwrap();
+    assert_eq!(
+        set.exclude_session_ids,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    assert_eq!(serde_json::to_value(&set).unwrap(), set_json);
+
+    let provider: ProviderSearchOptions =
+        serde_json::from_value(json!({"query": "q", "scopeIds": {}})).unwrap();
+    assert!(provider.exclude_session_ids.is_empty());
+    assert!(serde_json::to_value(&provider)
+        .unwrap()
+        .get("excludeSessionIds")
+        .is_none());
+    let provider: ProviderSearchOptions =
+        serde_json::from_value(json!({"query": "q", "scopeIds": {}, "excludeSessionIds": ["a"]}))
+            .unwrap();
+    assert_eq!(provider.exclude_session_ids, vec!["a".to_string()]);
+}

@@ -253,6 +253,7 @@ async fn spooled_append_round_trip() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve");
@@ -350,6 +351,7 @@ async fn spool_buffers_while_offline_then_drains_on_flush() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve after drain");

@@ -113,6 +113,7 @@ async fn warm_call_round_trip_all_methods() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve");
@@ -164,6 +165,7 @@ async fn forget_redacts_observation() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve before forget");
@@ -187,6 +189,7 @@ async fn forget_redacts_observation() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve after forget");
@@ -572,6 +575,7 @@ async fn per_project_isolation_via_client() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve under B");
@@ -590,6 +594,7 @@ async fn per_project_isolation_via_client() {
             max_candidates: None,
             include_redacted: None,
             query_mode: None,
+            exclude_session_ids: Vec::new(),
         })
         .await
         .expect("retrieve under A");
@@ -898,4 +903,49 @@ async fn invalid_project_header_is_invalid_request() {
         }
         other => panic!("expected InvalidRequest, got {other:?}"),
     }
+}
+
+/// GH-347: `exclude_session_ids` travels in the `POST /v1/retrieve` body and
+/// the daemon leaves those sessions out of the candidates.
+#[tokio::test]
+async fn retrieve_excludes_sessions_over_the_daemon() {
+    let daemon = TestDaemon::start().await;
+    let client = daemon.client(PROJECT_A);
+    let mut ids = Vec::new();
+    for session in ["current", "old-session"] {
+        let mut input = message_input(&format!("parser error note from {session}"));
+        input.scope_ids.session_id = Some(session.to_string());
+        let obs = client
+            .append_observation(input, None, None)
+            .await
+            .expect("append observation")
+            .observation;
+        ids.push(obs.id);
+    }
+    let options = |exclude: Vec<String>| kindling_types::RetrieveOptions {
+        query: "parser error".to_string(),
+        scope_ids: ScopeIds::default(),
+        token_budget: None,
+        max_candidates: None,
+        include_redacted: None,
+        query_mode: None,
+        exclude_session_ids: exclude,
+    };
+
+    let all = client
+        .retrieve(options(Vec::new()))
+        .await
+        .expect("retrieve");
+    let mut all_ids: Vec<String> = all.candidates.iter().map(|c| c.entity_id()).collect();
+    all_ids.sort();
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(all_ids, expected);
+
+    let prior = client
+        .retrieve(options(vec!["current".to_string()]))
+        .await
+        .expect("retrieve excluding current");
+    let prior_ids: Vec<String> = prior.candidates.iter().map(|c| c.entity_id()).collect();
+    assert_eq!(prior_ids, vec![ids[1].clone()]);
 }

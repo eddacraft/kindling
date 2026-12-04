@@ -24,6 +24,7 @@ pub struct RetrieveOptions {
     pub max_candidates: Option<usize>,  // Max candidates from provider (the bounded-result knob)
     pub include_redacted: Option<bool>, // Include redacted observations (default: false)
     pub query_mode: Option<QueryMode>,  // Literal (default) or Advanced; see "Query interpretation"
+    pub exclude_session_ids: Vec<String>, // Sessions left out of tier 3 (default empty); see "Excluding sessions"
 }
 
 pub struct RetrieveResult {
@@ -159,6 +160,7 @@ Retrieval results are organized in a **three-tier structure**:
 - Scoped by `scopeIds`
 - Excludes redacted observations (unless `include_redacted = true`)
 - Excludes entities already in pins or current summary (deduplication)
+- Excludes observations and summaries from the sessions in `excludeSessionIds` (see [Excluding Sessions](#excluding-sessions))
 
 **Ordering:** By relevance score (highest first); ties are broken as described under [Local FTS Provider](#local-fts-provider)
 
@@ -193,6 +195,7 @@ pub struct ProviderSearchOptions {
     pub exclude_ids: Vec<String>,   // for deduplication
     pub include_redacted: bool,
     pub query_mode: QueryMode,      // Literal (default) or Advanced
+    pub exclude_session_ids: Vec<String>, // sessions to leave out (default empty)
     pub retrieve_at: i64,           // explicit "now" (epoch ms) — recency + determinism
 }
 
@@ -363,6 +366,35 @@ Adapters typically scope retrieval to:
 ```
 
 This ensures session isolation (no cross-session leakage) and repository isolation (no cross-repo leakage).
+
+### Excluding Sessions
+
+`excludeSessionIds` (Rust: `exclude_session_ids`, default empty) asks for
+"everything except these sessions", for example the earlier sessions' context
+in the middle of the current one. On the CLI it is
+`kindling search --exclude-session <id>`, repeatable.
+
+```jsonc
+// Everything in the repo except what session "current" captured
+{ "query": "parser error", "scopeIds": { "repoId": "/repo" }, "excludeSessionIds": ["current"] }
+```
+
+- **Tier 3 only.** The provider drops observations whose `session_id`, and
+  summaries whose capsule's `session_id`, is in the list. Pins and the
+  current summary ignore it: they are user-curated and non-evictable.
+- **Rows without a session id are kept.** The filter is
+  `(session_id IS NULL OR session_id NOT IN (…))`.
+- **In the candidate SQL.** It filters the candidate scan, so ranking stays
+  exact, `max_candidates` still returns a prefix of the full ranking, and the
+  recent window never returns an excluded session. BM25 is normalised over
+  the filtered set, so scores of the remaining rows can differ from an
+  unexcluded search.
+- **Absent or empty changes nothing.** The request then runs exactly the SQL
+  it ran before the field existed, and `excludeSessionIds` is not serialised.
+- It combines with `scopeIds` by AND: excluding the session that `sessionId`
+  selects returns no candidates.
+- Each id is one SQL parameter, so a list past SQLite's parameter limit fails
+  the request. `provenance` does not echo the list.
 
 ## Token Budget and Truncation
 

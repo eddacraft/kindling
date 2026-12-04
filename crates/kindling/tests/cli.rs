@@ -1323,3 +1323,75 @@ fn tui_rejects_json_before_opening_database() {
         .unwrap()
         .contains("does not support --json"));
 }
+
+// --- GH-347: exclude sessions from retrieval candidates ----------------------
+
+/// Session ids of the candidates in a `search --json` result.
+fn candidate_sessions(v: &serde_json::Value) -> Vec<String> {
+    v["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            c["entity"]["scopeIds"]["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn search_exclude_session_leaves_out_the_current_session() {
+    let env = CliEnv::new();
+    assert_success(&env.run_db(&[
+        "log",
+        "parser error path fixed by bounding the lookahead",
+        "--session",
+        "old-session",
+    ]));
+    // The issue captures these through `kindling hook post-tool-use`; `log`
+    // stores the same matching content in session `current` without a daemon.
+    assert_success(&env.run_db(&["log", "rg 'parser error' src/", "--session", "current"]));
+    assert_success(&env.run_db(&[
+        "log",
+        "kindling search parser error",
+        "--session",
+        "current",
+    ]));
+
+    let all = env.run_db(&["search", "parser error", "--all-repos", "--json"]);
+    assert_success(&all);
+    assert_eq!(candidate_sessions(&json_stdout(&all)).len(), 3);
+
+    let out = env.run_db(&[
+        "search",
+        "parser error",
+        "--all-repos",
+        "--exclude-session",
+        "current",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(candidate_sessions(&json_stdout(&out)), vec!["old-session"]);
+}
+
+#[test]
+fn search_exclude_session_is_repeatable() {
+    let env = CliEnv::new();
+    for session in ["a", "b", "c"] {
+        assert_success(&env.run_db(&["log", "lantern note", "--session", session]));
+    }
+    let out = env.run_db(&[
+        "search",
+        "lantern",
+        "--all-repos",
+        "--exclude-session",
+        "a",
+        "--exclude-session",
+        "b",
+        "--json",
+    ]);
+    assert_success(&out);
+    assert_eq!(candidate_sessions(&json_stdout(&out)), vec!["c"]);
+}

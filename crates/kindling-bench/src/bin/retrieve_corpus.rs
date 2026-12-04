@@ -5,6 +5,7 @@
 //! ```
 //!
 //! `scope` is `session=<id>`, `repo=<id>`, a bare repo id, or `-` for none.
+//! `EXCLUDE_SESSIONS=a,b` (optional) sets `excludeSessionIds`.
 //!
 //! Prints one JSON line per query with p50, min and max in milliseconds, the
 //! candidate count and the ordered candidate ids, so two builds can be
@@ -48,6 +49,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             },
         },
     };
+    let exclude_session_ids: Vec<String> = std::env::var("EXCLUDE_SESSIONS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+        .collect();
     let max: u32 = args[4].parse()?;
     let reps: usize = args[5].parse()?;
     if reps == 0 {
@@ -66,6 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             max_candidates: Some(max),
             include_redacted: Some(false),
             query_mode: None,
+            exclude_session_ids: exclude_session_ids.clone(),
         };
         let mut ids = Vec::new();
         let mut times = Vec::with_capacity(reps);

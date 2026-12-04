@@ -204,6 +204,36 @@ describe.skipIf(!HAS_BINARY)('Kindling thin client — error mapping', () => {
   });
 });
 
+describe.skipIf(!HAS_BINARY)('Kindling thin client — excludeSessionIds', () => {
+  it('sends excludeSessionIds so the daemon leaves those sessions out', async () => {
+    const { client } = freshClient();
+    const ids: Record<string, string> = {};
+    for (const sessionId of ['current', 'old-session']) {
+      const observation = await client.appendObservation({
+        kind: 'message',
+        content: `parser error note from ${sessionId}`,
+        scopeIds: { sessionId, repoId: PROJECT_ROOT },
+      });
+      ids[sessionId] = observation.id;
+    }
+    const candidateIds = (result: Awaited<ReturnType<typeof client.retrieve>>) =>
+      result.candidates.map((c) => c.entity.id).sort();
+
+    const all = await client.retrieve({
+      query: 'parser error',
+      scopeIds: { repoId: PROJECT_ROOT },
+    });
+    expect(candidateIds(all)).toEqual([ids['current'], ids['old-session']].sort());
+
+    const prior = await client.retrieve({
+      query: 'parser error',
+      scopeIds: { repoId: PROJECT_ROOT },
+      excludeSessionIds: ['current'],
+    });
+    expect(candidateIds(prior)).toEqual([ids['old-session']]);
+  });
+});
+
 describe('@eddacraft/kindling package — no native modules', () => {
   it('declares zero native dependencies', () => {
     const pkg = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')) as {

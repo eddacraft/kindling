@@ -125,6 +125,57 @@ at each release; older distribution approaches may now be superseded.
   only visible result rows are rendered. Scroll bounds use ratatui's rendered
   line count (the `unstable-rendered-line-info` feature) and are refreshed on
   resize. JSON output is rejected before opening the database.
+- **Exclude sessions from retrieval candidates (#347).** `RetrieveOptions`
+  and `ProviderSearchOptions` gain `exclude_session_ids: Vec<Id>`
+  (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`, wire
+  `excludeSessionIds`, ts-rs `excludeSessionIds?: Array<string>`). The CLI
+  adds `kindling search --exclude-session <id>` (repeatable) on both the
+  embedded and `--via-daemon` paths. `/v1/retrieve` needs no handler change;
+  the Rust client and the thin TS client forward the options unchanged.
+  - **Where it applies.** The orchestrator copies the list into
+    `ProviderSearchOptions`; pins and the current-summary tier ignore it.
+    `candidate_query` appends
+    `AND (x.session_id IS NULL OR x.session_id NOT IN (?, …))`, with `x` = `m`
+    (`observation_meta`, or `observations` on an unmigrated revision-7 store)
+    for observations and `c` (the summary's capsule) for summaries. The
+    `IS NULL` arm keeps session-less rows, which `NOT IN` alone would drop.
+    The parameters follow the `exclude_ids` ones. An empty list adds no SQL
+    and no parameters, so requests without it run the same statement as
+    before.
+  - **Ranking.** The filter sits in the candidate scan, so BM25 normalisation
+    runs over the filtered set, a limited result is a prefix of the unlimited
+    one, and the recent window counts only rows that survive it: excluding
+    the session that holds most window matches makes the window thin and the
+    search falls back to the exact path. The session rowid span is unchanged.
+  - **Semver.** The new field breaks struct-literal callers, as `query_mode`
+    does in this release, so both ship in 0.5.0, not a 0.4.x patch.
+    `ProviderSearchOptions` changes too because `RetrievalProvider::search`
+    only receives that struct. Both structs now derive `Default` (every field
+    is defaultable), so `..Default::default()` is the migration pattern and
+    keeps literals compiling when later optional fields arrive. Their rustdoc
+    says so; the line is gated off under the `ts-rs` feature so the TS
+    bindings stay unchanged. `#[non_exhaustive]` was rejected: adding it is
+    itself a break for struct-literal callers, not a workaround (maintainer
+    decision on #371).
+  - **Cost** (`retrieve_corpus`, 220k-observation corpus, `max_candidates`
+    10, median of three interleaved rounds of the p50 over 20 reps, host load
+    about 20; excluding 1 = the most recent session, 50 = repo0's 50 most
+    recent sessions):
+
+    | Scope, word share | `main`  | 0 ids   | 1 id    | 50 ids  |
+    | ----------------- | ------- | ------- | ------- | ------- |
+    | all, 50%          | 42.5 ms | 42.6 ms | 43.6 ms | 44.9 ms |
+    | all, 10%          | 12.7 ms | 12.6 ms | 12.9 ms | 13.2 ms |
+    | all, 1%           | 3.6 ms  | 3.6 ms  | 3.9 ms  | 4.0 ms  |
+    | repo, 50%         | 22.3 ms | 22.5 ms | 22.6 ms | 19.9 ms |
+    | repo, 10%         | 8.6 ms  | 8.6 ms  | 8.6 ms  | 17.4 ms |
+    | repo, 1%          | 2.4 ms  | 2.1 ms  | 2.3 ms  | 2.4 ms  |
+
+    With no ids, timings and candidate ids match `main`. One id costs up to
+    about 0.3 ms. The repo-scope 10% word with 50 ids is the
+    window fallback above: those sessions held most of the repo's last 30
+    days, so the search ranks exactly. `provenance` does not echo the list;
+    a list past SQLite's parameter limit fails the request.
 
 ### Changed
 
