@@ -190,6 +190,47 @@ pub fn validate_summary(
     })
 }
 
+/// How far past the import time an imported summary's `created_at` may be.
+///
+/// Bundles move between machines whose clocks can disagree slightly, so a
+/// small skew is tolerated. Anything later is rejected (never clamped, which
+/// would invent data): a far-future `created_at` would otherwise stay the
+/// current summary for its scope indefinitely.
+const IMPORT_FUTURE_TOLERANCE_MS: Timestamp = 5 * 60 * 1000;
+
+/// Validate a summary restored by import as of the import time `now`.
+///
+/// Runs the write-path [`validate_summary`] rules on the summary as given,
+/// then rejects a `created_at` more than [`IMPORT_FUTURE_TOLERANCE_MS`] after
+/// `now`. Exactly `now + 5 minutes` is accepted.
+pub(crate) fn validate_imported_summary(
+    summary: &Summary,
+    now: Timestamp,
+) -> Result<(), Vec<ValidationError>> {
+    validate_summary(
+        SummaryInput {
+            id: Some(summary.id.clone()),
+            capsule_id: summary.capsule_id.clone(),
+            content: summary.content.clone(),
+            confidence: summary.confidence,
+            created_at: Some(summary.created_at),
+            evidence_refs: summary.evidence_refs.clone(),
+        },
+        now,
+    )?;
+    if summary.created_at > now.saturating_add(IMPORT_FUTURE_TOLERANCE_MS) {
+        return Err(vec![error_with(
+            "createdAt",
+            &format!(
+                "createdAt {} is more than 5 minutes after the import time {now}",
+                summary.created_at
+            ),
+            Value::from(summary.created_at),
+        )]);
+    }
+    Ok(())
+}
+
 /// Validate + normalise a pin input as of `now`.
 ///
 /// Defaults: `id` → `pin_<uuid>`, `created_at` → `now`.
