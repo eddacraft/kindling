@@ -1450,9 +1450,18 @@ async fn redelivered_tool_event_does_not_undo_forget() {
     assert!(ok, "hook should exit 0");
     // UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:s1:toolu_01").
     let id = "9058e31e-e2c9-5749-8ecc-f8d33cd4b31d";
-    daemon
-        .open_store()
-        .redact_observation(id)
+    // Forget through the daemon's forget endpoint, as `kindling --via-daemon
+    // forget` and the SDK do. The client is pinned to this test daemon's
+    // socket and never spawns one, so it cannot reach a real daemon.
+    let mut config = kindling_client::ClientConfig::defaults().expect("client config");
+    config.socket_path = daemon.socket_path.clone();
+    config.project_root = REPO_ROOT.to_string();
+    config.spawn = kindling_client::Spawner::custom(|| {
+        Err(std::io::Error::other("e2e: never spawn a daemon"))
+    });
+    kindling_client::Client::with_config(config)
+        .forget(id)
+        .await
         .expect("forget the stored event");
 
     // The same event again, and a re-send whose content differs.

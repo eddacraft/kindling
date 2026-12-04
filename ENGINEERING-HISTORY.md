@@ -315,7 +315,8 @@ at each release; older distribution approaches may now be superseded.
 - **Deterministic ids for Claude Code tool events (#345).** `map_tool_use`
   (`crates/kindling/src/hook/mapping.rs`) sets the observation id to
   `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`
-  when the raw payload carries both values non-empty; otherwise the id stays
+  when the raw payload carries both values and neither is blank (whitespace-only
+  counts as missing, as for the session capsule); otherwise the id stays
   `None` and the server assigns a random v4 id. The namespace is the fixed
   constant `763d83a8-fae6-4fde-b246-2454b1e374d2`; changing it would re-key
   every hook id and break dedup across versions. `HookInput` reads

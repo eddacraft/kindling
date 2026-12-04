@@ -78,13 +78,26 @@ const HOOK_HARNESS: &str = "claude-code";
 /// The deterministic id of a tool event:
 /// `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`,
 /// from the raw payload values. `None` (a server-assigned random id) unless
-/// both are present and non-empty.
+/// both are present and not blank; a whitespace-only value counts as missing,
+/// as it does for the session capsule. A non-blank value goes into the key
+/// untrimmed.
+///
+/// The key joins the two ids with `:` and does not escape them. That is safe
+/// because Claude Code's session ids are UUIDs and its tool-use ids are
+/// `toolu_…`, neither containing `:`. A harness whose ids can contain `:` must
+/// not reuse this key (for example, give it its own prefix).
 ///
 /// The daemon keeps the first row stored under an id, so a re-delivered event
 /// is stored once and a re-send cannot replace the stored row.
 fn tool_event_id(hook: &HookInput) -> Option<String> {
-    let session_id = hook.session_id.as_deref().filter(|s| !s.is_empty())?;
-    let tool_use_id = hook.tool_use_id.as_deref().filter(|s| !s.is_empty())?;
+    let session_id = hook
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    let tool_use_id = hook
+        .tool_use_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
     let key = format!("{HOOK_HARNESS}:{session_id}:{tool_use_id}");
     Some(Uuid::new_v5(&KINDLING_HOOK_NAMESPACE, key.as_bytes()).to_string())
 }
@@ -952,8 +965,9 @@ mod tests {
         assert!(!id.contains("session-secret"));
     }
 
-    /// Without both a non-empty `session_id` and `tool_use_id`, the server
-    /// assigns a random id.
+    /// Without both a non-blank `session_id` and `tool_use_id`, the server
+    /// assigns a random id. Whitespace-only counts as missing, as it does for
+    /// the session capsule (`HookInput::session_key`).
     #[test]
     fn tool_event_without_both_ids_gets_no_id() {
         for (session, tool_use) in [
@@ -961,6 +975,8 @@ mod tests {
             (Some("s1"), Some("")),
             (None, Some("toolu_01")),
             (Some(""), Some("toolu_01")),
+            (Some("  "), Some("toolu_01")),
+            (Some("s1"), Some(" \t")),
             (None, None),
         ] {
             assert_eq!(tool_id(session, tool_use), None, "{session:?} {tool_use:?}");
