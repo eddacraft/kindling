@@ -66,6 +66,20 @@ export interface PinArgs {
   scopeIds?: ScopeIds;
 }
 
+/**
+ * The Claude Code SessionStart `source` values. `compact` and `resume` add the
+ * latest session summary to the session-start context. Documentation only:
+ * {@link SessionStartContextOptions.source} accepts any string, and unknown
+ * values behave like no source.
+ */
+export type SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact' | 'fork';
+
+/** Options for {@link Kindling.sessionStartContext}. */
+export interface SessionStartContextOptions {
+  /** The SessionStart `source`, sent verbatim (see {@link SessionStartSource}). */
+  source?: string;
+}
+
 /** Raw `/v1/health` JSON shape. */
 interface HealthBody {
   version: string;
@@ -218,10 +232,20 @@ export class Kindling {
    * markdown, or `null` when there is nothing to inject. The project scope is
    * derived from this client's project root, mirroring the hook's
    * `{ repoId: <project root> }` filter.
+   *
+   * `options.source` passes the Claude Code SessionStart `source`. With
+   * `'compact'` or `'resume'` the daemon appends the latest session summary
+   * (`## Session Summary`) to the block; any other value gives the same output
+   * as no source. Without it the request body is unchanged. A daemon older than
+   * this client ignores `source`.
    */
-  async sessionStartContext(maxResults?: number): Promise<string | null> {
+  async sessionStartContext(
+    maxResults?: number,
+    options: SessionStartContextOptions = {},
+  ): Promise<string | null> {
     const body: Record<string, unknown> = { scopeIds: this.#projectScope() };
     if (maxResults !== undefined) body.maxResults = maxResults;
+    if (options.source !== undefined) body.source = options.source;
     const resp = await this.#call<ContextBody>(
       'POST',
       '/v1/context/session-start',

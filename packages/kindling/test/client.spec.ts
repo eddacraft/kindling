@@ -9,6 +9,7 @@
  */
 
 import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -231,6 +232,82 @@ describe.skipIf(!HAS_BINARY)('Kindling thin client — excludeSessionIds', () =>
       excludeSessionIds: ['current'],
     });
     expect(candidateIds(prior)).toEqual([ids['old-session']]);
+  });
+});
+
+describe('sessionStartContext source', () => {
+  /** A stub daemon on a Unix socket that records each request body. */
+  async function stubDaemon() {
+    const home = mkdtempSync(join(tmpdir(), 'kindling-thin-stub-'));
+    tempHomes.push(home);
+    const socketPath = join(home, 'stub.sock');
+    const bodies: string[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        bodies.push(Buffer.concat(chunks).toString('utf8'));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ additionalContext: null }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    const client = new Kindling({ socketPath, projectRoot: PROJECT_ROOT, autoSpawn: false });
+    return { client, bodies, close: () => new Promise((r) => server.close(r)) };
+  }
+
+  it('sends source when given and omits it otherwise', async () => {
+    const { client, bodies, close } = await stubDaemon();
+    try {
+      await client.sessionStartContext();
+      await client.sessionStartContext(5);
+      await client.sessionStartContext(5, {});
+      await client.sessionStartContext(5, { source: 'compact' });
+      await client.sessionStartContext(undefined, { source: 'resume' });
+    } finally {
+      await close();
+    }
+    const scopeIds = { repoId: PROJECT_ROOT };
+    expect(bodies.map((b) => JSON.parse(b) as unknown)).toEqual([
+      { scopeIds },
+      { scopeIds, maxResults: 5 },
+      { scopeIds, maxResults: 5 },
+      { scopeIds, maxResults: 5, source: 'compact' },
+      { scopeIds, source: 'resume' },
+    ]);
+    // Without a source the body is byte-identical to before the option existed.
+    expect(bodies[1]).toBe(JSON.stringify({ scopeIds, maxResults: 5 }));
+  });
+});
+
+describe.skipIf(!HAS_BINARY)('sessionStartContext source — live daemon', () => {
+  it('adds the latest summary for compact and resume only', async () => {
+    const { client } = freshClient();
+    const capsule = await client.openCapsule({
+      kind: 'pocketflow_node',
+      intent: 'work',
+      scopeIds: { repoId: PROJECT_ROOT },
+    });
+    await client.closeCapsule(capsule.id, {
+      generateSummary: true,
+      summaryContent: 'delivered the change',
+      confidence: 0.9,
+    });
+    await client.appendObservation({
+      kind: 'message',
+      content: 'investigated the parser bug',
+      scopeIds: { repoId: PROJECT_ROOT },
+    });
+
+    const plain = await client.sessionStartContext(5);
+    expect(plain).toContain('## Recent Activity');
+    expect(plain).not.toContain('## Session Summary');
+    expect(await client.sessionStartContext(5, { source: 'startup' })).toBe(plain);
+    for (const source of ['compact', 'resume'] as const) {
+      expect(await client.sessionStartContext(5, { source })).toBe(
+        `${plain}\n## Session Summary\ndelivered the change`,
+      );
+    }
   });
 });
 
