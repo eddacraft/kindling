@@ -109,6 +109,10 @@ pub(crate) struct SessionStartContextBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_results: Option<u32>,
     pub scope_ids: ScopeIds,
+    /// Omitted when unset, so a body without a source is byte-identical to
+    /// the one sent before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// `POST /v1/context/pre-compact` body.

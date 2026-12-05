@@ -122,6 +122,31 @@ use body::{
     SessionStartContextBody,
 };
 
+/// Options for [`Client::session_start_context_with`]. Every option defaults
+/// to unset, which gives the same request as [`Client::session_start_context`]
+/// with `None`.
+#[derive(Debug, Clone, Default)]
+pub struct SessionStartContextOptions {
+    max_results: Option<u32>,
+    source: Option<String>,
+}
+
+impl SessionStartContextOptions {
+    /// Cap on recent observations (the daemon defaults to 10).
+    pub fn max_results(mut self, n: u32) -> Self {
+        self.max_results = Some(n);
+        self
+    }
+
+    /// The Claude Code SessionStart `source` (`startup`, `resume`, `clear`,
+    /// `compact`, `fork`). `compact` and `resume` add the latest session
+    /// summary; other values, including unknown ones, change nothing.
+    pub fn source(mut self, s: impl Into<String>) -> Self {
+        self.source = Some(s.into());
+        self
+    }
+}
+
 /// Outcome of [`Client::append_observation`].
 ///
 /// Carries the stored observation plus whether the daemon deduplicated the
@@ -464,13 +489,33 @@ impl Client {
     /// recent-observation count (default 10 when `None`). The project scope is
     /// derived from this client's project root, reproducing the Node hook's
     /// `{ repoId: <project root> }` filter within the project database.
+    ///
+    /// Equivalent to [`Client::session_start_context_with`] with only
+    /// `max_results` set.
     pub async fn session_start_context(
         &self,
         max_results: Option<u32>,
     ) -> Result<Option<String>, ClientError> {
+        let mut opts = SessionStartContextOptions::default();
+        opts.max_results = max_results;
+        self.session_start_context_with(&opts).await
+    }
+
+    /// [`Client::session_start_context`] with options.
+    ///
+    /// [`SessionStartContextOptions::source`] passes the Claude Code
+    /// SessionStart `source`. With `"compact"` or `"resume"` the daemon appends
+    /// the latest session summary to the block (`## Session Summary`); any
+    /// other value gives the same output as no source. A daemon older than
+    /// this client ignores `source` and returns the block without the summary.
+    pub async fn session_start_context_with(
+        &self,
+        opts: &SessionStartContextOptions,
+    ) -> Result<Option<String>, ClientError> {
         let body = SessionStartContextBody {
-            max_results,
+            max_results: opts.max_results,
             scope_ids: self.project_scope(),
+            source: opts.source.clone(),
         };
         let resp: ContextBody = self
             .call(
@@ -640,6 +685,32 @@ fn ensure_status(raw: &transport::RawResponse, expected: &[StatusCode]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::percent_encode;
+    use super::{ScopeIds, SessionStartContextBody};
+
+    #[test]
+    fn session_start_body_omits_an_unset_source() {
+        let scope = ScopeIds {
+            repo_id: Some("/r".to_string()),
+            ..Default::default()
+        };
+        let without = SessionStartContextBody {
+            max_results: Some(5),
+            scope_ids: scope.clone(),
+            source: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&without).unwrap(),
+            r#"{"maxResults":5,"scopeIds":{"repoId":"/r"}}"#
+        );
+        let with = SessionStartContextBody {
+            source: Some("compact".to_string()),
+            ..without
+        };
+        assert_eq!(
+            serde_json::to_string(&with).unwrap(),
+            r#"{"maxResults":5,"scopeIds":{"repoId":"/r"},"source":"compact"}"#
+        );
+    }
 
     #[test]
     fn percent_encode_leaves_unreserved_and_uuids_unchanged() {
