@@ -6,6 +6,13 @@
 //! - [`format_session_start_with`] ⇄ `plugins/kindling-claude-code/hooks/session-start.js`
 //! - [`format_pre_compact`] ⇄ `plugins/kindling-claude-code/hooks/pre-compact.js`
 //!
+//! A third, [`format_session_start_with_summary`], is new output with no Node
+//! original. It serves `POST /v1/context/session-start` when the body's
+//! `source` is `compact` or `resume`: the session-start block (each pin once,
+//! at the session-start preview) followed by a `## Session Summary` section
+//! that uses the pre-compact 500-unit clamp. Every other `source` gets
+//! [`format_session_start_with`]'s output unchanged.
+//!
 //! # `toLocaleString` parity
 //!
 //! The Node hook renders observation timestamps with
@@ -40,6 +47,7 @@
 
 use chrono::{Local, TimeZone};
 use kindling_service::{PreCompactContext, ResolvedPin, SessionStartContext};
+use kindling_types::Summary;
 
 /// SessionStart preview length for pins (UTF-16 code units). Node:
 /// `pin.content.substring(0, 200)`.
@@ -50,6 +58,7 @@ const SESSION_OBS_PREVIEW: usize = 300;
 /// PreCompact preview length for pins. Node: `pin.content.substring(0, 300)`.
 const PRECOMPACT_PIN_PREVIEW: usize = 300;
 /// PreCompact summary clamp. Node: `latestSummary.content.substring(0, 500)`.
+/// The compact/resume session-start summary section uses the same clamp.
 const PRECOMPACT_SUMMARY_PREVIEW: usize = 500;
 
 /// Header prefixed to the SessionStart injection. Mirrors the Node template
@@ -83,6 +92,47 @@ pub fn format_session_start_with(
     ctx: &SessionStartContext,
     offset_of: impl Fn(i64) -> i32,
 ) -> Option<String> {
+    finish_session_start(session_start_items(ctx, offset_of))
+}
+
+/// Format the SessionStart `additionalContext` for a session that follows a
+/// compaction or resumes (`source` `compact` or `resume`), or `None` when the
+/// pins, the recent activity and the summary are all empty.
+///
+/// The block is [`format_session_start_with`]'s (same header, pins at the
+/// 200-unit session-start preview, recent activity), followed, when `summary`
+/// is present, by `## Session Summary` and the summary content clamped to 500
+/// UTF-16 units, as further `"\n"`-joined lines. With `summary = None` the
+/// output is exactly [`format_session_start_with`]'s.
+///
+/// This block has no Node original: it replaces the hook joining the
+/// session-start and pre-compact blocks, which listed each pin twice.
+pub fn format_session_start_with_summary(
+    ctx: &SessionStartContext,
+    summary: Option<&Summary>,
+    offset_of: impl Fn(i64) -> i32,
+) -> Option<String> {
+    let mut items = session_start_items(ctx, offset_of);
+    if let Some(summary) = summary {
+        items.push("## Session Summary".to_string());
+        items.push(substring_utf16(
+            &summary.content,
+            PRECOMPACT_SUMMARY_PREVIEW,
+        ));
+    }
+    finish_session_start(items)
+}
+
+/// Prefix the session-start header, or `None` when there are no items.
+fn finish_session_start(items: Vec<String>) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    Some(format!("{SESSION_HEADER}{}", items.join("\n")))
+}
+
+/// The pinned-items and recent-activity lines of the SessionStart block.
+fn session_start_items(ctx: &SessionStartContext, offset_of: impl Fn(i64) -> i32) -> Vec<String> {
     let mut items: Vec<String> = Vec::new();
 
     if !ctx.pins.is_empty() {
@@ -108,10 +158,7 @@ pub fn format_session_start_with(
         }
     }
 
-    if items.is_empty() {
-        return None;
-    }
-    Some(format!("{SESSION_HEADER}{}", items.join("\n")))
+    items
 }
 
 /// Format the PreCompact `additionalContext`, or `None` when there is nothing to
@@ -586,5 +633,106 @@ we fixed the bug";
         let line = format_pin_line(&pin(Some("n"), Some(&long)), SESSION_PIN_PREVIEW);
         // 200-unit cap on the preview.
         assert_eq!(line, format!("- **n**: {}", "x".repeat(200)));
+    }
+
+    // ---- session start with summary (compact / resume) ----------------------
+
+    fn summary(content: &str) -> Summary {
+        Summary {
+            id: "s".to_string(),
+            capsule_id: "c".to_string(),
+            content: content.to_string(),
+            confidence: 0.9,
+            created_at: 1,
+            evidence_refs: vec![],
+        }
+    }
+
+    #[test]
+    fn session_start_with_no_summary_equals_session_start() {
+        let full = SessionStartContext {
+            pins: vec![pin(Some("auth design"), Some("use argon2id"))],
+            recent: vec![obs(
+                ObservationKind::Command,
+                "git status",
+                1_700_000_000_000,
+            )],
+        };
+        let recent_only = SessionStartContext {
+            pins: vec![],
+            recent: vec![obs(ObservationKind::Error, "boom", 1_700_049_600_000)],
+        };
+        let pins_only = SessionStartContext {
+            pins: vec![pin(None, None)],
+            recent: vec![],
+        };
+        let empty = SessionStartContext {
+            pins: vec![],
+            recent: vec![],
+        };
+        for ctx in [&full, &recent_only, &pins_only, &empty] {
+            assert_eq!(
+                format_session_start_with_summary(ctx, None, |_| NY_EST),
+                format_session_start_with(ctx, |_| NY_EST),
+                "{ctx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_start_with_summary_full_markdown() {
+        let ctx = SessionStartContext {
+            pins: vec![pin(Some("auth design"), Some("use argon2id"))],
+            recent: vec![obs(
+                ObservationKind::Command,
+                "git status",
+                1_700_000_000_000,
+            )],
+        };
+        let s = summary("we fixed the bug");
+        let out = format_session_start_with_summary(&ctx, Some(&s), |_| NY_EST).expect("non-empty");
+        let expected = "# Prior Context (from Kindling)\n\n\
+The following is prior session context for this project:\n\
+## Pinned Items\n\
+- **auth design**: use argon2id\n\
+## Recent Activity\n\
+- [11/14/2023, 5:13:20 PM] command: git status\n\
+## Session Summary\n\
+we fixed the bug";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn session_start_with_summary_only() {
+        let ctx = SessionStartContext {
+            pins: vec![],
+            recent: vec![],
+        };
+        let s = summary("summary text");
+        let out = format_session_start_with_summary(&ctx, Some(&s), |_| UTC).expect("non-empty");
+        assert_eq!(
+            out,
+            "# Prior Context (from Kindling)\n\n\
+The following is prior session context for this project:\n\
+## Session Summary\n\
+summary text"
+        );
+    }
+
+    #[test]
+    fn session_start_with_summary_clamps_summary_and_uses_session_pin_preview() {
+        let long_pin = "p".repeat(250);
+        let ctx = SessionStartContext {
+            pins: vec![pin(Some("n"), Some(&long_pin))],
+            recent: vec![],
+        };
+        let s = summary(&"s".repeat(600));
+        let out = format_session_start_with_summary(&ctx, Some(&s), |_| UTC).expect("non-empty");
+        let expected = format!(
+            "{SESSION_HEADER}## Pinned Items\n- **n**: {}\n## Session Summary\n{}",
+            "p".repeat(200),
+            "s".repeat(500)
+        );
+        assert_eq!(out, expected);
     }
 }

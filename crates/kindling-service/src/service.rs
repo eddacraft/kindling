@@ -603,14 +603,25 @@ impl KindlingService {
         now: Timestamp,
     ) -> ServiceResult<PreCompactContext> {
         let pins = self.resolved_active_pins(scope, now)?;
-        let latest_summary = self
-            .store
-            .latest_summary_for_scope(Some(scope))?
-            .filter(|s| !s.content.is_empty());
+        let latest_summary = self.latest_summary(scope)?;
         Ok(PreCompactContext {
             pins,
             latest_summary,
         })
+    }
+
+    /// The single latest summary across `scope`'s capsules, or `None` when
+    /// there is none or its content is empty.
+    ///
+    /// This is the summary [`Self::pre_compact_context_at`] carries, and the
+    /// one the session-start context adds after compaction or on resume. The
+    /// empty-content filter mirrors the Node pre-compact hook's
+    /// `latestSummary.content` truthiness gate.
+    pub fn latest_summary(&self, scope: &ScopeIds) -> ServiceResult<Option<Summary>> {
+        Ok(self
+            .store
+            .latest_summary_for_scope(Some(scope))?
+            .filter(|s| !s.content.is_empty()))
     }
 
     /// Active pins for `scope` at `now`, each resolved to its target's content.

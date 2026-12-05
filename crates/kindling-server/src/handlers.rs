@@ -28,7 +28,10 @@ use crate::dto::{
     DEFAULT_MAX_RESULTS,
 };
 use crate::error::ApiError;
-use crate::inject::{format_pre_compact, format_session_start_with, local_offset_seconds};
+use crate::inject::{
+    format_pre_compact, format_session_start_with, format_session_start_with_summary,
+    local_offset_seconds,
+};
 use crate::state::AppState;
 
 /// Header carrying the project root string for per-project DB routing.
@@ -241,7 +244,8 @@ pub async fn forget_observation(
 
 /// `POST /v1/context/session-start` — assemble + format the SessionStart
 /// injection. Returns `{ "additionalContext": string | null }` (null when there
-/// is nothing to inject). An empty/absent body is accepted.
+/// is nothing to inject). An empty/absent body is accepted. `source` `compact`
+/// or `resume` appends the latest session summary to the block.
 pub async fn session_start_context(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -250,15 +254,27 @@ pub async fn session_start_context(
     let root = project_root(&headers)?;
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let max_results = req.max_results.unwrap_or(DEFAULT_MAX_RESULTS);
+    let with_summary = req.includes_latest_summary();
     let now = now_ms();
-    let ctx = state
+    // One read closure, so the context and the summary come from one snapshot.
+    let (ctx, summary) = state
         .read(root, move |svc| {
-            svc.session_start_context_at(&req.scope_ids, max_results, now)
+            let ctx = svc.session_start_context_at(&req.scope_ids, max_results, now)?;
+            let summary = if with_summary {
+                svc.latest_summary(&req.scope_ids)?
+            } else {
+                None
+            };
+            Ok((ctx, summary))
         })
         .await?;
     // Resolve the local offset at each observation's instant so every timestamp
     // renders in the DST offset that was in effect then, not at request time.
-    let additional = format_session_start_with(&ctx, local_offset_seconds);
+    let additional = if with_summary {
+        format_session_start_with_summary(&ctx, summary.as_ref(), local_offset_seconds)
+    } else {
+        format_session_start_with(&ctx, local_offset_seconds)
+    };
     Ok(Json(json!({ "additionalContext": additional })))
 }
 
