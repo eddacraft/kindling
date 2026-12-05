@@ -539,6 +539,53 @@ at each release; older distribution approaches may now be superseded.
   - Makes hook replay idempotent, which unblocks spooling hook events on daemon
     failure (#346).
 
+- **One source-aware SessionStart block after compaction and on resume
+  (#361).** Since #337/#359 the hook's `session_start` ran
+  `session_start_context` and `pre_compact_context` concurrently for `source`
+  `compact`/`resume` and joined the two blocks with a blank line, so each pin
+  was listed twice (once at the 200-unit session-start preview, once at the
+  300-unit pre-compact one). The design is option 1 of the 2026-12-01 batch
+  decisions.
+  - **Wire.** `SessionStartContextRequest` (private `dto` module) gains
+    `source: Option<String>`. Exactly `"compact"` or `"resume"` (case-sensitive)
+    selects the summary section; anything else, `null` or absent gives today's
+    output. It is a string, not an enum, so an unknown value never 4xxs. An older
+    daemon ignores the key (no `deny_unknown_fields`), which is the documented
+    version-skew gap; no `/v1/health` capability flag was added.
+  - **Service.** `KindlingService::latest_summary(&ScopeIds)` holds the
+    `latest_summary_for_scope(..)` call and the empty-content filter that were
+    inline in `pre_compact_context_at`, which now calls it, so pre-compact output
+    is unchanged. `SessionStartContext` and `PreCompactContext` are untouched
+    (all-pub fields, no `#[non_exhaustive]`).
+  - **Server.** The handler builds the context and, for compact/resume only, the
+    summary in one `state.read` closure, so both come from one snapshot and pins
+    are resolved once. New public formatter
+    `inject::format_session_start_with_summary(ctx, Option<&Summary>, offset_of)`
+    appends `## Session Summary` and the summary clamped to 500 UTF-16 units as
+    further `"\n"`-joined lines (no blank line), and returns
+    `format_session_start_with`'s output when the summary is `None`. It is new
+    output with no Node original; the pre-compact heading
+    `## Pinned Items (preserve across compaction)` is not used.
+  - **Clients.** `kindling-client` adds `SessionStartContextOptions` (private
+    fields, `Default`, `max_results`/`source` builders) and
+    `Client::session_start_context_with`; `session_start_context` delegates.
+    The body's `source` is `skip_serializing_if = "Option::is_none"`, so bodies
+    without it are byte-identical. #343 adds `scope_ids` to the same type. The
+    thin TS client takes `sessionStartContext(maxResults?, { source })` and
+    exports `SessionStartContextOptions` and a documentation-only
+    `SessionStartSource` union.
+  - **Hook.** `session_start` sends `input.source` verbatim and makes one
+    request; `restores_compaction_context` and `join_blocks` are gone. The old
+    best-effort fallback (a failed pre-compact request still left the startup
+    block) goes with them: a failed request now injects nothing, the same
+    failure mode as `startup`.
+  - **Tests.** `api.rs` pins every non-compact source (absent, `null`,
+    `startup`, `clear`, `fork`, `Compact`, `RESUME`, unknown, empty) to the
+    startup block even when a summary exists, the exact combined block for
+    compact/resume with each pin once, summary-only and empty cases. The hook
+    e2e fault proxy now fails `/v1/context/pre-compact` and asserts the output
+    is unaffected and stderr is empty, proving the hook no longer calls it.
+
 ### Security
 
 - **Vite test tooling upgraded (PR #278).** The workspace uses Vite 8.3.8

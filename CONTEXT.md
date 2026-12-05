@@ -216,12 +216,14 @@ observations. Others request **injection context**.
 **Injection context**
 : Markdown the daemon builds so that Claude Code can re-read recent memory: a
 session-start block (pins and recent activity) and a pre-compact block (pins and
-the latest summary). The `session-start` hook injects the first, and adds the
-second after compaction or on resume. The `pre-compact` hook injects nothing:
-Claude Code treats its output as instructions for the compaction summary, so it
-prints a fixed instruction instead. The service puts the data together and the
-server formats it into Markdown. The daemon-built blocks must match the original
-Node hooks byte for byte.
+the latest summary). The `session-start` hook injects the session-start block. It
+passes its `source` to the daemon, and after compaction or on resume the daemon
+ends that one block with the latest summary, so each pin appears once. The
+`pre-compact` hook injects nothing: Claude Code treats its output as instructions
+for the compaction summary, so it prints a fixed instruction instead. The service
+puts the data together and the server formats it into Markdown. The session-start
+and pre-compact blocks must match the original Node hooks byte for byte; the
+summary section after compaction or on resume is kindling's own.
 
 **Adapter**
 : An integration that maps a host tool's events onto observations and capsules.

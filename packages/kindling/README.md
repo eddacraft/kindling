@@ -77,6 +77,14 @@ await kindling.closeCapsule(capsule.id, {
 });
 ```
 
+### Session-start context
+
+`sessionStartContext(maxResults?, { source })` returns the daemon-built Markdown a Claude Code SessionStart hook injects (pinned items, then recent activity), or `null`. Pass the SessionStart `source`: with `'compact'` or `'resume'` the block also ends with a `## Session Summary` section holding the latest session summary. Any other value gives the same output as no source.
+
+```typescript
+const markdown = await kindling.sessionStartContext(10, { source: 'resume' });
+```
+
 ## What's Included
 
 This package exports the thin client and its types:
