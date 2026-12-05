@@ -85,7 +85,10 @@ pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<Observation
 use std::process::ExitCode;
 use std::time::Duration;
 
-use kindling_client::{Client, ClientConfig, ClientError, CloseCapsuleBody, Spawner, Transport};
+use kindling_client::{
+    Client, ClientConfig, ClientError, CloseCapsuleBody, SessionStartContextOptions, Spawner,
+    Transport,
+};
 use kindling_types::{CapsuleType, Id, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -292,11 +295,12 @@ pub async fn dispatch(
 /// Without a session id no capsule is opened: no later hook could find it, so
 /// it would stay open forever. Context is still injected.
 ///
-/// After compaction (`source: "compact"`) and on resume (`source: "resume"`)
-/// the envelope also carries the daemon's pre-compact block (pinned items and
-/// the latest session summary), appended after the normal block. SessionStart
-/// `additionalContext` is the documented way to add context at those points;
-/// PreCompact output only shapes the compaction summary.
+/// The hook's `source` is passed to the daemon verbatim, in the one context
+/// request. After compaction (`source: "compact"`) and on resume
+/// (`source: "resume"`) the daemon appends the latest session summary to the
+/// block, which lists each pin once; every other source gets the normal block.
+/// SessionStart `additionalContext` is the documented way to add context at
+/// those points; PreCompact output only shapes the compaction summary.
 async fn session_start(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
     if let Some(session_id) = input.session_key() {
         let scope = ScopeIds {
@@ -319,43 +323,22 @@ async fn session_start(input: &HookInput, client: &Client) -> Result<Option<Stri
     }
 
     // Inject prior context. `KINDLING_MAX_CONTEXT` (default 10) caps recency.
-    let max_results = max_context_from_env();
-    let markdown = if restores_compaction_context(input) {
-        let (recent, compaction) = tokio::join!(
-            client.session_start_context(Some(max_results)),
-            client.pre_compact_context(),
-        );
-        // The compaction block is best-effort: if only it fails, still inject
-        // the normal block rather than dropping both.
-        let compaction = compaction.unwrap_or_else(|e| {
-            eprintln!(
-                "[kindling] {} error: compaction context: {e}",
-                HookType::SessionStart.log_label()
-            );
-            None
-        });
-        join_blocks(recent?, compaction)
-    } else {
-        client.session_start_context(Some(max_results)).await?
-    };
+    let markdown = client
+        .session_start_context_with(&session_start_options(input, max_context_from_env()))
+        .await?;
     match markdown {
         Some(markdown) => Ok(Some(injection_envelope(SESSION_START_EVENT, &markdown)?)),
         None => Ok(None),
     }
 }
 
-/// Whether this SessionStart follows a compaction or resumes a session, so the
-/// compaction context (pins plus the latest summary) should be re-injected.
-fn restores_compaction_context(input: &HookInput) -> bool {
-    matches!(input.source.as_deref(), Some("compact" | "resume"))
-}
-
-/// Join two optional markdown blocks with a blank line, keeping whichever are
-/// present.
-fn join_blocks(first: Option<String>, second: Option<String>) -> Option<String> {
-    match (first, second) {
-        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-        (a, b) => a.or(b),
+/// The session-start context request for this hook input: the recency cap and,
+/// when present, the hook's `source` verbatim.
+fn session_start_options(input: &HookInput, max_results: u32) -> SessionStartContextOptions {
+    let opts = SessionStartContextOptions::default().max_results(max_results);
+    match input.source.as_deref() {
+        Some(source) => opts.source(source),
+        None => opts,
     }
 }
 
@@ -586,19 +569,27 @@ mod tests {
     }
 
     #[test]
-    fn compaction_context_only_for_compact_and_resume() {
+    fn session_start_options_pass_the_source_verbatim() {
         let with_source = |source: Option<&str>| HookInput {
             source: source.map(str::to_string),
             ..Default::default()
         };
-        assert!(restores_compaction_context(&with_source(Some("compact"))));
-        assert!(restores_compaction_context(&with_source(Some("resume"))));
-        for source in [None, Some("startup"), Some("clear"), Some("fork"), Some("")] {
-            assert!(
-                !restores_compaction_context(&with_source(source)),
+        let debug = |opts: SessionStartContextOptions| format!("{opts:?}");
+        for source in ["compact", "resume", "startup", "Compact", ""] {
+            assert_eq!(
+                debug(session_start_options(&with_source(Some(source)), 7)),
+                debug(
+                    SessionStartContextOptions::default()
+                        .max_results(7)
+                        .source(source)
+                ),
                 "{source:?}"
             );
         }
+        assert_eq!(
+            debug(session_start_options(&with_source(None), 7)),
+            debug(SessionStartContextOptions::default().max_results(7))
+        );
     }
 
     #[test]
@@ -606,15 +597,6 @@ mod tests {
         let input: HookInput =
             serde_json::from_str(r#"{"session_id":"s","source":"compact"}"#).unwrap();
         assert_eq!(input.source.as_deref(), Some("compact"));
-    }
-
-    #[test]
-    fn join_blocks_keeps_present_blocks() {
-        let s = |v: &str| Some(v.to_string());
-        assert_eq!(join_blocks(s("a"), s("b")), s("a\n\nb"));
-        assert_eq!(join_blocks(s("a"), None), s("a"));
-        assert_eq!(join_blocks(None, s("b")), s("b"));
-        assert_eq!(join_blocks(None, None), None);
     }
 
     #[test]

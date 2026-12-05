@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kindling_client::{
-    Client, ClientConfig, ClientError, CloseCapsuleBody, CreatePinBody, Spawner, Transport,
+    Client, ClientConfig, ClientError, CloseCapsuleBody, CreatePinBody, SessionStartContextOptions,
+    Spawner, Transport,
 };
 use kindling_server::serve;
 use kindling_types::{CapsuleType, ObservationInput, ObservationKind, PinTargetType, ScopeIds};
@@ -687,6 +688,97 @@ async fn session_start_context_returns_markdown() {
         ctx.contains("message: investigated the parser bug"),
         "{ctx}"
     );
+}
+
+/// `source` `compact`/`resume` appends the latest summary to the one
+/// session-start block; other sources and the plain call do not.
+#[tokio::test]
+async fn session_start_context_with_source_adds_the_summary() {
+    let daemon = TestDaemon::start().await;
+    let client = daemon.client(PROJECT_A);
+    let repo_scope = ScopeIds {
+        repo_id: Some(PROJECT_A.to_string()),
+        ..Default::default()
+    };
+
+    let capsule = client
+        .open_capsule(
+            CapsuleType::PocketflowNode,
+            "work",
+            repo_scope.clone(),
+            None,
+        )
+        .await
+        .expect("open");
+    client
+        .close_capsule(
+            &capsule.id,
+            CloseCapsuleBody {
+                generate_summary: Some(true),
+                summary_content: Some("delivered the change".to_string()),
+                confidence: Some(0.9),
+            },
+        )
+        .await
+        .expect("close");
+    let obs = client
+        .append_observation(
+            ObservationInput {
+                scope_ids: repo_scope.clone(),
+                ..message_input("investigated the parser bug")
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("append")
+        .observation;
+    client
+        .pin(CreatePinBody {
+            target_type: PinTargetType::Observation,
+            target_id: obs.id.clone(),
+            note: Some("parser".to_string()),
+            ttl_ms: None,
+            scope_ids: Some(repo_scope.clone()),
+        })
+        .await
+        .expect("pin");
+
+    let plain = client
+        .session_start_context(Some(5))
+        .await
+        .expect("plain")
+        .expect("some context");
+    assert!(!plain.contains("## Session Summary"), "{plain}");
+
+    let defaults = client
+        .session_start_context_with(&SessionStartContextOptions::default().max_results(5))
+        .await
+        .expect("defaults");
+    assert_eq!(defaults.as_deref(), Some(plain.as_str()));
+
+    let startup = client
+        .session_start_context_with(
+            &SessionStartContextOptions::default()
+                .max_results(5)
+                .source("startup"),
+        )
+        .await
+        .expect("startup");
+    assert_eq!(startup.as_deref(), Some(plain.as_str()));
+
+    let expected = format!("{plain}\n## Session Summary\ndelivered the change");
+    for source in ["compact", "resume"] {
+        let combined = client
+            .session_start_context_with(
+                &SessionStartContextOptions::default()
+                    .max_results(5)
+                    .source(source),
+            )
+            .await
+            .expect("combined");
+        assert_eq!(combined.as_deref(), Some(expected.as_str()), "{source}");
+    }
 }
 
 /// SessionStart context with no data → `None`.

@@ -61,6 +61,19 @@ use std::time::Duration;
 let client = kindling_client::Client::new()?.with_request_timeout(Duration::from_secs(3));
 ```
 
+## Session-start context
+
+`Client::session_start_context(max_results)` returns the daemon-built Markdown a Claude Code SessionStart hook injects: pinned items, then recent activity. `Client::session_start_context_with` takes `SessionStartContextOptions` for the same request with options. Set `source` to the SessionStart `source`: with `"compact"` or `"resume"` the block also ends with a `## Session Summary` section holding the latest session summary. Any other value gives the same output as no source.
+
+```rust
+use kindling_client::SessionStartContextOptions;
+
+let opts = SessionStartContextOptions::default().max_results(10).source("compact");
+let markdown = client.session_start_context_with(&opts).await?;
+```
+
+A daemon started by an older `kindling` ignores `source` and returns the block without the summary until it is restarted.
+
 ## When to use this crate
 
 Use `kindling-client` when you want:

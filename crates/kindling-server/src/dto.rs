@@ -159,13 +159,18 @@ impl From<CreatePinRequest> for CreatePinOptions {
     }
 }
 
-/// `POST /v1/context/session-start` body. Both fields optional.
+/// `POST /v1/context/session-start` body. Every field is optional.
 ///
 /// - `maxResults` (default 10): cap on recent observations. Mirrors the Node
 ///   hook's `KINDLING_MAX_CONTEXT`.
 /// - `scopeIds` (default empty): scope to assemble context for. The hook passes
 ///   `{ repoId: <project root> }`; the daemon already routes the *database* by
 ///   the `X-Kindling-Project` header, so this narrows *within* that DB.
+/// - `source` (default absent): the Claude Code SessionStart `source`. Exactly
+///   `"compact"` or `"resume"` adds the latest session summary to the block
+///   (see [`crate::inject::format_session_start_with_summary`]). Any other
+///   value, including unknown ones, `null` or a different case, is treated as
+///   absent, so a newer caller never gets a 4xx from it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStartContextRequest {
@@ -173,6 +178,16 @@ pub struct SessionStartContextRequest {
     pub max_results: Option<u32>,
     #[serde(default)]
     pub scope_ids: ScopeIds,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl SessionStartContextRequest {
+    /// Whether `source` asks for the latest session summary (`compact` or
+    /// `resume`, matched exactly).
+    pub fn includes_latest_summary(&self) -> bool {
+        matches!(self.source.as_deref(), Some("compact" | "resume"))
+    }
 }
 
 /// Default `maxResults` for SessionStart context — matches the Node hook's

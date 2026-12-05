@@ -848,6 +848,257 @@ async fn pre_compact_context_empty_returns_null() {
     assert!(resp.json()["additionalContext"].is_null());
 }
 
+/// Seed `project` with two commands, a pinned message and a closed capsule
+/// carrying `summary` (when given). Returns the expected session-start block
+/// (no summary section) for that data.
+async fn seed_session_start_data(
+    c: &mut support::Client,
+    project: &str,
+    summary: Option<&str>,
+) -> String {
+    let ts_c = 1_700_000_000_000_i64; // pinned message
+    let ts_a = 1_700_000_001_000_i64; // git status
+    let ts_b = 1_700_049_600_000_i64; // ran tests (newest)
+    let date_of = |ts: i64| {
+        kindling_server::inject::format_local_datetime(
+            ts,
+            kindling_server::inject::local_offset_seconds(ts),
+        )
+    };
+
+    if let Some(summary) = summary {
+        let resp = c
+            .send(
+                "POST",
+                "/v1/capsules",
+                Some(project),
+                Some(json!({
+                    "kind": "pocketflow_node",
+                    "intent": "work",
+                    "scopeIds": { "repoId": project },
+                })),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::CREATED, "open capsule");
+        let capsule_id = resp.json()["id"].as_str().unwrap().to_string();
+        let resp = c
+            .send(
+                "PATCH",
+                &format!("/v1/capsules/{capsule_id}/close"),
+                Some(project),
+                Some(json!({
+                    "generateSummary": true,
+                    "summaryContent": summary,
+                    "confidence": 0.9,
+                })),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "close capsule");
+    }
+
+    for (kind, content, ts) in [
+        ("command", "git status", ts_a),
+        ("command", "ran tests", ts_b),
+        ("message", "use argon2id for hashing", ts_c),
+    ] {
+        let resp = c
+            .send(
+                "POST",
+                "/v1/observations",
+                Some(project),
+                Some(json!({
+                    "kind": kind,
+                    "content": content,
+                    "ts": ts,
+                    "scopeIds": { "repoId": project },
+                })),
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::CREATED, "seed obs");
+        if kind == "message" {
+            let pin_target = resp.json()["id"].as_str().unwrap().to_string();
+            let resp = c
+                .send(
+                    "POST",
+                    "/v1/pins",
+                    Some(project),
+                    Some(json!({
+                        "targetType": "observation",
+                        "targetId": pin_target,
+                        "note": "auth decision",
+                        "scopeIds": { "repoId": project },
+                    })),
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::CREATED, "pin");
+        }
+    }
+
+    format!(
+        "# Prior Context (from Kindling)\n\n\
+The following is prior session context for this project:\n\
+## Pinned Items\n\
+- **auth decision**: use argon2id for hashing\n\
+## Recent Activity\n\
+- [{}] command: ran tests\n\
+- [{}] command: git status\n\
+- [{}] message: use argon2id for hashing",
+        date_of(ts_b),
+        date_of(ts_a),
+        date_of(ts_c),
+    )
+}
+
+/// POST `/v1/context/session-start` with `body` and return `additionalContext`.
+async fn session_start_additional(
+    c: &mut support::Client,
+    project: &str,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let resp = c
+        .send(
+            "POST",
+            "/v1/context/session-start",
+            Some(project),
+            Some(body),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    resp.json()["additionalContext"].clone()
+}
+
+#[tokio::test]
+async fn session_start_context_other_sources_ignore_the_summary() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    let expected = seed_session_start_data(&mut c, PROJECT_A, Some("we shipped the feature")).await;
+    let scope = json!({ "repoId": PROJECT_A });
+
+    // Absent, null, the other documented values, a different case and an
+    // unknown value all give today's block: no summary section.
+    let mut bodies = vec![json!({ "maxResults": 10, "scopeIds": scope })];
+    bodies.push(json!({ "maxResults": 10, "scopeIds": scope, "source": null }));
+    for source in [
+        "startup",
+        "clear",
+        "fork",
+        "Compact",
+        "RESUME",
+        "something-new",
+        "",
+    ] {
+        bodies.push(json!({ "maxResults": 10, "scopeIds": scope, "source": source }));
+    }
+    for body in bodies {
+        let got = session_start_additional(&mut c, PROJECT_A, body.clone()).await;
+        assert_eq!(got.as_str(), Some(expected.as_str()), "body {body}");
+    }
+}
+
+#[tokio::test]
+async fn session_start_context_compact_and_resume_add_the_summary() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    let startup = seed_session_start_data(&mut c, PROJECT_A, Some("we shipped the feature")).await;
+    let scope = json!({ "repoId": PROJECT_A });
+
+    let expected = format!("{startup}\n## Session Summary\nwe shipped the feature");
+    for source in ["compact", "resume"] {
+        let got = session_start_additional(
+            &mut c,
+            PROJECT_A,
+            json!({ "maxResults": 10, "scopeIds": scope, "source": source }),
+        )
+        .await;
+        let got = got.as_str().expect("additionalContext string");
+        assert_eq!(got, expected, "source {source}");
+        // Each pin is listed exactly once, at the session-start heading.
+        assert_eq!(got.matches("- **auth decision**").count(), 1, "{source}");
+        assert!(!got.contains("preserve across compaction"), "{source}");
+    }
+}
+
+#[tokio::test]
+async fn session_start_context_compact_without_a_summary_matches_startup() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    let startup = seed_session_start_data(&mut c, PROJECT_A, None).await;
+    let got = session_start_additional(
+        &mut c,
+        PROJECT_A,
+        json!({ "scopeIds": { "repoId": PROJECT_A }, "source": "compact" }),
+    )
+    .await;
+    assert_eq!(got.as_str(), Some(startup.as_str()));
+}
+
+#[tokio::test]
+async fn session_start_context_compact_with_only_a_summary() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    let resp = c
+        .send(
+            "POST",
+            "/v1/capsules",
+            Some(PROJECT_B),
+            Some(json!({
+                "kind": "pocketflow_node",
+                "intent": "work",
+                "scopeIds": { "repoId": PROJECT_B },
+            })),
+        )
+        .await;
+    let capsule_id = resp.json()["id"].as_str().unwrap().to_string();
+    let resp = c
+        .send(
+            "PATCH",
+            &format!("/v1/capsules/{capsule_id}/close"),
+            Some(PROJECT_B),
+            Some(json!({
+                "generateSummary": true,
+                "summaryContent": "only a summary here",
+                "confidence": 0.9,
+            })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+
+    let scope = json!({ "repoId": PROJECT_B });
+    let got = session_start_additional(
+        &mut c,
+        PROJECT_B,
+        json!({ "scopeIds": scope, "source": "resume" }),
+    )
+    .await;
+    assert_eq!(
+        got.as_str(),
+        Some(
+            "# Prior Context (from Kindling)\n\n\
+The following is prior session context for this project:\n\
+## Session Summary\n\
+only a summary here"
+        )
+    );
+    // Startup ignores the summary, so there is nothing to inject.
+    let got = session_start_additional(&mut c, PROJECT_B, json!({ "scopeIds": scope })).await;
+    assert!(got.is_null(), "{got}");
+}
+
+#[tokio::test]
+async fn session_start_context_compact_in_an_empty_project_returns_null() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    for source in ["compact", "resume"] {
+        let got = session_start_additional(
+            &mut c,
+            PROJECT_A,
+            json!({ "scopeIds": { "repoId": "/no/such/repo" }, "source": source }),
+        )
+        .await;
+        assert!(got.is_null(), "{source}: {got}");
+    }
+}
+
 #[tokio::test]
 async fn context_endpoints_require_project_header() {
     let daemon = TestDaemon::start().await;

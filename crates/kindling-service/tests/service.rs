@@ -1150,6 +1150,46 @@ fn pre_compact_context_is_empty_when_nothing() {
 }
 
 #[test]
+fn latest_summary_matches_the_pre_compact_summary() {
+    let svc = service();
+    let scope = repo_scope("/r");
+    assert!(svc.latest_summary(&scope).expect("empty").is_none());
+
+    for (intent, content, at) in [("c1", "older summary", 1000), ("c2", "newer summary", 2000)] {
+        let cap = svc
+            .open_capsule(OpenCapsuleOptions {
+                kind: CapsuleType::PocketflowNode,
+                intent: intent.to_string(),
+                scope_ids: scope.clone(),
+                id: None,
+            })
+            .expect("open");
+        svc.close_capsule_at(
+            &cap.id,
+            CloseCapsuleOptions {
+                generate_summary: true,
+                summary_content: Some(content.to_string()),
+                confidence: Some(0.9),
+            },
+            at,
+        )
+        .expect("close");
+    }
+
+    let latest = svc
+        .latest_summary(&scope)
+        .expect("latest")
+        .expect("present");
+    assert_eq!(latest.content, "newer summary");
+    let ctx = svc.pre_compact_context_at(&scope, 2000).expect("ctx");
+    assert_eq!(ctx.latest_summary, Some(latest));
+    assert!(svc
+        .latest_summary(&repo_scope("/other"))
+        .expect("other scope")
+        .is_none());
+}
+
+#[test]
 fn stats_counts_without_exposing_redacted_content() {
     let svc = service();
     let scope = session_scope("s1");

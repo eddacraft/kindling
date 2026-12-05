@@ -35,6 +35,8 @@ export {
   type CloseCapsuleArgs,
   type AppendObservationArgs,
   type PinArgs,
+  type SessionStartContextOptions,
+  type SessionStartSource,
 } from './client.js';
 
 // Configuration + resolution helpers.

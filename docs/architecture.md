@@ -187,6 +187,8 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 | POST   | `/v1/context/session-start`   | session-start context                               |
 | POST   | `/v1/context/pre-compact`     | pre-compact context                                 |
 
+`POST /v1/context/session-start` takes an optional body `{ maxResults?, scopeIds?, source? }` and returns `{ "additionalContext": string | null }`. `source` is the Claude Code SessionStart `source`. Exactly `"compact"` or `"resume"` appends `## Session Summary` and the latest summary in scope (clamped to 500 UTF-16 units) to the session-start block, which lists each pin once. Any other value, including unknown ones, `null`, a different case or no `source`, returns the session-start block unchanged. `POST /v1/context/pre-compact` (`{ scopeIds? }`) returns the pins and the latest summary for other callers.
+
 ### `kindling-client`
 
 **Purpose:** Daemon-backed Rust SDK (the default for integrations).
