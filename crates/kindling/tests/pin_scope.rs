@@ -589,8 +589,8 @@ fn list_pins_filters_by_the_pin_scope() {
     assert_eq!(notes(&["--repo", &beta]), vec!["beta pin"]);
 }
 
-/// The post-compaction context (SessionStart with `source: "compact"`, which
-/// carries the pre-compact block) selects pins by the same project scope, so a
+/// The post-compaction context (SessionStart with `source: "compact"`, one
+/// block that lists each pin once) selects pins by the same project scope, so a
 /// CLI pin is preserved across compaction in its project and not in another.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -632,10 +632,12 @@ async fn via_daemon_pin_is_in_post_compaction_context_for_its_project_only() {
     let _ = daemon.await;
 
     assert_success(&pin);
-    assert!(
-        alpha_ctx.contains("## Pinned Items (preserve across compaction)")
-            && alpha_ctx.contains("survive compaction"),
-        "alpha's post-compaction context should include the pin, got: {alpha_ctx:?}"
+    assert_eq!(
+        alpha_ctx
+            .matches("## Pinned Items\n- **survive compaction**: alpha decision\n")
+            .count(),
+        1,
+        "alpha's post-compaction context should list the pin once, got: {alpha_ctx:?}"
     );
     assert!(
         !beta_ctx.contains("survive compaction"),
