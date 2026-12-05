@@ -493,24 +493,26 @@ fn reference_latest_closed_summary(
         .unwrap()
 }
 
+/// Small deterministic PRNG, so a failure reproduces from its seed.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
 #[test]
 fn latest_closed_summary_for_scope_matches_the_capsule_driven_query() {
-    // Small deterministic PRNG, so a failure reproduces from its seed.
-    struct Lcg(u64);
-    impl Lcg {
-        fn below(&mut self, n: u64) -> u64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (self.0 >> 33) % n
-        }
-    }
     let repos = ["busy-a", "busy-b", "quiet"];
     for seed in 0..24_u64 {
         let mut rng = Lcg(seed);
         let store = SqliteKindlingStore::open_in_memory().unwrap();
-        // Up to ~700 capsules, so many stores exceed the probe window.
+        // Up to 699 capsules, so many stores exceed the probe window.
         let n = rng.below(700);
         for i in 0..n {
             // `quiet` only owns the oldest capsules: its newest summary sits
@@ -592,6 +594,70 @@ fn latest_closed_summary_for_scope_matches_the_capsule_driven_query() {
                 got,
                 reference_latest_closed_summary(&store, scope),
                 "seed {seed}, {n} capsules, scope {scope:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn latest_closed_summary_for_scope_breaks_ties_across_the_probe_boundary() {
+    // More summaries than the probe window, in one or two `created_at` tie
+    // groups, so the 256th summary sits inside a tie group. Summary ids are
+    // shuffled against insertion order, so only the probe's `id DESC`
+    // tie-break picks the same window as the capsule-driven query.
+    let scopes = ["rare", "common", "absent"].map(|repo| ScopeIds {
+        repo_id: Some(repo.to_string()),
+        ..Default::default()
+    });
+    for seed in 0..40_u64 {
+        let mut rng = Lcg(seed);
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        let n = 257 + rng.below(300);
+        let rare: Vec<u64> = (0..1 + rng.below(4)).map(|_| rng.below(n)).collect();
+        let split = if rng.below(2) == 0 { 0 } else { rng.below(n) };
+        let mut ids: Vec<u64> = (0..n).collect();
+        for i in (1..ids.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            ids.swap(i, j);
+        }
+        for i in 0..n {
+            let repo = if rare.contains(&i) { "rare" } else { "common" };
+            let capsule = Capsule {
+                id: format!("cap-{i:04}"),
+                kind: CapsuleType::Session,
+                intent: "boundary".to_string(),
+                status: CapsuleStatus::Closed,
+                opened_at: 0,
+                closed_at: Some(1),
+                scope_ids: ScopeIds {
+                    session_id: Some(format!("sess-{i}")),
+                    repo_id: Some(repo.to_string()),
+                    ..Default::default()
+                },
+                observation_ids: Vec::new(),
+                summary_id: None,
+            };
+            store.create_capsule(&capsule).unwrap();
+            store
+                .insert_summary(&Summary {
+                    id: format!("sum-{:05}", ids[i as usize]),
+                    capsule_id: capsule.id.clone(),
+                    content: "summary".to_string(),
+                    confidence: 0.5,
+                    created_at: if i < split { 100 } else { 200 },
+                    evidence_refs: vec![],
+                })
+                .unwrap();
+        }
+        for scope in std::iter::once(&ScopeIds::default()).chain(scopes.iter()) {
+            let got = store
+                .latest_closed_summary_for_scope(scope)
+                .unwrap()
+                .map(|s| s.id);
+            assert_eq!(
+                got,
+                reference_latest_closed_summary(&store, scope),
+                "seed {seed}, {n} capsules, split {split}, scope {scope:?}"
             );
         }
     }

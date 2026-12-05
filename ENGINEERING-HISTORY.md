@@ -493,11 +493,23 @@ at each release; older distribution approaches may now be superseded.
   | 100,000  | repo with no capsules      | 0.03 ms  | 0.26 ms  |
   | 100,000  | session                    | 0.035 ms | 0.036 ms |
 
-  A probe that misses costs about 0.3 ms and then pays the old query. A
-  randomized differential test compares the method with the old query over 24
-  stores of up to 700 capsules. The stores include `created_at` ties, open
+  A probe that misses costs about 0.3 ms and then pays the old query. One
+  degenerate case is slower: `idx_summaries_created_at` orders by
+  `created_at` alone, so the probe's `id DESC` tie-break is a partial sort
+  that reads the whole tie group at the window's edge. With 100,000 summaries
+  sharing one `created_at`, every non-session lookup takes about 80 ms
+  (unscoped was about 50 ms). Summaries written by `close_capsule` carry
+  millisecond timestamps, so this needs a bulk import with a constant
+  timestamp. Results stay exact. A `(created_at DESC, id DESC)` index would
+  remove it, at the cost of a schema change.
+
+  A randomized differential test compares the method with the old query over
+  24 stores of up to 699 capsules. The stores include `created_at` ties, open
   capsules, a repo that owns only the oldest capsules (which forces the
   fallback) and a missing repo. Removing the fallback makes that test fail. A
+  second test puts more than 256 summaries in one or two tie groups, so the
+  window's edge falls inside a tie, with ids shuffled against insertion
+  order. Dropping or reversing the probe's `id DESC` makes it fail. A
   unit test pins the probe's plan: the index scan on summaries, a seek by id
   on capsules, and no capsule scan or scope index. `latest_summary_for_scope`
   (PreCompact) is unchanged.
