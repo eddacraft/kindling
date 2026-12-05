@@ -508,20 +508,32 @@ impl SqliteKindlingStore {
     /// scope matches every capsule. Open capsules are skipped. The newest
     /// `created_at` wins, and equal timestamps break on the larger summary
     /// `id`, so the choice never depends on insertion order.
+    ///
+    /// This runs on every `retrieve`, so it avoids paying for every capsule
+    /// in scope. Without a session, it first probes the
+    /// [`CURRENT_SUMMARY_PROBE`] newest summaries and seeks each one's
+    /// capsule. Only when none of them is in scope does it fall back to the
+    /// capsule-driven query. Both steps use the same total order, so the
+    /// result is the same as the capsule-driven query alone. A session scope
+    /// already seeks `idx_caps_status_session`, so it skips the probe.
     pub fn latest_closed_summary_for_scope(
         &self,
         scope: &ScopeIds,
     ) -> StoreResult<Option<Summary>> {
-        let mut sql = String::from(
-            "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
-             FROM summaries s
-             JOIN capsules c ON s.capsule_id = c.id
-             WHERE c.status = 'closed'",
-        );
-        let mut params: Vec<SqlValue> = Vec::new();
-        push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
-        sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
+        if scope.session_id.is_none() {
+            if let Some(summary) = self.query_latest_closed_summary(scope, true)? {
+                return Ok(Some(summary));
+            }
+        }
+        self.query_latest_closed_summary(scope, false)
+    }
 
+    fn query_latest_closed_summary(
+        &self,
+        scope: &ScopeIds,
+        probe: bool,
+    ) -> StoreResult<Option<Summary>> {
+        let (sql, params) = latest_closed_summary_sql(scope, probe);
         let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_row(params_from_iter(params), RawSummary::from_row)
             .optional()?
@@ -1277,6 +1289,47 @@ fn truncate_snippet(content: &str, max_chars: usize) -> String {
     }
 }
 
+/// How many of the newest summaries
+/// [`SqliteKindlingStore::latest_closed_summary_for_scope`] examines before it
+/// falls back to the capsule-driven query. Each one costs a primary-key seek
+/// on `capsules`, so a probe that misses adds well under a millisecond.
+const CURRENT_SUMMARY_PROBE: i64 = 256;
+
+/// SQL for the current-summary lookup: the newest summary of a closed capsule
+/// in `scope`, by `created_at DESC, id DESC`.
+///
+/// With `probe`, only the [`CURRENT_SUMMARY_PROBE`] newest summaries are
+/// candidates. They are read newest-first from `idx_summaries_created_at`,
+/// and `CROSS JOIN` keeps them as the outer loop, so each capsule is a seek
+/// by id. Without `CROSS JOIN` the planner drives from `capsules` and sorts
+/// every summary in scope, which is the cost the probe avoids. The probe
+/// orders by the same key as the result, so if any probed summary matches,
+/// the newest match overall is among them.
+///
+/// Without `probe`, the query is driven from `capsules` and is O(capsules in
+/// scope).
+fn latest_closed_summary_sql(scope: &ScopeIds, probe: bool) -> (String, Vec<SqlValue>) {
+    let mut params: Vec<SqlValue> = Vec::new();
+    let source = if probe {
+        params.push(SqlValue::Integer(CURRENT_SUMMARY_PROBE));
+        "(SELECT id, capsule_id, content, confidence, created_at, evidence_refs
+           FROM summaries
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?) s
+         CROSS JOIN capsules c"
+    } else {
+        "summaries s JOIN capsules c"
+    };
+    let mut sql = format!(
+        "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
+         FROM {source} ON s.capsule_id = c.id
+         WHERE c.status = 'closed'"
+    );
+    push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
+    sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
+    (sql, params)
+}
+
 /// Append `AND <column> = ?` filters for each scope dimension that is set.
 /// `task_id` has no denormalized column and is intentionally not filterable,
 /// matching the TS store.
@@ -1632,6 +1685,51 @@ mod tests {
         );
         // Observations are never scanned.
         assert!(!plan.contains("SCAN o"), "{plan}");
+    }
+
+    #[test]
+    fn current_summary_probe_walks_newest_summaries_and_seeks_capsules() {
+        let store = SqliteKindlingStore::open_in_memory().unwrap();
+        let scopes = [
+            ScopeIds::default(),
+            ScopeIds {
+                repo_id: Some("repo".to_string()),
+                ..Default::default()
+            },
+            ScopeIds {
+                repo_id: Some("repo".to_string()),
+                agent_id: Some("agent".to_string()),
+                user_id: Some("user".to_string()),
+                ..Default::default()
+            },
+        ];
+        for scope in &scopes {
+            let (sql, params) = latest_closed_summary_sql(scope, true);
+            let mut stmt = store
+                .connection()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params_from_iter(params), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let plan = plan.join("\n");
+            // Newest summaries first, from the created_at index.
+            assert!(
+                plan.contains("SCAN summaries USING INDEX idx_summaries_created_at"),
+                "{plan}"
+            );
+            // Each probed summary's capsule is a primary-key seek ...
+            assert!(
+                plan.lines()
+                    .any(|l| l.starts_with("SEARCH c ") && l.ends_with("(id=?)")),
+                "{plan}"
+            );
+            // ... and capsules are never scanned or driven from a scope index.
+            assert!(!plan.contains("SCAN c"), "{plan}");
+            assert!(!plan.contains("idx_caps_"), "{plan}");
+        }
     }
 
     #[test]
