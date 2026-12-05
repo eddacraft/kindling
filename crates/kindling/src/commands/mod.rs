@@ -32,33 +32,29 @@ pub(crate) fn scope_from(session: Option<&str>, repo: Option<&str>) -> ScopeIds 
     }
 }
 
-/// Resolve the effective `repoId` scope for a CLI verb.
+/// Resolve the `repoId` a CLI write verb (`log`, `capsule open`, `wrap`)
+/// records.
 ///
 /// Precedence (deterministic, highest first):
 /// 1. an explicit `--repo <id>` is used verbatim;
-/// 2. `--all-repos` disables repo scoping entirely;
-/// 3. otherwise the enclosing git working-tree root of the current directory
+/// 2. otherwise the enclosing git working-tree root of the current directory
 ///    (see [`crate::git::workspace_repo_id_from_cwd`]), or no repo scope when the
 ///    current directory is not inside a git working tree.
 ///
-/// Verbs without an `--all-repos` flag pass `false`. Kept separate from any
-/// one command so other verbs (and future search filters) share one rule.
-pub(crate) fn resolve_repo(explicit: Option<&str>, all_repos: bool) -> Option<String> {
-    resolve_repo_with(explicit, all_repos, crate::git::workspace_repo_id_from_cwd)
+/// `search` does not use it: without `--repo` it reads the whole project
+/// database (#343).
+pub(crate) fn resolve_repo(explicit: Option<&str>) -> Option<String> {
+    resolve_repo_with(explicit, crate::git::workspace_repo_id_from_cwd)
 }
 
 /// [`resolve_repo`] with the detector injected, so the precedence rules are
 /// unit-testable without touching the process cwd.
 fn resolve_repo_with(
     explicit: Option<&str>,
-    all_repos: bool,
     detect: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     if let Some(repo) = explicit {
         return Some(repo.to_string());
-    }
-    if all_repos {
-        return None;
     }
     detect()
 }
@@ -78,39 +74,21 @@ mod tests {
     #[test]
     fn explicit_repo_overrides_detection() {
         assert_eq!(
-            resolve_repo_with(Some("other"), false, detected),
+            resolve_repo_with(Some("other"), detected),
             Some("other".to_string())
-        );
-    }
-
-    #[test]
-    fn explicit_repo_wins_even_with_all_repos() {
-        // clap rejects the combination; the resolver still prefers the explicit
-        // value rather than silently widening the scope.
-        assert_eq!(
-            resolve_repo_with(Some("other"), true, detected),
-            Some("other".to_string())
-        );
-    }
-
-    #[test]
-    fn all_repos_disables_detection() {
-        assert_eq!(
-            resolve_repo_with(None, true, || panic!("must not detect")),
-            None
         );
     }
 
     #[test]
     fn defaults_to_detected_root() {
         assert_eq!(
-            resolve_repo_with(None, false, detected),
+            resolve_repo_with(None, detected),
             Some("/work/project".to_string())
         );
     }
 
     #[test]
     fn no_repo_scope_outside_git() {
-        assert_eq!(resolve_repo_with(None, false, undetectable), None);
+        assert_eq!(resolve_repo_with(None, undetectable), None);
     }
 }

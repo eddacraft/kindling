@@ -200,7 +200,7 @@ pub struct ScopeIds {
 
 - All entities carry `scopeIds`
 - Queries can filter by one or more of the filterable scope dimensions (`sessionId`, `repoId`, `agentId`, `userId`)
-- Default retrieval: scoped to current session + repo
+- Retrieval applies exactly the scope the caller sends; `{}` reads the whole project database. The Claude Code hooks' session-start context and `kindling search` without `--repo` send no `repoId` filter, because each project already has its own database (see [Default Scoping](retrieval-contract.md#default-scoping))
 
 **Examples (JSON, as serialized):**
 

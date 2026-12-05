@@ -248,6 +248,30 @@ test('memory-search finds seeded content', { skip }, () => {
   assert.match(out, /Use \/kindling:memory-forget/);
 });
 
+test('memory-search from a subdirectory finds captures with any repoId', { skip }, () => {
+  // Inside a git repository, from a subdirectory: one row stored with the
+  // project root as repoId (today's hooks) and one with the raw subdirectory
+  // (hooks before #343). Search covers the whole project database, so both match.
+  const { db, env } = freshEnv();
+  const repo = initRepo(mkdtempSync(join(tmpdir(), 'kindling-sub-')), 'repo');
+  const sub = join(repo, 'crates', 'sub');
+  mkdirSync(sub, { recursive: true });
+  const root = isolatedToplevel(sub);
+  execFileSync(KINDLING_BIN, ['log', 'lantern at the root', '--repo', root, '--db', db]);
+  execFileSync(KINDLING_BIN, ['log', 'lantern in a subdir', '--repo', sub, '--db', db]);
+
+  const scriptEnv = { ...env };
+  delete scriptEnv.GIT_DIR;
+  delete scriptEnv.GIT_WORK_TREE;
+  const out = execFileSync('node', [join(SCRIPTS, 'memory-search.js'), 'lantern'], {
+    cwd: sub,
+    env: scriptEnv,
+    encoding: 'utf-8',
+  });
+  assert.match(out, /lantern at the root/);
+  assert.match(out, /lantern in a subdir/);
+});
+
 test('memory-search ids can be passed to memory-forget', { skip }, () => {
   const { db, env } = freshEnv();
   seed(db, 'sensitive observation mentioning secretword');

@@ -25,9 +25,9 @@ kindling status
 kindling stats
 ```
 
-Inside a git repository, `kindling search` is scoped to that repository's
-root by default (from any subdirectory). Pass `--repo <id>` to choose a
-repository explicitly, or `--all-repos` to search everything. Pass
+`kindling search` reads the whole project database by default, from the
+repository root or any subdirectory. Pass `--repo <id>` to filter on one
+repository ID (`--all-repos` is the default and is still accepted). Pass
 `--exclude-session <id>` (repeatable) to leave a session's observations and
 summaries out of the ranked results, for example the current one; pins and the
 current summary are still shown.

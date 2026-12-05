@@ -891,22 +891,25 @@ fn seed_two_repos(env: &CliEnv, repo: &str) {
     assert_success(&env.run_db(&["log", "lantern elsewhere", "--repo", "other-repo"]));
 }
 
+/// Without `--repo`, search covers the whole project database, whatever
+/// `repoId` its rows carry (#343).
 #[test]
-fn search_defaults_repo_to_git_root() {
+fn search_defaults_to_the_whole_project_database() {
     let env = CliEnv::new();
     let root = env.git_repo("proj");
-    let root_str = root.to_string_lossy().into_owned();
-    seed_two_repos(&env, &root_str);
+    seed_two_repos(&env, &root.to_string_lossy());
 
     let out = env.run_db_in(&root, &["search", "lantern", "--json"]);
     assert_success(&out);
     let v = json_stdout(&out);
-    assert_eq!(candidate_contents(&v), vec!["lantern here".to_string()]);
-    assert_eq!(v["provenance"]["scopeIds"]["repoId"], json!(root_str));
+    let mut contents = candidate_contents(&v);
+    contents.sort();
+    assert_eq!(contents, vec!["lantern elsewhere", "lantern here"]);
+    assert!(v["provenance"]["scopeIds"].get("repoId").is_none());
 }
 
 #[test]
-fn search_defaults_repo_to_git_root_from_nested_dir() {
+fn search_defaults_to_the_whole_project_database_from_nested_dir() {
     let env = CliEnv::new();
     let root = env.git_repo("proj");
     let nested = root.join("src").join("deep");
@@ -915,10 +918,9 @@ fn search_defaults_repo_to_git_root_from_nested_dir() {
 
     let out = env.run_db_in(&nested, &["search", "lantern", "--json"]);
     assert_success(&out);
-    assert_eq!(
-        candidate_contents(&json_stdout(&out)),
-        vec!["lantern here".to_string()]
-    );
+    let mut contents = candidate_contents(&json_stdout(&out));
+    contents.sort();
+    assert_eq!(contents, vec!["lantern elsewhere", "lantern here"]);
 }
 
 #[test]
@@ -940,8 +942,9 @@ fn search_explicit_repo_overrides_detection() {
     assert_eq!(v["provenance"]["scopeIds"]["repoId"], json!("other-repo"));
 }
 
+/// `--all-repos` is now the default; it is still accepted.
 #[test]
-fn search_all_repos_disables_detection() {
+fn search_all_repos_is_still_accepted() {
     let env = CliEnv::new();
     let root = env.git_repo("proj");
     seed_two_repos(&env, &root.to_string_lossy());
@@ -971,10 +974,14 @@ fn search_text_output_names_the_repo_scope() {
     assert_success(&out);
     let text = stdout(&out);
     assert!(
-        text.contains(&format!("Repo: {}", root.display())),
+        text.contains("Repo: all (the whole project database)"),
         "{text}"
     );
-    assert!(text.contains("--all-repos"), "{text}");
+
+    let out = env.run_db_in(&root, &["search", "lantern", "--repo", "other-repo"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("Repo: other-repo\n"), "{text}");
 }
 
 #[test]

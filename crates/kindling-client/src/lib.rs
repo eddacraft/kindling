@@ -81,6 +81,7 @@
 
 mod body;
 mod config;
+mod context;
 mod error;
 #[cfg(feature = "spool")]
 pub mod spool;
@@ -92,6 +93,7 @@ pub use config::{
     ClientConfig, Spawner, Transport, EXPECTED_SCHEMA_VERSION, KNOWN_SCHEMA_REVISION,
     MAX_WIRE_VERSION,
 };
+pub use context::{PreCompactContextOptions, SessionStartContextOptions};
 
 pub use error::ClientError;
 #[cfg(feature = "spool")]
@@ -121,31 +123,6 @@ use body::{
     AppendObservationBody, AppendObservationResponseBody, OpenCapsuleBody, PreCompactContextBody,
     SessionStartContextBody,
 };
-
-/// Options for [`Client::session_start_context_with`]. Every option defaults
-/// to unset, which gives the same request as [`Client::session_start_context`]
-/// with `None`.
-#[derive(Debug, Clone, Default)]
-pub struct SessionStartContextOptions {
-    max_results: Option<u32>,
-    source: Option<String>,
-}
-
-impl SessionStartContextOptions {
-    /// Cap on recent observations (the daemon defaults to 10).
-    pub fn max_results(mut self, n: u32) -> Self {
-        self.max_results = Some(n);
-        self
-    }
-
-    /// The Claude Code SessionStart `source` (`startup`, `resume`, `clear`,
-    /// `compact`, `fork`). `compact` and `resume` add the latest session
-    /// summary; other values, including unknown ones, change nothing.
-    pub fn source(mut self, s: impl Into<String>) -> Self {
-        self.source = Some(s.into());
-        self
-    }
-}
 
 /// Outcome of [`Client::append_observation`].
 ///
@@ -491,19 +468,23 @@ impl Client {
     /// `{ repoId: <project root> }` filter within the project database.
     ///
     /// Equivalent to [`Client::session_start_context_with`] with only
-    /// `max_results` set.
+    /// `max_results` set; that method can also replace the scope.
     pub async fn session_start_context(
         &self,
         max_results: Option<u32>,
     ) -> Result<Option<String>, ClientError> {
-        let opts = SessionStartContextOptions {
-            max_results,
-            ..Default::default()
-        };
-        self.session_start_context_with(&opts).await
+        let mut options = SessionStartContextOptions::default();
+        if let Some(max_results) = max_results {
+            options = options.max_results(max_results);
+        }
+        self.session_start_context_with(&options).await
     }
 
     /// [`Client::session_start_context`] with options.
+    ///
+    /// Without a `scope_ids` option the scope is `{ repoId: <project root> }`;
+    /// `scope_ids(ScopeIds::default())` reads the whole project database,
+    /// whatever `repoId` its rows carry.
     ///
     /// [`SessionStartContextOptions::source`] passes the Claude Code
     /// SessionStart `source`. With `"compact"` or `"resume"` the daemon appends
@@ -512,12 +493,12 @@ impl Client {
     /// this client ignores `source` and returns the block without the summary.
     pub async fn session_start_context_with(
         &self,
-        opts: &SessionStartContextOptions,
+        options: &SessionStartContextOptions,
     ) -> Result<Option<String>, ClientError> {
         let body = SessionStartContextBody {
-            max_results: opts.max_results,
-            scope_ids: self.project_scope(),
-            source: opts.source.clone(),
+            max_results: options.max_results_value(),
+            scope_ids: self.scope_or_project(options.scope_ids_value()),
+            source: options.source_value().map(str::to_owned),
         };
         let resp: ContextBody = self
             .call(
@@ -536,10 +517,22 @@ impl Client {
     /// when there is nothing to inject.
     ///
     /// As with [`Self::session_start_context`], the project scope is derived
-    /// from this client's project root.
+    /// from this client's project root. [`Self::pre_compact_context_with`] can
+    /// replace it.
     pub async fn pre_compact_context(&self) -> Result<Option<String>, ClientError> {
+        self.pre_compact_context_with(&PreCompactContextOptions::default())
+            .await
+    }
+
+    /// [`Self::pre_compact_context`] with [`PreCompactContextOptions`]. Without
+    /// a `scope_ids` option the scope is `{ repoId: <project root> }`;
+    /// `scope_ids(ScopeIds::default())` reads the whole project database.
+    pub async fn pre_compact_context_with(
+        &self,
+        options: &PreCompactContextOptions,
+    ) -> Result<Option<String>, ClientError> {
         let body = PreCompactContextBody {
-            scope_ids: self.project_scope(),
+            scope_ids: self.scope_or_project(options.scope_ids_value()),
         };
         let resp: ContextBody = self
             .call(
@@ -553,12 +546,15 @@ impl Client {
         Ok(resp.additional_context)
     }
 
-    /// A repo scope built from this client's project root, mirroring the Node
-    /// hook's `{ repoId: getProjectRoot(cwd) }`.
-    fn project_scope(&self) -> ScopeIds {
-        ScopeIds {
-            repo_id: Some(self.config.project_root.clone()),
-            ..Default::default()
+    /// `scope`, or else a repo scope built from this client's project root,
+    /// mirroring the Node hook's `{ repoId: getProjectRoot(cwd) }`.
+    fn scope_or_project(&self, scope: Option<&ScopeIds>) -> ScopeIds {
+        match scope {
+            Some(scope) => scope.clone(),
+            None => ScopeIds {
+                repo_id: Some(self.config.project_root.clone()),
+                ..Default::default()
+            },
         }
     }
 

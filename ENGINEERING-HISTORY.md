@@ -262,6 +262,54 @@ at each release; older distribution approaches may now be superseded.
 
 ### Changed
 
+- **Hook captures carry the project root, and hook recall reads the whole project database (#343).**
+  The hook mapping ported Node's `mapping.ts`, which stored the raw `cwd` as
+  `scopeIds.repoId`, while database routing, the session capsule, pins and
+  the context requests all used the project root. Work captured from a
+  subdirectory was stored in the right database but never matched the
+  `{ repoId: <project root> }` filter of session-start and pre-compact
+  context, or the git-root default of `kindling search`.
+  - **Capture.** The builders in `hook/mapping.rs` no longer set `repoId`.
+    `mapping::in_project` sets it to the project root (sanitized like every
+    hook field) and appends the raw cwd as `provenance.cwd`, the last
+    provenance key. `hook::map_capture` keeps its signature and resolves the
+    root with `project_root(cwd)`; the new public
+    `hook::map_capture_in_project(hook_type, &input, root)` takes it, and
+    `dispatch` passes the client's `project_root`, so git runs once per hook.
+    The Node parity fixtures are unchanged: the parity test checks
+    `provenance.cwd` against the input and removes it before comparing, and
+    every fixture's `/repo` cwd is its own project root.
+  - **Hook recall.** SessionStart's one context request (including the
+    compact/resume summary section from #361) sends `scopeIds: {}`, which the
+    daemon already treats as unscoped. The project database is the project,
+    so rows stored with the old raw-cwd `repoId` are recalled without a data
+    rewrite. `kindling-client` adds a `scope_ids` builder to
+    `SessionStartContextOptions`, and `PreCompactContextOptions` (`scope_ids`)
+    with `Client::pre_compact_context_with`, so SDK callers can make the same
+    unscoped pre-compact request. The existing methods delegate with the
+    `{ repoId: <project root> }` default, so SDK callers see no change. No
+    daemon handler or DTO changed.
+  - **CLI search.** `search::run` filters only on an explicit `--repo`;
+    `--all-repos` is accepted and is now the default. `resolve_repo` loses its
+    `all_repos` parameter and serves only the write verbs (`log`,
+    `capsule open`, `wrap`), which keep the git-root default. The text output
+    names the scope as `Repo: <id>` or
+    `Repo: all (the whole project database)`. `SearchArgs` is unchanged (its
+    fields are public).
+  - **Known gap.** On Windows the hook's root is git's forward-slash output
+    and the CLI write default uses native separators, so an explicit
+    `--repo` can match one shape and not the other. Default reads don't
+    filter, so only explicit `--repo` users see it.
+  - **Tests.** Hook e2e: every capture hook run from a subdirectory stores
+    the root and `provenance.cwd`; startup context injects a new capture and
+    a pre-#343 subdirectory row; compact/resume inject a subdirectory pin and
+    summary. `project_routing`: the issue's reproduction through the real
+    hooks and daemon in a git repo with a nested directory (session-start and
+    embedded and `--via-daemon` search from the root), and default search,
+    `--repo` and `--all-repos` over rows with two `repoId` shapes. Client:
+    an empty scope reads both shapes while the default still filters. The
+    plugin's `memory-search.js` from a subdirectory finds both shapes. Each
+    failed on `main` before the change.
 - **Literal query compiler and an explicit advanced mode (#311).**
   `kindling-types` adds `QueryMode { Literal, Advanced }` (wire values
   `"literal"` and `"advanced"`, ts-rs binding `QueryMode.ts`) and an optional

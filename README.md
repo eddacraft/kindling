@@ -114,8 +114,8 @@ kindling demo                              # load sample memory (own DB; pass --
 kindling browse                            # open HTML viewer
 kindling tui                               # browse memory in the terminal
 kindling log "root cause: cache eviction"
-kindling search "authentication error"     # scoped to the current git repo
-kindling search "authentication error" --all-repos
+kindling search "authentication error"     # the whole project database
+kindling search "authentication error" --repo my-repo  # one repoId
 kindling search "src/cache.rs"             # words match as typed, all must match
 kindling search "auth* OR login" --advanced  # FTS5 syntax: prefix, OR, NOT, "phrases"
 kindling list capsules                     # capsules | pins | observations

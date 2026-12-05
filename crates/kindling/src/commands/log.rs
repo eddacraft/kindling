@@ -55,7 +55,7 @@ pub fn run(args: LogArgs, via_daemon: bool) -> CliResult {
     let kind = parse_kind(&args.kind)?;
     // Default the repo scope to the enclosing git root so `search` (which
     // defaults the same way) finds what this verb records.
-    let repo = resolve_repo(args.repo.as_deref(), false);
+    let repo = resolve_repo(args.repo.as_deref());
     let scope = scope_from(args.session.as_deref(), repo.as_deref());
 
     let input = ObservationInput {
