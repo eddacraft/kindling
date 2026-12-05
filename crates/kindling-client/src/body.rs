@@ -101,8 +101,9 @@ impl CreatePinBody {
 }
 
 /// `POST /v1/context/session-start` body. Both fields optional on the wire;
-/// the client always sends `scopeIds` (a repo scope built from the project
-/// root) to reproduce the Node hook's `{ repoId: <project root> }` filter.
+/// the client always sends `scopeIds`: the caller's scope, or by default a
+/// repo scope built from the project root (the Node hook's
+/// `{ repoId: <project root> }` filter). An empty scope serializes as `{}`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionStartContextBody {

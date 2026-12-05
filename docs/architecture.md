@@ -273,6 +273,12 @@ re-delivered event is stored once and a re-send cannot replace it. Every other
 hook observation gets a server-assigned random id. Rows stored before this rule
 keep their ids.
 
+**Hook scope:** capture hooks store the project root as the observation's
+`repoId` and the raw working directory as `provenance.cwd`, so work captured
+in a subdirectory belongs to its project. `session-start` requests context
+with `scopeIds: {}`, reading the whole project database, so rows stored before
+this rule (whose `repoId` is the raw working directory) are recalled too.
+
 The namespace and the key format are a permanent contract: changing either
 re-keys every hook id, so events from older and newer kindling versions would
 no longer dedup. A re-delivery never re-masks or replaces the stored row, and

@@ -234,11 +234,12 @@ pub struct SearchArgs {
     #[arg(long = "exclude-session", value_name = "id")]
     pub exclude_session: Vec<String>,
 
-    /// Filter by repository ID (default: the enclosing git repository root).
+    /// Filter by repository ID (default: the whole project database).
     #[arg(long, value_name = "id", conflicts_with = "all_repos")]
     pub repo: Option<String>,
 
-    /// Search across all repositories instead of the current git repository.
+    /// Search the whole project database. This is now the default; the flag
+    /// is kept so existing scripts still run.
     #[arg(long)]
     pub all_repos: bool,
 

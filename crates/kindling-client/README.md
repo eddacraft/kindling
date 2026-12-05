@@ -74,6 +74,21 @@ let markdown = client.session_start_context_with(&opts).await?;
 
 A daemon started by an older `kindling` ignores `source` and returns the block without the summary until it is restarted.
 
+## Context scope
+
+`session_start_context` and `pre_compact_context` return the daemon's formatted injection context, filtered on `{ repoId: <project root> }`. To read the whole project database instead, whatever `repoId` its rows carry (as the Claude Code hooks do), pass an empty scope:
+
+```rust
+use kindling_client::{ScopeIds, SessionStartContextOptions};
+
+let options = SessionStartContextOptions::default()
+    .max_results(10)
+    .scope_ids(ScopeIds::default());
+let markdown = client.session_start_context_with(&options).await?;
+```
+
+`PreCompactContextOptions` and `pre_compact_context_with` do the same for pre-compact context.
+
 ## When to use this crate
 
 Use `kindling-client` when you want:

@@ -89,7 +89,11 @@ and projects separate databases.
 : The directory that identifies a project. Resolution order: `KINDLING_REPO_ROOT`
 (only when the working directory is inside it), then `git rev-parse
 --show-toplevel`, then the canonical working directory. Daemon requests carry it
-in the `X-Kindling-Project` header.
+in the `X-Kindling-Project` header. The Claude Code hooks store it as each
+captured observation's `repoId`, and the working directory the event came from
+as `provenance.cwd`. Hook context injection and `kindling search` without
+`--repo` read the whole project database, whatever `repoId` its rows carry:
+the database is the project.
 
 ## Retrieval
 

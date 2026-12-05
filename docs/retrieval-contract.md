@@ -359,13 +359,17 @@ On the wire `scopeIds` is a keyed JSON object, for example `{ "sessionId": "s1",
 
 ### Default Scoping
 
-Adapters typically scope retrieval to:
+The daemon applies exactly the scope a request sends; `{}` reads the whole project database. Every project has its own database (see [`CONTEXT.md`](../CONTEXT.md)), so that is already isolated from other projects.
+
+- **Claude Code hooks.** Session-start context (including the compact/resume summary section) sends `scopeIds: {}`: the whole project database, whatever `repoId` its rows carry. Hook captures store the project root as `repoId` and the raw working directory as `provenance.cwd`. Rows stored before that change carry the raw working directory as `repoId` and are still recalled.
+- **`kindling search`.** Without `--repo` it reads the whole project database. `--repo <id>` filters on exactly that `repoId`, and `--session <id>` on that session.
+- **`kindling-client`.** `session_start_context` and `pre_compact_context` send `{ "repoId": "<project root>" }`. `session_start_context_with` and `pre_compact_context_with` take another scope; `ScopeIds::default()` reads the whole project database.
+
+A caller that keeps several repositories in one database narrows to one with `repoId`:
 
 ```jsonc
 { "sessionId": "<currentSessionId>", "repoId": "<currentRepoPath>" }
 ```
-
-This ensures session isolation (no cross-session leakage) and repository isolation (no cross-repo leakage).
 
 ### Excluding Sessions
 

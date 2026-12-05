@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kindling_client::{
-    Client, ClientConfig, ClientError, CloseCapsuleBody, CreatePinBody, SessionStartContextOptions,
-    Spawner, Transport,
+    Client, ClientConfig, ClientError, CloseCapsuleBody, CreatePinBody, PreCompactContextOptions,
+    SessionStartContextOptions, Spawner, Transport,
 };
 use kindling_server::serve;
 use kindling_types::{CapsuleType, ObservationInput, ObservationKind, PinTargetType, ScopeIds};
@@ -843,6 +843,140 @@ async fn pre_compact_context_none_when_empty() {
     let client = daemon.client("/tmp/kindling-client-test/empty-pc");
     let ctx = client.pre_compact_context().await.expect("call ok");
     assert!(ctx.is_none(), "expected None, got {ctx:?}");
+}
+
+/// Append a message scoped to `repo_id` and pin it with the same scope.
+async fn seed_pinned_message(client: &Client, content: &str, note: &str, repo_id: &str) {
+    let scope = ScopeIds {
+        repo_id: Some(repo_id.to_string()),
+        ..Default::default()
+    };
+    let obs = client
+        .append_observation(
+            ObservationInput {
+                id: None,
+                kind: ObservationKind::Message,
+                content: content.to_string(),
+                provenance: None,
+                ts: None,
+                scope_ids: scope.clone(),
+                redacted: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("append")
+        .observation;
+    client
+        .pin(CreatePinBody {
+            target_type: PinTargetType::Observation,
+            target_id: obs.id,
+            note: Some(note.to_string()),
+            ttl_ms: None,
+            scope_ids: Some(scope),
+        })
+        .await
+        .expect("pin");
+}
+
+/// An explicit empty scope reads the whole project database, whatever `repoId`
+/// its rows carry; the default (and `session_start_context`) still filters on
+/// `{ repoId: <project root> }` (#343).
+#[tokio::test]
+async fn session_start_context_with_an_empty_scope_reads_the_whole_project() {
+    let daemon = TestDaemon::start().await;
+    let client = daemon.client(PROJECT_A);
+    let subdir = format!("{PROJECT_A}/sub");
+    seed_pinned_message(&client, "root marker", "root", PROJECT_A).await;
+    seed_pinned_message(&client, "subdir marker", "sub", &subdir).await;
+
+    let default = client
+        .session_start_context(Some(5))
+        .await
+        .expect("call ok")
+        .expect("some context");
+    assert!(default.contains("root marker"), "{default}");
+    assert!(!default.contains("subdir marker"), "{default}");
+    let default_with = client
+        .session_start_context_with(&SessionStartContextOptions::default().max_results(5))
+        .await
+        .expect("call ok");
+    assert_eq!(default_with.as_deref(), Some(default.as_str()));
+
+    let unscoped = client
+        .session_start_context_with(
+            &SessionStartContextOptions::default()
+                .max_results(5)
+                .scope_ids(ScopeIds::default()),
+        )
+        .await
+        .expect("call ok")
+        .expect("some context");
+    assert!(unscoped.contains("- **root**: root marker"), "{unscoped}");
+    assert!(unscoped.contains("- **sub**: subdir marker"), "{unscoped}");
+
+    // An explicit scope is sent as given.
+    let subdir_only = client
+        .session_start_context_with(&SessionStartContextOptions::default().scope_ids(ScopeIds {
+            repo_id: Some(subdir.clone()),
+            ..Default::default()
+        }))
+        .await
+        .expect("call ok")
+        .expect("some context");
+    assert!(subdir_only.contains("subdir marker"), "{subdir_only}");
+    assert!(!subdir_only.contains("root marker"), "{subdir_only}");
+}
+
+/// The same for pre-compact context: pins and the latest summary.
+#[tokio::test]
+async fn pre_compact_context_with_an_empty_scope_reads_the_whole_project() {
+    let daemon = TestDaemon::start().await;
+    let client = daemon.client(PROJECT_B);
+    let subdir = format!("{PROJECT_B}/sub");
+    seed_pinned_message(&client, "subdir marker", "sub", &subdir).await;
+    let capsule = client
+        .open_capsule(
+            CapsuleType::PocketflowNode,
+            "subdir work",
+            ScopeIds {
+                repo_id: Some(subdir.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("open");
+    client
+        .close_capsule(
+            &capsule.id,
+            CloseCapsuleBody {
+                generate_summary: Some(true),
+                summary_content: Some("subdir summary".to_string()),
+                confidence: Some(0.9),
+            },
+        )
+        .await
+        .expect("close");
+
+    let default = client.pre_compact_context().await.expect("call ok");
+    assert_eq!(default, None, "the default scope is the project root");
+    let default_with = client
+        .pre_compact_context_with(&PreCompactContextOptions::default())
+        .await
+        .expect("call ok");
+    assert_eq!(default_with, None);
+
+    let unscoped = client
+        .pre_compact_context_with(
+            &PreCompactContextOptions::default().scope_ids(ScopeIds::default()),
+        )
+        .await
+        .expect("call ok")
+        .expect("some context");
+    assert!(unscoped.contains("- **sub**: subdir marker"), "{unscoped}");
+    assert!(unscoped.contains("subdir summary"), "{unscoped}");
 }
 
 // ---- small helpers on the retrieval result for terse assertions -------------

@@ -10,8 +10,13 @@
 //! resulting observation's kind/content/provenance/scopeIds equal Node's,
 //! compared as `serde_json::Value` (object key order is therefore NOT asserted —
 //! see the known-gaps note in the crate docs about provenance key ordering).
+//!
+//! The one intended departure is `provenance.cwd` (#343), which Node never
+//! wrote: it is checked against the input's `cwd` and removed before the
+//! comparison. Every fixture's `cwd` is `/repo`, which is not a git directory,
+//! so its project root (and so `scopeIds.repoId`) is `/repo` as in Node.
 
-use kindling::hook::{map_capture, HookInput, HookType};
+use kindling::hook::{map_capture, map_capture_in_project, HookInput, HookType};
 use serde_json::Value;
 
 const FIXTURES: &str = include_str!("fixtures/capture-cases.json");
@@ -40,11 +45,20 @@ fn capture_mapping_matches_node_byte_for_byte() {
         let observation = map_capture(hook_type, &input)
             .unwrap_or_else(|| panic!("[{}] expected an observation, got None", case.name));
 
+        // `provenance.cwd` is the raw input cwd, and the only key Node lacks.
+        let mut provenance = observation.provenance.unwrap_or_default();
+        assert_eq!(
+            provenance.remove("cwd"),
+            Some(Value::String(input.cwd_or_process())),
+            "[{}] provenance.cwd",
+            case.name
+        );
+
         // Project the Rust observation into the same shape the fixtures hold.
         let actual = serde_json::json!({
             "kind": observation.kind,
             "content": observation.content,
-            "provenance": observation.provenance.unwrap_or_default(),
+            "provenance": provenance,
             "scopeIds": observation.scope_ids,
         });
 
@@ -54,6 +68,38 @@ fn capture_mapping_matches_node_byte_for_byte() {
             case.name, case.expected, actual
         );
     }
+}
+
+/// `map_capture_in_project` stores the given root as `repoId`, keeps the raw
+/// cwd as `provenance.cwd`, and otherwise matches `map_capture`.
+#[test]
+fn map_capture_in_project_uses_the_given_root() {
+    let input = HookInput {
+        session_id: Some("s1".to_string()),
+        cwd: "/work/repo/crates/sub".to_string(),
+        tool_name: Some("Read".to_string()),
+        tool_input: Some(serde_json::json!({ "file_path": "/a.rs" })),
+        ..HookInput::default()
+    };
+    let placed =
+        map_capture_in_project(HookType::PostToolUse, &input, "/work/repo").expect("observation");
+    assert_eq!(placed.scope_ids.repo_id.as_deref(), Some("/work/repo"));
+    assert_eq!(placed.scope_ids.session_id.as_deref(), Some("s1"));
+    let provenance = placed.provenance.clone().unwrap();
+    assert_eq!(
+        provenance["cwd"],
+        serde_json::json!("/work/repo/crates/sub")
+    );
+
+    // The resolving entry point differs only in the root it found: this cwd
+    // does not exist, so its project root is the cwd itself.
+    let resolved = map_capture(HookType::PostToolUse, &input).expect("observation");
+    assert_eq!(
+        resolved.scope_ids.repo_id.as_deref(),
+        Some("/work/repo/crates/sub")
+    );
+    assert_eq!(resolved.content, placed.content);
+    assert_eq!(resolved.provenance, placed.provenance);
 }
 
 #[test]

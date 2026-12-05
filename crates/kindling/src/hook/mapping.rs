@@ -6,11 +6,11 @@
 //! filter port in [`crate::hook::filter`].
 //!
 //! Each builder returns an [`ObservationInput`] with `scopeIds`
-//! `{ sessionId, repoId: <raw cwd> }`. **NOTE:** Node's `mapping.ts` uses the
-//! *raw* `cwd` for `repoId` (not the git-toplevel project root). We preserve
-//! that quirk exactly — only the daemon's *database routing* uses the project
-//! root (via the `X-Kindling-Project` header); the stored `scopeIds.repoId`
-//! field is the raw cwd, matching Node.
+//! `{ sessionId }`; [`in_project`] then sets `repoId` to the project root the
+//! hook routes the database on and records the raw working directory as
+//! `provenance.cwd` (#343). This is a deliberate departure from Node's
+//! `mapping.ts`, which stored the *raw* `cwd` as `repoId`, so work captured
+//! in a subdirectory never matched project-scoped recall.
 
 use kindling_types::{ObservationInput, ObservationKind, ScopeIds};
 use serde_json::{Map, Value};
@@ -54,15 +54,33 @@ fn input_str<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str)
 }
 
-/// Build the `scopeIds` for a captured observation: `{ sessionId, repoId: cwd }`
-/// where `cwd` is the **raw** cwd (the Node quirk) and `sessionId` is the Node
-/// `session_id || 'unknown'` default.
+/// Build the `scopeIds` for a captured observation: `{ sessionId }`, with the
+/// Node `session_id || 'unknown'` default. [`in_project`] adds `repoId`.
 fn capture_scope(hook: &HookInput) -> ScopeIds {
     ScopeIds {
         session_id: Some(sanitize_field(&hook.session_id_or_unknown())),
-        repo_id: Some(sanitize_field(&hook.cwd_or_process())),
         ..Default::default()
     }
+}
+
+/// Place a captured observation in its project (#343): `scopeIds.repoId` is
+/// `project_root`, the root the hook routes the database on, and the raw
+/// working directory is kept as `provenance.cwd`, the last provenance key.
+/// Both are sanitized like any other hook field.
+///
+/// The Node adapter stored the raw cwd as `repoId`, so work captured in a
+/// subdirectory never matched the project-root scope that recall used.
+pub(crate) fn in_project(
+    mut observation: ObservationInput,
+    hook: &HookInput,
+    project_root: &str,
+) -> ObservationInput {
+    observation.scope_ids.repo_id = Some(sanitize_field(project_root));
+    observation.provenance.get_or_insert_with(Map::new).insert(
+        "cwd".to_string(),
+        Value::String(sanitize_field(&hook.cwd_or_process())),
+    );
+    observation
 }
 
 /// The UUIDv5 namespace for deterministic hook observation ids (#345).
@@ -1017,5 +1035,54 @@ mod tests {
         assert_eq!(prompt.unwrap().id, None);
         let stop = crate::hook::map_capture(crate::hook::HookType::SubagentStop, &hook);
         assert_eq!(stop.unwrap().id, None);
+    }
+
+    /// Every capture builder, placed in its project, stores the project root
+    /// as `repoId` and the raw working directory as the last provenance key.
+    #[test]
+    fn in_project_sets_the_root_as_repo_id_and_keeps_the_cwd() {
+        let hook = HookInput {
+            cwd: "/work/repo/crates/sub".to_string(),
+            agent_type: Some("Explore".to_string()),
+            ..hook_with("Read", json!({ "file_path": "/a.rs" }), None, None)
+        };
+        for observation in [
+            map_tool_use(&hook),
+            map_user_prompt(&hook, "hello"),
+            map_subagent_stop(&hook),
+        ] {
+            assert_eq!(observation.scope_ids.repo_id, None);
+            let placed = in_project(observation, &hook, "/work/repo");
+            assert_eq!(placed.scope_ids.repo_id.as_deref(), Some("/work/repo"));
+            assert_eq!(placed.scope_ids.session_id.as_deref(), Some("s1"));
+            let provenance = placed.provenance.unwrap();
+            assert_eq!(provenance["cwd"], json!("/work/repo/crates/sub"));
+            assert_eq!(
+                provenance.keys().next_back().map(String::as_str),
+                Some("cwd")
+            );
+        }
+    }
+
+    /// The root and the cwd are sanitized like any other hook field.
+    #[test]
+    fn in_project_masks_secrets_in_the_root_and_the_cwd() {
+        // Assembled at runtime so the source holds no credential-shaped literal.
+        let secret = format!("{}_{}", "ghp", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let secret = secret.as_str();
+        let root = format!("/work/{secret}");
+        let hook = HookInput {
+            cwd: format!("{root}/sub"),
+            ..hook_with("Read", json!({ "file_path": "/a.rs" }), None, None)
+        };
+        let placed = in_project(map_tool_use(&hook), &hook, &root);
+        let repo_id = placed.scope_ids.repo_id.unwrap();
+        let cwd = placed.provenance.unwrap()["cwd"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!repo_id.contains(secret), "{repo_id}");
+        assert!(!cwd.contains(secret), "{cwd}");
+        assert!(repo_id.starts_with("/work/") && cwd.ends_with("/sub"));
     }
 }

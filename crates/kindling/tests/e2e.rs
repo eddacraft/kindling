@@ -178,7 +178,7 @@ async fn post_tool_use_lands_observation() {
         o.content,
         "Tool: Bash\n\n$ cargo build --workspace\n\n{\n  \"exitCode\": 0\n}"
     );
-    // repoId is the RAW cwd (Node quirk) — here cwd == REPO_ROOT.
+    // repoId is the project root the hook routes on (#343); cwd == REPO_ROOT.
     assert_eq!(o.scope_ids.repo_id.as_deref(), Some(REPO_ROOT));
     assert_eq!(o.scope_ids.session_id.as_deref(), Some(SESSION));
     assert_eq!(o.provenance["toolName"], json!("Bash"));
@@ -2299,4 +2299,141 @@ async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
         stderr.contains("timed out after"),
         "hook should log the request timeout, got: {stderr}"
     );
+}
+
+// ---- Project-scoped recall (#343) -------------------------------------------
+
+/// A subdirectory of the project. `KINDLING_REPO_ROOT` is `REPO_ROOT` and this
+/// is beneath it, so the hook still routes to `REPO_ROOT`'s database.
+const SUBDIR: &str = "/tmp/kindling-hook-e2e/repo/crates/sub";
+
+/// Store a row the way the hooks did before #343: `repoId` is the raw
+/// subdirectory, not the project root.
+fn insert_pre_change_subdir_row(store: &SqliteKindlingStore, id: &str, content: &str) {
+    store
+        .insert_observation(&Observation {
+            id: id.to_string(),
+            kind: ObservationKind::Command,
+            content: content.to_string(),
+            provenance: serde_json::Map::new(),
+            ts: SEEDED_TS,
+            scope_ids: ScopeIds {
+                session_id: Some("prior".to_string()),
+                repo_id: Some(SUBDIR.to_string()),
+                ..Default::default()
+            },
+            redacted: false,
+        })
+        .expect("insert observation");
+}
+
+/// Every capture hook run from a subdirectory stores the project root as
+/// `repoId` and the raw working directory as `provenance.cwd`.
+#[tokio::test]
+async fn capture_from_a_subdirectory_stores_the_project_root() {
+    let daemon = Daemon::start().await;
+
+    for (hook_type, extra) in capture_events() {
+        let mut ctx = json!({ "session_id": SESSION, "cwd": SUBDIR });
+        ctx.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (ok, _) = daemon.run_hook(hook_type, &ctx.to_string()).await;
+        assert!(ok, "{hook_type} should exit 0");
+    }
+
+    let obs = all_observations(&daemon);
+    assert_eq!(obs.len(), capture_events().len());
+    for o in &obs {
+        assert_eq!(o.scope_ids.repo_id.as_deref(), Some(REPO_ROOT), "{o:?}");
+        assert_eq!(o.provenance["cwd"], json!(SUBDIR), "{o:?}");
+    }
+
+    daemon.join().await;
+}
+
+/// SessionStart run from the project root injects work captured in a
+/// subdirectory, both by today's hooks and by hooks from before #343.
+#[tokio::test]
+async fn session_start_injects_work_captured_in_a_subdirectory() {
+    let daemon = Daemon::start().await;
+
+    let ctx = json!({
+        "session_id": "prior",
+        "cwd": SUBDIR,
+        "tool_name": "Bash",
+        "tool_input": { "command": "make newmarker" },
+    });
+    assert!(daemon.run_hook("post-tool-use", &ctx.to_string()).await.0);
+    insert_pre_change_subdir_row(&daemon.open_store(), "obs-old", "make oldmarker");
+
+    let ctx = session_start_context(&daemon, "startup").await;
+    assert!(ctx.contains("make newmarker"), "new capture missing: {ctx}");
+    assert!(
+        ctx.contains("make oldmarker"),
+        "pre-#343 row missing: {ctx}"
+    );
+
+    daemon.join().await;
+}
+
+/// After compaction and on resume, a pin and a session summary scoped to a
+/// subdirectory (`repoId` of the pre-#343 shape) are injected.
+#[tokio::test]
+async fn compact_and_resume_inject_subdirectory_pins_and_summaries() {
+    let daemon = Daemon::start().await;
+    let store = daemon.open_store();
+    insert_pre_change_subdir_row(&store, "obs-old", "make oldmarker");
+    let subdir_scope = ScopeIds {
+        repo_id: Some(SUBDIR.to_string()),
+        ..Default::default()
+    };
+    store
+        .insert_pin(&Pin {
+            id: "pin-old".to_string(),
+            target_type: PinTargetType::Observation,
+            target_id: "obs-old".to_string(),
+            reason: Some("subdir pin".to_string()),
+            created_at: SEEDED_TS,
+            expires_at: None,
+            scope_ids: subdir_scope.clone(),
+        })
+        .expect("insert pin");
+    store
+        .create_capsule(&Capsule {
+            id: "cap-old".to_string(),
+            kind: kindling_types::CapsuleType::Session,
+            intent: "subdir session".to_string(),
+            status: CapsuleStatus::Closed,
+            opened_at: SEEDED_TS,
+            closed_at: Some(SEEDED_TS + 1),
+            scope_ids: ScopeIds {
+                session_id: Some("prior".to_string()),
+                ..subdir_scope
+            },
+            observation_ids: Vec::new(),
+            summary_id: None,
+        })
+        .expect("create capsule");
+    store
+        .insert_summary(&kindling_types::Summary {
+            id: "sum-old".to_string(),
+            capsule_id: "cap-old".to_string(),
+            content: "Summary of subdir work".to_string(),
+            confidence: 0.5,
+            created_at: SEEDED_TS + 1,
+            evidence_refs: Vec::new(),
+        })
+        .expect("insert summary");
+
+    for source in ["compact", "resume"] {
+        let ctx = session_start_context(&daemon, source).await;
+        assert!(ctx.contains("subdir pin"), "{source}: pin missing: {ctx}");
+        assert!(
+            ctx.contains("Summary of subdir work"),
+            "{source}: summary missing: {ctx}"
+        );
+    }
+
+    daemon.join().await;
 }

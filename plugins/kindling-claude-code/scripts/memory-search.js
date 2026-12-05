@@ -8,11 +8,10 @@ const query = process.argv.slice(2).join(' ') || '';
 // `kindling search <query> --db <db> --json` → full RetrieveResult (camelCase):
 //   { pins: [{ pin, target }], candidates: [{ entity, score, matchContext }], ... }
 //
-// No `--repo` scope filter: the database is already per-project-isolated by its
-// path (sha256 of the project root), and the capture hooks store `repoId` as the
-// raw cwd, so a git-toplevel `--repo` filter would miss observations captured
-// from a subdirectory. Searching the whole project DB is both simpler and more
-// faithful to "the memory for this project".
+// No `--repo`: without it `kindling search` covers the whole project database,
+// which is already per-project by its path (sha256 of the project root). Rows
+// captured before #343 carry the raw subdirectory as `repoId`, so a `--repo`
+// filter would miss them.
 const result = runJson(['search', query, '--db', db, '--max', '15', '--json']);
 
 const hasPins = result.pins && result.pins.length > 0;
