@@ -1081,8 +1081,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(!repo_id.contains(secret), "{repo_id}");
-        assert!(!cwd.contains(secret), "{cwd}");
+        // No values in the messages: CodeQL rust/cleartext-logging (as in #13).
+        assert!(!repo_id.contains(secret), "repoId kept the secret");
+        assert!(!cwd.contains(secret), "provenance.cwd kept the secret");
         assert!(repo_id.starts_with("/work/") && cwd.ends_with("/sub"));
     }
 }
