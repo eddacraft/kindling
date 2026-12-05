@@ -1485,12 +1485,9 @@ The following is prior session context for this project:\n\
     )
 }
 
-/// The daemon's pre-compact block for the seeded project: the pins and the
-/// latest summary that SessionStart delivers after compaction or on resume.
-const COMPACTION_CONTEXT: &str = "## Pinned Items (preserve across compaction)\n\
-- **keep this**: cargo test --workspace passes\n\
-## Session Summary\n\
-Refactored the parser error path";
+/// The summary section the daemon appends to the SessionStart block after
+/// compaction or on resume (`source` `compact` or `resume`).
+const SUMMARY_SECTION: &str = "\n## Session Summary\nRefactored the parser error path";
 
 /// session-start with `source: startup` injects the normal block: pins and
 /// recent activity, no session summary.
@@ -1506,8 +1503,8 @@ async fn session_start_startup_injects_recent_context_only() {
 }
 
 /// session-start after compaction (`source: compact`) and on resume
-/// (`source: resume`) also delivers the compaction context, including the
-/// latest session summary, after the normal block.
+/// (`source: resume`) injects one block: the normal block, with each pin
+/// listed once, followed by the latest session summary.
 #[tokio::test]
 async fn session_start_compact_and_resume_add_latest_summary() {
     let daemon = Daemon::start().await;
@@ -1517,9 +1514,10 @@ async fn session_start_compact_and_resume_add_latest_summary() {
         let ctx = session_start_context(&daemon, source).await;
         assert_eq!(
             ctx,
-            format!("{}\n\n{COMPACTION_CONTEXT}", startup_context()),
+            format!("{}{SUMMARY_SECTION}", startup_context()),
             "source {source}"
         );
+        assert_eq!(ctx.matches("- **keep this**").count(), 1, "{source}");
     }
 
     daemon.join().await;
@@ -1642,33 +1640,33 @@ fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDi
     (dir, proxy_socket)
 }
 
-/// The compaction block is best-effort: if the daemon fails to build it, the
-/// SessionStart hook still injects the normal block, logs the failure to
-/// stderr and exits 0.
+/// After compaction and on resume the hook makes one context request, to
+/// `/v1/context/session-start`, and none to `/v1/context/pre-compact`: a proxy
+/// failing that path changes nothing, and nothing is logged.
 #[tokio::test]
-async fn session_start_compact_keeps_startup_block_when_compaction_block_fails() {
+async fn session_start_compact_makes_no_pre_compact_request() {
     let daemon = Daemon::start().await;
     seed_compaction_context(&daemon).await;
     let (_proxy_dir, proxy_socket) =
         start_fault_proxy(daemon.socket_path.clone(), "/v1/context/pre-compact");
 
-    let (ok, stdout, stderr) = daemon
-        .run_hook_on(
-            &proxy_socket,
-            "session-start",
-            &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": "compact" }).to_string(),
-        )
-        .await;
-    assert!(ok, "session-start should exit 0");
-    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
-    assert_eq!(
-        v["hookSpecificOutput"]["additionalContext"],
-        startup_context()
-    );
-    assert!(
-        stderr.contains("[kindling] SessionStart error: compaction context:"),
-        "failure is logged: {stderr:?}"
-    );
+    for source in ["compact", "resume"] {
+        let (ok, stdout, stderr) = daemon
+            .run_hook_on(
+                &proxy_socket,
+                "session-start",
+                &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "source": source }).to_string(),
+            )
+            .await;
+        assert!(ok, "session-start ({source}) should exit 0");
+        let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+        assert_eq!(
+            v["hookSpecificOutput"]["additionalContext"],
+            format!("{}{SUMMARY_SECTION}", startup_context()),
+            "source {source}"
+        );
+        assert!(stderr.is_empty(), "source {source}: stderr {stderr:?}");
+    }
 
     daemon.join().await;
 }
