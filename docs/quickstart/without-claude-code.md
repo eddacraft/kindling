@@ -53,29 +53,22 @@ kindling search "JWT" --all-repos --db ~/.kindling/demo/kindling.db
 Results are ranked deterministically: pins first, then the current session
 summary, then provider hits with provenance explaining why each item matched.
 
-Inside a git repository, search is scoped to that repository by default: the
-repo filter is the repository root (as reported by
-`git rev-parse --show-toplevel`), so it works from any subdirectory. Outside a
-git repository no repo filter is applied. `kindling log` and
-`kindling capsule open` record the same root as their repo scope, so what you
-log is what you find.
+Search reads the whole project database by default, from the repository root
+or any subdirectory. Each project already has its own database, chosen from the
+repository root (as reported by `git rev-parse --show-toplevel`). `kindling log`
+and `kindling capsule open` record that root as their `repoId`.
 
-The demo data above belongs to its own sample repository, which is why that
-search passes `--all-repos`.
-
-Override the default when you need to:
+Narrow the search when you need to:
 
 ```bash
-kindling search "authentication" --repo ./my-project   # a specific repo ID
-kindling search "authentication" --all-repos           # every repository
-kindling search "authentication" --session session-1   # narrow by session too
+kindling search "authentication" --repo ./my-project   # one repo ID
+kindling search "authentication" --session session-1   # one session
 kindling search "authentication" --exclude-session session-2   # everything but a session
 ```
 
-An explicit `--repo` always wins over auto-detection, and `--repo` and
-`--all-repos` cannot be combined. The repo scope that was applied is printed
-in the text output and recorded in `provenance.scopeIds` in the `--json`
-output.
+`--all-repos` is the default and is still accepted; `--repo` and `--all-repos`
+cannot be combined. The repo scope that was applied is printed in the text
+output and recorded in `provenance.scopeIds` in the `--json` output.
 
 Narrow results with kind and time filters:
 

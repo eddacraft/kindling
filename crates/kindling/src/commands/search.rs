@@ -7,16 +7,20 @@
 //!
 //! The query is literal text unless `--advanced` asks for FTS5 syntax (GH-311).
 //!
-//! Without `--repo`, the repo scope defaults to the enclosing git repository
-//! root (see [`crate::commands::resolve_repo`]); `--all-repos` searches every
-//! repository.
+//! Without `--repo`, search covers the whole project database, whatever
+//! `repoId` its rows carry: the database is the project (#343). `--repo <id>`
+//! filters on exactly that `repoId`. `--all-repos` is the default and is kept
+//! so existing scripts still run.
+//!
+//! Writes (`log`, `capsule open`, `wrap`) keep the git-root default of
+//! [`crate::commands::resolve_repo`].
 
 use kindling_types::{
     ObservationKind, QueryMode, RetrieveOptions, RetrieveResult, RetrievedEntity, Timestamp,
 };
 
 use crate::cli::SearchArgs;
-use crate::commands::{resolve_repo, scope_from};
+use crate::commands::scope_from;
 use crate::output::{format_json, format_timestamp, truncate};
 use crate::{build_client, open_service, runtime, CliError, CliResult};
 
@@ -29,8 +33,8 @@ use crate::{build_client, open_service, runtime, CliError, CliResult};
 const FILTER_CANDIDATE_CAP: u32 = 10_000;
 
 pub fn run(args: SearchArgs, via_daemon: bool) -> CliResult {
-    let repo = resolve_repo(args.repo.as_deref(), args.all_repos);
-    let scope = scope_from(args.session.as_deref(), repo.as_deref());
+    // Only an explicit `--repo` filters; `--all-repos` changes nothing.
+    let scope = scope_from(args.session.as_deref(), args.repo.as_deref());
 
     // Parse `--kind` / `--after` / `--before` up front so the retrieve call can
     // widen its candidate limit when a filter will re-limit afterwards.
@@ -91,9 +95,9 @@ pub fn run(args: SearchArgs, via_daemon: bool) -> CliResult {
     } else {
         println!("\nSearch Results for: \"{}\"", args.query);
         println!("{}", "=".repeat(50));
-        match &repo {
-            Some(repo) => println!("Repo: {repo} (use --all-repos to search every repository)\n"),
-            None => println!("Repo: all repositories\n"),
+        match &args.repo {
+            Some(repo) => println!("Repo: {repo}\n"),
+            None => println!("Repo: all (the whole project database)\n"),
         }
 
         if !result.pins.is_empty() {

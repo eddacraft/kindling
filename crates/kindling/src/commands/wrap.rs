@@ -43,7 +43,7 @@ const CAPTURE_BYTES: usize = 16 * 1024;
 
 pub fn run(args: WrapArgs, via_daemon: bool) -> Result<i32, CliError> {
     // Default the repo scope to the enclosing git root so `search` finds it.
-    let repo = resolve_repo(args.repo.as_deref(), false);
+    let repo = resolve_repo(args.repo.as_deref());
     let scope = scope_from(args.session.as_deref(), repo.as_deref());
 
     // Open the write target before running the child, so `--via-daemon --db`

@@ -19,8 +19,9 @@
 //! events}.ts`, using the adapter filter port in [`mod@filter`] (see that module
 //! for why it does **not** reuse `kindling-filter`). Known fidelity gaps vs the
 //! Node path are documented on the relevant functions:
-//!   - `scopeIds.repoId` is the **raw cwd** (the Node `mapping.ts` quirk),
-//!     while the *database* is routed by the git-toplevel project root;
+//!   - `scopeIds.repoId` is the project root the database is routed on, and
+//!     the raw cwd is kept as `provenance.cwd` (#343). Node stored the raw cwd
+//!     as `repoId`, so work captured in a subdirectory never matched recall;
 //!   - `Input keys` / `inputKeys` ordering follows the deserialized JSON object
 //!     key order.
 //!
@@ -48,9 +49,31 @@ pub use project::project_root;
 /// `session-end`) or when a capture hook has nothing to store (an empty user
 /// prompt).
 ///
-/// Exposed for byte-for-byte parity tests against the Node adapter fixtures;
-/// [`dispatch`] uses the same mapping internally before appending.
+/// The observation is placed in the project [`project_root`] resolves for the
+/// input's `cwd`: `scopeIds.repoId` is that root, and the raw `cwd` is kept as
+/// `provenance.cwd`. [`map_capture_in_project`] takes the root instead.
+///
+/// Exposed for parity tests against the Node adapter fixtures; [`dispatch`]
+/// uses the same mapping internally before appending.
 pub fn map_capture(hook_type: HookType, input: &HookInput) -> Option<ObservationInput> {
+    map_capture_in_project(hook_type, input, &project_root(&input.cwd_or_process()))
+}
+
+/// [`map_capture`] with the project root given rather than resolved, so a
+/// caller that already routed on a root (the hook's client) doesn't resolve it
+/// twice. `scopeIds.repoId` is `project_root` as given (sanitized).
+pub fn map_capture_in_project(
+    hook_type: HookType,
+    input: &HookInput,
+    project_root: &str,
+) -> Option<ObservationInput> {
+    map_capture_unplaced(hook_type, input)
+        .map(|observation| mapping::in_project(observation, input, project_root))
+}
+
+/// The capture mapping before [`mapping::in_project`] gives it a `repoId` and
+/// `provenance.cwd`.
+fn map_capture_unplaced(hook_type: HookType, input: &HookInput) -> Option<ObservationInput> {
     match hook_type {
         HookType::PostToolUse => Some(mapping::map_tool_use(input)),
         HookType::PostToolUseFailure => {
@@ -332,10 +355,15 @@ async fn session_start(input: &HookInput, client: &Client) -> Result<Option<Stri
     }
 }
 
-/// The session-start context request for this hook input: the recency cap and,
-/// when present, the hook's `source` verbatim.
+/// The session-start context request for this hook input: the recency cap,
+/// the hook's `source` verbatim when present, and an empty scope. The empty
+/// scope reads the whole project database, not one `repoId`: the database is
+/// the project, so work captured in any subdirectory, and rows stored before
+/// captures carried the project root, are recalled (#343).
 fn session_start_options(input: &HookInput, max_results: u32) -> SessionStartContextOptions {
-    let opts = SessionStartContextOptions::default().max_results(max_results);
+    let opts = SessionStartContextOptions::default()
+        .max_results(max_results)
+        .scope_ids(ScopeIds::default());
     match input.source.as_deref() {
         Some(source) => opts.source(source),
         None => opts,
@@ -359,7 +387,9 @@ async fn post_tool_use(
     input: &HookInput,
     client: &Client,
 ) -> Result<Option<String>, HookError> {
-    if let Some(observation) = map_capture(hook_type, input) {
+    if let Some(observation) =
+        map_capture_in_project(hook_type, input, &client.config().project_root)
+    {
         let capsule_id = open_capsule_id(hook_type, input, client).await;
         client
             .append_observation(observation, capsule_id, Some(true))
@@ -375,7 +405,11 @@ async fn user_prompt_submit(
     client: &Client,
 ) -> Result<Option<String>, HookError> {
     // Empty/whitespace prompts append nothing (Node's early return).
-    if let Some(observation) = map_capture(HookType::UserPromptSubmit, input) {
+    if let Some(observation) = map_capture_in_project(
+        HookType::UserPromptSubmit,
+        input,
+        &client.config().project_root,
+    ) {
         let capsule_id = open_capsule_id(HookType::UserPromptSubmit, input, client).await;
         client
             .append_observation(observation, capsule_id, Some(true))
@@ -389,7 +423,9 @@ async fn user_prompt_submit(
 /// The mapping reads `agent_type`, `agent_id` and the subagent's final text
 /// (`last_assistant_message`, or the legacy `output` key) directly.
 async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
-    if let Some(observation) = map_capture(HookType::SubagentStop, input) {
+    if let Some(observation) =
+        map_capture_in_project(HookType::SubagentStop, input, &client.config().project_root)
+    {
         let capsule_id = open_capsule_id(HookType::SubagentStop, input, client).await;
         client
             .append_observation(observation, capsule_id, Some(true))
@@ -581,6 +617,7 @@ mod tests {
                 debug(
                     SessionStartContextOptions::default()
                         .max_results(7)
+                        .scope_ids(ScopeIds::default())
                         .source(source)
                 ),
                 "{source:?}"
@@ -588,7 +625,11 @@ mod tests {
         }
         assert_eq!(
             debug(session_start_options(&with_source(None), 7)),
-            debug(SessionStartContextOptions::default().max_results(7))
+            debug(
+                SessionStartContextOptions::default()
+                    .max_results(7)
+                    .scope_ids(ScopeIds::default())
+            )
         );
     }
 

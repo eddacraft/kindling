@@ -238,3 +238,188 @@ async fn via_daemon_subdir_routes_to_the_hook_project_db() {
         "daemon wrote a subdir DB: {nested_db:?}"
     );
 }
+
+// ---- Project-scoped recall (#343) -------------------------------------------
+
+/// Insert an observation with an explicit `repoId` into `db`.
+fn insert_row(db: &Path, id: &str, content: &str, repo_id: &str) {
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = kindling_store::SqliteKindlingStore::open(db).unwrap();
+    store
+        .insert_observation(&kindling_types::Observation {
+            id: id.to_string(),
+            kind: kindling_types::ObservationKind::Message,
+            content: content.to_string(),
+            provenance: serde_json::Map::new(),
+            ts: 1_700_000_000_000,
+            scope_ids: kindling_types::ScopeIds {
+                repo_id: Some(repo_id.to_string()),
+                ..Default::default()
+            },
+            redacted: false,
+        })
+        .unwrap();
+}
+
+/// The ids of the candidates a `search --json` run returned.
+fn candidate_ids(out: &Output) -> Vec<String> {
+    assert_success(out);
+    let v = json_stdout(out);
+    let mut ids: Vec<String> = v["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|c| c["entity"]["id"].as_str().expect("entity.id").to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Default `kindling search` covers the whole project database, whatever
+/// `repoId` a row carries (a pre-#343 hook row stores the raw subdirectory).
+/// An explicit `--repo` still filters exactly; `--all-repos` is still accepted.
+#[test]
+fn default_search_covers_the_project_database_and_repo_still_filters() {
+    let ws = Workspace::new();
+    let root = ws.git_root();
+    let db = ws.db_for_root(&root);
+    let nested = ws.nested.to_string_lossy().into_owned();
+    insert_row(&db, "obs-root", "sharedmarker at the root", &root);
+    insert_row(&db, "obs-sub", "sharedmarker in a subdir", &nested);
+    let both = vec!["obs-root".to_string(), "obs-sub".to_string()];
+
+    for cwd in [&ws.repo, &ws.nested] {
+        let out = ws.run(cwd, &["search", "sharedmarker", "--json"], &[]);
+        assert_eq!(candidate_ids(&out), both, "default search from {cwd:?}");
+        let v = json_stdout(&out);
+        assert!(
+            v["provenance"]["scopeIds"].get("repoId").is_none(),
+            "default search applied a repo filter: {v}"
+        );
+    }
+
+    let out = ws.run(
+        &ws.repo,
+        &["search", "sharedmarker", "--json", "--repo", &root],
+        &[],
+    );
+    assert_eq!(candidate_ids(&out), vec!["obs-root".to_string()]);
+
+    let out = ws.run(
+        &ws.repo,
+        &["search", "sharedmarker", "--json", "--all-repos"],
+        &[],
+    );
+    assert_eq!(candidate_ids(&out), both);
+}
+
+/// The issue's reproduction, through the real hooks and daemon: work captured
+/// from a subdirectory is injected by SessionStart from the root and found by
+/// `kindling search` (embedded and `--via-daemon`) from the root.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn subdirectory_captures_are_recalled_from_the_root() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let ws = Workspace::new();
+    let kindling_home = ws.kindling_home();
+    std::fs::create_dir_all(&kindling_home).unwrap();
+    let socket = kindling_home.join("kindling.sock");
+    let config = kindling_server::ServerConfig {
+        socket_path: socket.clone(),
+        kindling_home: kindling_home.clone(),
+        pid_path: kindling_home.join("kindling.pid"),
+        port_path: kindling_home.join("kindling.port"),
+        idle_timeout: Duration::from_secs(3600),
+        transport: kindling_server::Transport::default(),
+    };
+    let handle = tokio::spawn(async move { kindling_server::serve(config).await });
+    for _ in 0..400 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(socket.exists(), "daemon socket never appeared");
+
+    let ws = std::sync::Arc::new(ws);
+    let (session_start, embedded, via_daemon) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        move || {
+            let hook = |cwd: &Path, hook_type: &str, payload: serde_json::Value| {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+                    .args(["hook", hook_type])
+                    .current_dir(cwd)
+                    .env("HOME", &ws.home)
+                    .env("USERPROFILE", &ws.home)
+                    .env_remove("KINDLING_DB_PATH")
+                    .env_remove("KINDLING_REPO_ROOT")
+                    .env_remove("KINDLING_SOCK")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn hook");
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(payload.to_string().as_bytes())
+                    .unwrap();
+                child.wait_with_output().expect("hook output")
+            };
+            let tool = |cwd: &Path, command: &str| {
+                let cwd_str = cwd.to_string_lossy().into_owned();
+                let out = hook(
+                    cwd,
+                    "post-tool-use",
+                    serde_json::json!({
+                        "session_id": "s1",
+                        "cwd": cwd_str,
+                        "tool_name": "Bash",
+                        "tool_input": { "command": command },
+                    }),
+                );
+                assert_success(&out);
+            };
+            tool(&ws.repo, "echo rootmarker");
+            tool(&ws.nested, "echo submarker");
+            let repo = ws.repo.to_string_lossy().into_owned();
+            let session_start = hook(
+                &ws.repo,
+                "session-start",
+                serde_json::json!({ "session_id": "s2", "cwd": repo, "source": "startup" }),
+            );
+            let embedded = ws.run(&ws.repo, &["search", "submarker", "--json"], &[]);
+            let via_daemon = ws.run(
+                &ws.repo,
+                &["--via-daemon", "search", "submarker", "--json"],
+                &[],
+            );
+            (session_start, embedded, via_daemon)
+        }
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    let _ = handle.await;
+
+    assert_success(&session_start);
+    let injected = stdout(&session_start);
+    assert!(
+        injected.contains("rootmarker") && injected.contains("submarker"),
+        "session-start from the root should inject both captures, got: {injected}"
+    );
+    for (mode, out) in [("embedded", &embedded), ("via daemon", &via_daemon)] {
+        assert_eq!(
+            candidate_ids(out).len(),
+            1,
+            "{mode} search: {}",
+            stdout(out)
+        );
+    }
+}
