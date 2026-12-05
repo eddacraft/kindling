@@ -496,8 +496,10 @@ impl Client {
         &self,
         max_results: Option<u32>,
     ) -> Result<Option<String>, ClientError> {
-        let mut opts = SessionStartContextOptions::default();
-        opts.max_results = max_results;
+        let opts = SessionStartContextOptions {
+            max_results,
+            ..Default::default()
+        };
         self.session_start_context_with(&opts).await
     }
 
