@@ -8,8 +8,7 @@ allowBuilds:
   esbuild: true
 
 overrides:
-  esbuild: '>=0.27.0 <0.27.3'
-  vite: ^8.3.8
+  vite: ^8.4.1
   postcss: ^8.5.32
   flatted: ^3.4.2
   js-yaml@4: ^4.3.1
