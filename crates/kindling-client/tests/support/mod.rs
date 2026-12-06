@@ -40,6 +40,7 @@ impl TestDaemon {
         }
     }
 
+    #[cfg(unix)]
     /// Build a client for `project_root` against this daemon, with a spawner
     /// that must never be invoked (the daemon is already up).
     pub fn client(&self, project_root: &str) -> kindling_client::Client {
@@ -57,6 +58,7 @@ impl TestDaemon {
         kindling_client::Client::with_config(cfg)
     }
 
+    #[cfg(unix)]
     /// Build a client with an explicit expected schema version (for the
     /// schema-mismatch test).
     pub fn client_with_schema(&self, project_root: &str, expected: u32) -> kindling_client::Client {

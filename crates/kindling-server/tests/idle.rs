@@ -1,4 +1,9 @@
 //! Idle-shutdown lifecycle tests.
+//!
+//! Unix-only: the shared `support` daemon harness talks HTTP over a Unix
+//! domain socket.
+
+#![cfg(unix)]
 
 mod support;
 
