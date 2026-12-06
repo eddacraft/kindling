@@ -173,8 +173,14 @@ fn spawn_and_capture(argv: &[String], relay: bool) -> Result<(i32, String, Strin
     Ok((code, out, err))
 }
 
-/// Drain a child stream: relay every chunk to `writer` and append it to the
-/// bounded `capture`.
+/// Drain a child stream: append every chunk to the bounded `capture` and relay
+/// it to `writer`.
+///
+/// When relaying fails (typically a closed downstream pipe, as in
+/// `kindling wrap -- yes | head -n 1`), stop reading. Returning drops `reader`,
+/// which closes our end of the child's pipe, so the child gets `SIGPIPE` or
+/// `EPIPE` on its next write and ends as it would in a plain pipeline, instead
+/// of producing into a pipe nobody reads.
 fn drain<R: Read, W: Write + Send>(mut reader: R, mut writer: W, capture: Arc<Mutex<Capture>>) {
     let mut buf = [0u8; 8192];
     loop {
@@ -183,9 +189,14 @@ fn drain<R: Read, W: Write + Send>(mut reader: R, mut writer: W, capture: Arc<Mu
             Ok(n) => n,
             Err(_) => break,
         };
-        let _ = writer.write_all(&buf[..n]);
-        let _ = writer.flush();
         capture.lock().unwrap().push(&buf[..n]);
+        if writer
+            .write_all(&buf[..n])
+            .and_then(|()| writer.flush())
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
@@ -296,5 +307,48 @@ mod tests {
         // The 20-char head ends mid-token; the cut backs up to the space.
         assert!(!out.ends_with("ghp_..."), "must not split the token: {out}");
         assert!(out.ends_with("..."));
+    }
+
+    /// An endless reader that counts how often it was read.
+    struct Endless {
+        reads: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            // A bound so a regression fails the assertion instead of hanging.
+            if self.reads > 1_000 {
+                return Ok(0);
+            }
+            buf[0] = b'y';
+            Ok(1)
+        }
+    }
+
+    /// A writer whose reader has gone away.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drain_stops_reading_when_the_relay_target_is_closed() {
+        let mut reader = Endless { reads: 0 };
+        let capture = Arc::new(Mutex::new(Capture::new()));
+        drain(&mut reader, ClosedPipe, Arc::clone(&capture));
+        assert_eq!(
+            reader.reads, 1,
+            "drain must stop after the first failed relay"
+        );
+        // The chunk that could not be relayed is still captured.
+        assert_eq!(capture.lock().unwrap().finish(), "y");
     }
 }
