@@ -4,7 +4,7 @@
 | ------ | ------ | ----------- |
 | KINTEG | @aneki | In Progress |
 
-**Last reviewed:** 2026-12-06.
+**Last reviewed:** 2026-12-07.
 
 ## Purpose
 
@@ -262,7 +262,7 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
 - **Dependencies:** KINTEG-015b (merged, #326)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Ready
+- **Status:** Merged — [#432](https://github.com/eddacraft/kindling/pull/432) (`5896683`)
 - **Note:** Build capability responses from the current schema revision (9 on
   `main`). See [ISS-006](../issues.md#iss-006-spec-examples-pin-schema-revision-7).
 
@@ -296,10 +296,10 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - The forget tests in `cargo test -p kindling-server` and
     `cargo test -p kindling-client`.
   - `python3 scripts/check-release-docs.py`
-- **Dependencies:** KINTEG-015c
+- **Dependencies:** KINTEG-015c (merged, #432)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Draft
+- **Status:** Ready
 
 ### KINTEG-015e: Release prep and 0.5.0 publication
 

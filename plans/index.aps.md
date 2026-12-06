@@ -57,8 +57,9 @@ across seven modules. See the
   publication checklist are not closed. Release workflow failures remain visible.
 - KINTEG-007 ships Claude Code fixtures only; its full OpenCode/PocketFlow fixture
   outcome is outstanding. The KINTEG-015 design is accepted (D-011, #282).
-  KINTEG-015a and 015b merged as #297 and #326. KINTEG-015c is Ready;
-  015d and 015e stay Draft until their respective predecessors merge.
+  KINTEG-015a–015c merged as #297, #326 and
+  [#432](https://github.com/eddacraft/kindling/pull/432). KINTEG-015d is Ready.
+  KINTEG-015e stays Draft until 015d merges.
   **The release freeze is in effect:** no release is cut from `main` until 015d
   merges (any 0.4.x patch comes from `release/0.4`), which also holds back the
   merged PERF work. generic-event@1 is not advertised until 015d; 0.4.x never
@@ -100,7 +101,7 @@ current modules and source own supported behaviour. Later defects such as
 [GH-186](https://github.com/eddacraft/kindling/issues/186) remain open independently
 of delivered-item archives. [issues.md](./issues.md) records planning discoveries.
 
-KINTEG-015c is Ready for implementation (D-011).
+KINTEG-015d is Ready for implementation (D-011).
 
 ## Decisions
 
