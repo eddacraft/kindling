@@ -260,8 +260,10 @@ mod tests {
     #[test]
     fn closure_runs_in_an_immediate_full_sync_transaction_then_restores() {
         let (_dir, store) = file_store();
+        let timeout = Duration::from_secs(1);
+        let started = std::time::Instant::now();
         let seen = store
-            .durable_write(Duration::from_millis(1000), |tx| {
+            .durable_write(timeout, |tx| {
                 tx.execute("INSERT INTO t VALUES (1)", [])?;
                 let sync: i64 = tx.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
                 let busy: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
@@ -270,7 +272,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen.0, 2, "synchronous=FULL inside the closure");
-        assert_eq!(seen.1, 1000, "requested busy timeout inside the closure");
+        let minimum = timeout.saturating_sub(started.elapsed()).as_millis() as i64;
+        assert!(
+            (minimum..=timeout.as_millis() as i64).contains(&seen.1),
+            "closure uses the remaining busy timeout: {} ms",
+            seen.1
+        );
         assert_eq!(
             seen.2,
             i64::from(cfg!(target_os = "macos")),
