@@ -7,6 +7,7 @@ on:
       - 'CHANGELOG.md'
       - 'ENGINEERING-HISTORY.md'
       - 'scripts/check-release-docs.py'
+      - 'scripts/test_check_release_docs.py'
       - '.github/workflows/release-docs.yml'
   push:
     branches: [main]
@@ -14,6 +15,7 @@ on:
       - 'CHANGELOG.md'
       - 'ENGINEERING-HISTORY.md'
       - 'scripts/check-release-docs.py'
+      - 'scripts/test_check_release_docs.py'
       - '.github/workflows/release-docs.yml'
   workflow_dispatch:
 
@@ -25,5 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Test the release documentation checker
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Validate release documentation
         run: python3 scripts/check-release-docs.py
