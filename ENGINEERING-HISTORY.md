@@ -15,6 +15,20 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Keyed generic-event daemon append and lookup (KINTEG-015c, D-011).** The
+  daemon routes keyed requests to the project database and maps service errors
+  to typed wire codes without echoing payloads. The standalone daemon uses
+  two to four async workers. A per-project keyed permit survives a dropped
+  handler while its database work runs on the blocking pool. Validation,
+  hashing and the free-space probe run before writer admission. Keyed project
+  opening, barriers and database work share one SQLite busy-wait budget. The
+  Rust client bounds
+  connection setup and the HTTP exchange per attempt, retries an ambiguous
+  append once with the same envelope, and keeps keyed writes outside the
+  observation spool.
+  `test-advertise` is the only way the daemon advertises the capability in
+  this slice. Forget routing and runtime support are tracked by KINTEG-015d.
+
 - **`generic-event@1` wire types, detector rule table, digest framing, and additive schema revision 7 (KINTEG-015a, D-011).**
   Added `GenericEvent`, `GenericEventScope`, `GenericEventReceipt`,
   `GenericEventLookup`, `GenericEventForget`, `GenericEventLimits`,

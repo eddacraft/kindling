@@ -13,11 +13,16 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+# Temporary capability gate for KINTEG-015c integration tests.
+test-advertise = []
+
 [dependencies]
 kindling-types = { path = "../kindling-types", version = "0.4.1" }
 kindling-store = { path = "../kindling-store", version = "0.4.1" }
 kindling-service = { path = "../kindling-service", version = "0.4.1" }
 axum = "0.8"
+mime = "0.3"
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
@@ -32,6 +37,7 @@ tower = "0.5"
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 thiserror = "2"
 # Used ONLY to resolve the machine-local UTC offset at a given instant for the
 # SessionStart `toLocaleString` parity formatter. The civil-date arithmetic is

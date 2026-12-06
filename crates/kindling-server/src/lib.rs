@@ -61,6 +61,7 @@
 mod config;
 mod dto;
 mod error;
+mod generic_events;
 mod handlers;
 pub mod inject;
 mod pid;
@@ -172,6 +173,7 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
     let activity = Arc::clone(state.activity());
     Router::new()
         .route("/v1/health", axum::routing::get(handlers::health))
+        .merge(generic_events::routes())
         .route("/v1/capsules", post(handlers::open_capsule))
         .route(
             "/v1/capsules/open",

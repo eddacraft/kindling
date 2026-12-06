@@ -83,6 +83,7 @@ mod body;
 mod config;
 mod context;
 mod error;
+mod generic_event;
 #[cfg(feature = "spool")]
 pub mod spool;
 mod transport;
@@ -96,6 +97,7 @@ pub use config::{
 pub use context::{PreCompactContextOptions, SessionStartContextOptions};
 
 pub use error::ClientError;
+pub use generic_event::{AppendEventError, GenericEventOptions, LookupEventError};
 #[cfg(feature = "spool")]
 pub use spool::{SpoolConfig, SpoolError, SpoolStatus, SpooledClient};
 
@@ -190,10 +192,25 @@ struct HealthBody {
     supported_kinds: Vec<String>,
     storage_path: String,
     kind_registry: Vec<KindRegistryEntry>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_features")]
     features: Vec<CapabilityFeature>,
     #[serde(default)]
     projects: Vec<String>,
+}
+
+/// Retain well-formed feature entries without coupling health to extensions.
+fn deserialize_features<'de, D>(deserializer: D) -> Result<Vec<CapabilityFeature>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(features) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(features
+        .into_iter()
+        .filter_map(|feature| serde_json::from_value(feature).ok())
+        .collect())
 }
 
 /// Daemon error body shape: `{ "error": "<msg>" }`.
