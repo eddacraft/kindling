@@ -202,7 +202,7 @@ substantial.
 | Tool                  | Version                                                                     | Needed for                                                                       |
 | --------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | **Git**               | any recent                                                                  | everything                                                                       |
-| **Rust via `rustup`** | pinned to 1.95.0 in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV 1.89 | the engine crates and the `kindling` binary (most work)                          |
+| **Rust via `rustup`** | 1.100.1 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)); MSRV 1.89 | the engine crates and the `kindling` binary (most work)                          |
 | **C compiler**        | `cc`/`clang`/`gcc` (Xcode CLT on macOS, MSVC/MinGW on Windows)              | building the bundled SQLite (`rusqlite` with `bundled`); no system SQLite needed |
 | **Node.js**           | 24 (see [`.nvmrc`](.nvmrc))                                                 | the thin TS client, adapters, Claude Code plugin tests, and git hooks            |
 | **pnpm**              | 12.26.0 (see `package.json`; `corepack enable` works)                       | same as Node.js                                                                  |

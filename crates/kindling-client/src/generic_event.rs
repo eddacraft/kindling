@@ -118,6 +118,7 @@ impl Client {
     ///
     /// This API never spools. If recovery is indeterminate, the caller may
     /// retry with the same key and identical event.
+    #[allow(clippy::result_large_err)] // Keep the typed conflict inline in the public error.
     pub async fn append_generic_event(
         &self,
         event: &GenericEvent,
