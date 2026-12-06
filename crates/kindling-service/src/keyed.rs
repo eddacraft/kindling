@@ -18,7 +18,8 @@
 //! keyed append and forget are refused with `commit_failed` before touching
 //! any row. The daemon serves keyed requests on its writer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kindling_store::generic::{
@@ -33,7 +34,7 @@ use kindling_types::{
 };
 
 use crate::filter::detect_generic_event_secrets;
-use crate::filter::rules::GENERIC_EVENT_DETECTOR_VERSION;
+use crate::filter::rules::{SecretDetectionHit, GENERIC_EVENT_DETECTOR_VERSION};
 use crate::generic_event::compute_generic_event_digest;
 use crate::KindlingService;
 
@@ -93,6 +94,91 @@ impl FreeSpaceProbe for StatvfsProbe {
     #[cfg(not(unix))]
     fn free_bytes(&self, _db_path: &Path) -> Option<u64> {
         None
+    }
+}
+
+/// Prepared envelope and disk reading. Fields are private so the daemon
+/// cannot construct an unvalidated candidate or skip detector work.
+#[doc(hidden)]
+pub struct PreparedGenericEvent {
+    event: GenericEvent,
+    scope: GenericEventScope,
+    digest: String,
+    detected: Option<SecretDetectionHit>,
+    free_bytes: Option<u64>,
+}
+
+/// Cloneable preparation handle with no SQLite connection. The daemon uses
+/// it on the blocking pool before asking for its project's writer.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct GenericEventPreparer {
+    db_path: Option<PathBuf>,
+    readonly: bool,
+    free_space: Arc<Mutex<FreeSpaceCache>>,
+}
+
+struct FreeSpaceCache {
+    probe: Box<dyn FreeSpaceProbe>,
+    last: Option<(Instant, Option<u64>)>,
+}
+
+impl GenericEventPreparer {
+    /// Validate, scan, hash and refresh the free-space cache without owning
+    /// the writer. The transaction still decides whether a detector hit or
+    /// disk reading applies: an existing key takes precedence.
+    pub fn prepare(
+        &self,
+        project_id: &str,
+        event: GenericEvent,
+    ) -> Result<PreparedGenericEvent, KeyedError> {
+        self.validate_append(&event)?;
+        Ok(self.prepare_valid(project_id, event))
+    }
+
+    fn validate_append(&self, event: &GenericEvent) -> Result<(), KeyedError> {
+        validate_keyed_append(event)?;
+        if self.readonly {
+            return Err(read_only_write());
+        }
+        Ok(())
+    }
+
+    fn prepare_valid(&self, project_id: &str, event: GenericEvent) -> PreparedGenericEvent {
+        let detected = detect_generic_event_secrets(&event);
+        let scope = GenericEventScope::from_project_and_scope(project_id, &event.scope_ids);
+        let digest = compute_generic_event_digest(
+            &event.schema_name,
+            event.schema_version,
+            &scope,
+            &event.payload,
+        );
+        let free_bytes = {
+            let mut cache = self
+                .free_space
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, free)) = cache
+                .last
+                .filter(|(at, _)| at.elapsed() < FREE_SPACE_CACHE_TTL)
+            {
+                free
+            } else {
+                let free = self
+                    .db_path
+                    .as_deref()
+                    .and_then(|path| cache.probe.free_bytes(path));
+                cache.last = Some((Instant::now(), free));
+                free
+            }
+        };
+        PreparedGenericEvent {
+            event,
+            scope,
+            digest,
+            detected,
+            free_bytes,
+        }
     }
 }
 
@@ -213,8 +299,7 @@ pub(crate) struct KeyedState {
     io_error: bool,
     needs_reopen: bool,
     settings: GenericEventServiceSettings,
-    probe: Box<dyn FreeSpaceProbe>,
-    free_cache: Option<(Instant, Option<u64>)>,
+    free_space: Arc<Mutex<FreeSpaceCache>>,
     #[cfg(test)]
     pub(crate) failpoint: Option<Failpoint>,
 }
@@ -228,8 +313,10 @@ impl KeyedState {
             io_error: false,
             needs_reopen: false,
             settings: GenericEventServiceSettings::default(),
-            probe: Box::new(StatvfsProbe),
-            free_cache: None,
+            free_space: Arc::new(Mutex::new(FreeSpaceCache {
+                probe: Box::new(StatvfsProbe),
+                last: None,
+            })),
             #[cfg(test)]
             failpoint: None,
         }
@@ -241,7 +328,42 @@ impl KeyedState {
     }
 }
 
-fn validate_key_request(schema_name: &str, key: &str) -> Result<(), KeyedError> {
+/// One lock-wait budget per keyed operation. A busy checkpoint, fallback
+/// transaction and final write all draw from this budget. Once it is spent,
+/// subsequent SQLite calls may still attempt a lock without waiting.
+struct KeyedBusyBudget {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl KeyedBusyBudget {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            timeout,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+}
+
+/// Validate the envelope without opening or accessing a project.
+#[doc(hidden)]
+pub fn validate_keyed_append(event: &GenericEvent) -> Result<(), KeyedError> {
+    if event.envelope_version != GENERIC_EVENT_ENVELOPE_VERSION {
+        return Err(KeyedError::UnsupportedEnvelopeVersion {
+            supported: GENERIC_EVENT_ENVELOPE_VERSION,
+        });
+    }
+    validate_generic_event_envelope(event, GENERIC_EVENT_MAX_PAYLOAD_BYTES)
+        .map_err(KeyedError::from_reject)
+}
+
+/// Validate a lookup or forget key without opening or accessing a project.
+#[doc(hidden)]
+pub fn validate_key_request(schema_name: &str, key: &str) -> Result<(), KeyedError> {
     validate_schema_name(schema_name)
         .and_then(|()| validate_event_key(key))
         .map_err(|e| KeyedError::InvalidRequest {
@@ -295,8 +417,13 @@ impl KindlingService {
     /// Replace the free-space probe (tests, or platforms with a better one).
     #[doc(hidden)]
     pub fn set_free_space_probe(&mut self, probe: Box<dyn FreeSpaceProbe>) {
-        self.keyed.probe = probe;
-        self.keyed.free_cache = None;
+        let mut cache = self
+            .keyed
+            .free_space
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.probe = probe;
+        cache.last = None;
     }
 
     /// Whether keyed answers from existing rows still wait on the barrier.
@@ -305,37 +432,38 @@ impl KindlingService {
         self.keyed.suspect
     }
 
-    fn refresh_free_space(&mut self) {
-        let stale = self
-            .keyed
-            .free_cache
-            .is_none_or(|(at, _)| at.elapsed() >= FREE_SPACE_CACHE_TTL);
-        if stale {
-            let free = self
-                .store
-                .db_path()
-                .and_then(|p| self.keyed.probe.free_bytes(p));
-            self.keyed.free_cache = Some((Instant::now(), free));
+    /// Share the project's preparation handle with the daemon router.
+    #[doc(hidden)]
+    pub fn generic_event_preparer(&self) -> GenericEventPreparer {
+        GenericEventPreparer {
+            db_path: self.store.db_path().map(Path::to_path_buf),
+            readonly: self.store.is_readonly(),
+            free_space: self.keyed.free_space.clone(),
         }
     }
 
-    fn reopen_if_pending(&mut self) {
-        if self.keyed.needs_reopen && self.store.reopen_in_place().is_ok() {
+    fn reopen_if_pending(&mut self, budget: &KeyedBusyBudget) {
+        if self.keyed.needs_reopen
+            && self
+                .store
+                .reopen_in_place_with_timeout(budget.remaining())
+                .is_ok()
+        {
             self.keyed.needs_reopen = false;
         }
     }
 
     /// After a COMMIT-step error or panic: suspect, and reopen in place. A
     /// failed reopen stays pending and is retried by the next request.
-    fn mark_commit_failure(&mut self) {
+    fn mark_commit_failure(&mut self, budget: &KeyedBusyBudget) {
         self.keyed.suspect = true;
         self.keyed.io_error = true;
         self.keyed.needs_reopen = true;
-        self.reopen_if_pending();
+        self.reopen_if_pending(budget);
     }
 
     /// One barrier attempt. Returns whether the project is now confirmed.
-    fn run_barrier(&mut self) -> bool {
+    fn run_barrier(&mut self, budget: &KeyedBusyBudget) -> bool {
         if !self.keyed.suspect {
             return true;
         }
@@ -344,8 +472,10 @@ impl KindlingService {
         if self.store.is_readonly() || self.keyed.needs_reopen {
             return false;
         }
-        let busy = self.keyed.settings.keyed_busy_timeout;
-        match generic_events_is_empty(self.store.connection()) {
+        match self
+            .store
+            .read_with_busy_timeout(budget.remaining(), generic_events_is_empty)
+        {
             Ok(true) => {
                 self.keyed.clear_suspect();
                 return true;
@@ -353,7 +483,7 @@ impl KindlingService {
             Ok(false) => {}
             Err(_) => return false,
         }
-        match self.store.durable_checkpoint(busy) {
+        match self.store.durable_checkpoint(budget.remaining()) {
             Ok(true) => {
                 self.keyed.clear_suspect();
                 return true;
@@ -378,7 +508,7 @@ impl KindlingService {
         // written and synced, but only if the usage row exists: an UPDATE that
         // changes no row writes no frame and syncs nothing, so it must not
         // count (a missing row means a foreign tool or corruption).
-        let fallback = self.store.durable_write(busy, |tx| {
+        let fallback = self.store.durable_write(budget.remaining(), |tx| {
             for sql in [
                 "UPDATE generic_event_usage SET event_count = event_count + 1 WHERE id = 1",
                 "UPDATE generic_event_usage SET event_count = event_count - 1 WHERE id = 1",
@@ -397,7 +527,7 @@ impl KindlingService {
                 true
             }
             Err(DurableWriteError::Commit(_) | DurableWriteError::Panicked) => {
-                self.mark_commit_failure();
+                self.mark_commit_failure(budget);
                 false
             }
             Err(_) => false,
@@ -413,52 +543,70 @@ impl KindlingService {
         event: &GenericEvent,
         now: Timestamp,
     ) -> Result<KeyedAppend, KeyedError> {
-        // Step 1, outside the transaction: validate, detect, digest, probe.
-        if event.envelope_version != GENERIC_EVENT_ENVELOPE_VERSION {
-            return Err(KeyedError::UnsupportedEnvelopeVersion {
-                supported: GENERIC_EVENT_ENVELOPE_VERSION,
-            });
-        }
-        validate_generic_event_envelope(event, GENERIC_EVENT_MAX_PAYLOAD_BYTES)
-            .map_err(KeyedError::from_reject)?;
+        let preparer = self.generic_event_preparer();
+        preparer.validate_append(event)?;
+        let prepared = preparer.prepare_valid(project_id, event.clone());
+        self.append_prepared_generic_event(prepared, now)
+    }
+
+    /// Commit a prepared envelope on this project's writer.
+    #[doc(hidden)]
+    pub fn append_prepared_generic_event(
+        &mut self,
+        prepared: PreparedGenericEvent,
+        now: Timestamp,
+    ) -> Result<KeyedAppend, KeyedError> {
+        self.append_prepared_generic_event_with_busy_timeout(prepared, now, None)
+    }
+
+    /// Commit with the remaining SQLite wait capped by the caller's budget.
+    #[doc(hidden)]
+    pub fn append_prepared_generic_event_with_busy_timeout(
+        &mut self,
+        prepared: PreparedGenericEvent,
+        now: Timestamp,
+        busy_limit: Option<Duration>,
+    ) -> Result<KeyedAppend, KeyedError> {
         if self.store.is_readonly() {
             return Err(read_only_write());
         }
-        let detected = detect_generic_event_secrets(event);
-        let scope = GenericEventScope::from_project_and_scope(project_id, &event.scope_ids);
-        let digest = compute_generic_event_digest(
-            &event.schema_name,
-            event.schema_version,
-            &scope,
-            &event.payload,
-        );
-        self.refresh_free_space();
+        let PreparedGenericEvent {
+            event,
+            scope,
+            digest,
+            detected,
+            free_bytes: free,
+        } = prepared;
+        let len = event.payload.len() as u64;
         let candidate = StoredGenericEvent {
             receipt: GenericEventReceipt {
                 event_id: uuid::Uuid::new_v4().to_string(),
                 envelope_version: event.envelope_version,
-                schema_name: event.schema_name.clone(),
+                schema_name: event.schema_name,
                 schema_version: event.schema_version,
-                key: event.key.clone(),
+                key: event.key,
                 scope,
                 digest,
                 committed_at: now,
             },
-            payload: Some(event.payload.clone()),
+            payload: Some(event.payload),
             redacted_at: None,
             detector_version: GENERIC_EVENT_DETECTOR_VERSION,
         };
 
         // Steps 2–3: (the daemon holds the project permit) barrier if suspect.
-        self.reopen_if_pending();
-        self.run_barrier();
-        let suspect = self.keyed.suspect;
         let settings = self.keyed.settings.clone();
-        let free = self.keyed.free_cache.and_then(|(_, free)| free);
+        let busy = busy_limit.map_or(settings.keyed_busy_timeout, |limit| {
+            limit.min(settings.keyed_busy_timeout)
+        });
+        let budget = KeyedBusyBudget::new(busy);
+        self.reopen_if_pending(&budget);
+        self.run_barrier(&budget);
+        let suspect = self.keyed.suspect;
         #[cfg(test)]
         let failpoint = self.keyed.failpoint.take();
 
-        let result = self.store.durable_write(settings.keyed_busy_timeout, |tx| {
+        let result = self.store.durable_write(budget.remaining(), |tx| {
             // Step 4: an existing key always wins; each answer is a ROLLBACK.
             if let Some(existing) =
                 select_generic_event(tx, &candidate.receipt.schema_name, &candidate.receipt.key)?
@@ -478,7 +626,6 @@ impl KindlingService {
                 })));
             }
             // Step 6: quota, then the cached floor, then INSERT and COMMIT.
-            let len = event.payload.len() as u64;
             if let Some(limit_bytes) = settings.project_quota_bytes {
                 let used_bytes = generic_event_usage(tx)?.payload_bytes;
                 if used_bytes.saturating_add(len) > limit_bytes {
@@ -524,14 +671,14 @@ impl KindlingService {
                 floor_bytes: settings.low_disk_floor_bytes,
             }),
             Err(DurableWriteError::NotDurable | DurableWriteError::BeforeCommit(_)) => {
-                self.recheck_append(&candidate)
+                self.recheck_append(&candidate, &budget)
             }
             Err(DurableWriteError::Commit(err)) => {
-                self.mark_commit_failure();
+                self.mark_commit_failure(&budget);
                 Err(KeyedError::indeterminate(err.to_string()))
             }
             Err(DurableWriteError::Panicked) => {
-                self.mark_commit_failure();
+                self.mark_commit_failure(&budget);
                 Err(KeyedError::indeterminate("keyed transaction panicked"))
             }
         }
@@ -541,15 +688,16 @@ impl KindlingService {
     fn recheck_append(
         &mut self,
         candidate: &StoredGenericEvent,
+        budget: &KeyedBusyBudget,
     ) -> Result<KeyedAppend, KeyedError> {
         if self.keyed.suspect {
             return Err(unconfirmed_hit());
         }
-        match select_generic_event(
-            self.store.connection(),
-            &candidate.receipt.schema_name,
-            &candidate.receipt.key,
-        ) {
+        match self
+            .store
+            .read_with_busy_timeout(budget.remaining(), |conn| {
+                select_generic_event(conn, &candidate.receipt.schema_name, &candidate.receipt.key)
+            }) {
             Ok(Some(existing)) => classify_existing(existing, candidate),
             Ok(None) => Err(KeyedError::CommitFailed {
                 message: "the write rolled back before commit".into(),
@@ -565,16 +713,38 @@ impl KindlingService {
         schema_name: &str,
         key: &str,
     ) -> Result<GenericEventLookup, KeyedError> {
+        self.lookup_generic_event_with_busy_timeout(schema_name, key, None)
+    }
+
+    /// Look up a key with the remaining SQLite wait capped by the caller's budget.
+    #[doc(hidden)]
+    pub fn lookup_generic_event_with_busy_timeout(
+        &mut self,
+        schema_name: &str,
+        key: &str,
+        busy_limit: Option<Duration>,
+    ) -> Result<GenericEventLookup, KeyedError> {
         validate_key_request(schema_name, key)?;
         let storage = |e: StoreError| KeyedError::lookup(LookupFailure::Storage, e.to_string());
-        if !generic_events_table_exists(self.store.connection()).map_err(storage)? {
+        let configured_busy = self.keyed.settings.keyed_busy_timeout;
+        let busy = busy_limit.map_or(configured_busy, |limit| limit.min(configured_busy));
+        let budget = KeyedBusyBudget::new(busy);
+        if !self
+            .store
+            .read_with_busy_timeout(budget.remaining(), generic_events_table_exists)
+            .map_err(storage)?
+        {
             return Ok(GenericEventLookup::NotFound);
         }
         if !self.store.is_readonly() {
-            self.reopen_if_pending();
+            self.reopen_if_pending(&budget);
         }
-        let Some(row) =
-            select_generic_event(self.store.connection(), schema_name, key).map_err(storage)?
+        let Some(row) = self
+            .store
+            .read_with_busy_timeout(budget.remaining(), |conn| {
+                select_generic_event(conn, schema_name, key)
+            })
+            .map_err(storage)?
         else {
             return Ok(GenericEventLookup::NotFound);
         };
@@ -584,7 +754,7 @@ impl KindlingService {
                 "a read-only connection cannot confirm durability",
             ));
         }
-        if self.keyed.suspect && !self.run_barrier() {
+        if self.keyed.suspect && !self.run_barrier(&budget) {
             return Err(KeyedError::lookup(
                 LookupFailure::DurabilityUnconfirmed,
                 "the durability barrier did not complete",
@@ -633,14 +803,14 @@ impl KindlingService {
         if self.store.is_readonly() {
             return Err(read_only_write());
         }
-        self.reopen_if_pending();
-        self.run_barrier();
+        let budget = KeyedBusyBudget::new(self.keyed.settings.keyed_busy_timeout);
+        self.reopen_if_pending(&budget);
+        self.run_barrier(&budget);
         let suspect = self.keyed.suspect;
-        let busy = self.keyed.settings.keyed_busy_timeout;
         #[cfg(test)]
         let failpoint = self.keyed.failpoint.take();
 
-        let result = self.store.durable_write(busy, |tx| {
+        let result = self.store.durable_write(budget.remaining(), |tx| {
             let Some(row) = select_generic_event(tx, schema_name, key)? else {
                 return Ok(Durable::Rollback(Ok(GenericEventForget::NotFound)));
             };
@@ -679,13 +849,13 @@ impl KindlingService {
                 DurableWriteError::Full(_)
                 | DurableWriteError::NotDurable
                 | DurableWriteError::BeforeCommit(_),
-            ) => self.recheck_forget(schema_name, key),
+            ) => self.recheck_forget(schema_name, key, &budget),
             Err(DurableWriteError::Commit(err)) => {
-                self.mark_commit_failure();
+                self.mark_commit_failure(&budget);
                 Err(KeyedError::indeterminate(err.to_string()))
             }
             Err(DurableWriteError::Panicked) => {
-                self.mark_commit_failure();
+                self.mark_commit_failure(&budget);
                 Err(KeyedError::indeterminate("keyed transaction panicked"))
             }
         }
@@ -696,11 +866,16 @@ impl KindlingService {
         &mut self,
         schema_name: &str,
         key: &str,
+        budget: &KeyedBusyBudget,
     ) -> Result<GenericEventForget, KeyedError> {
         if self.keyed.suspect {
             return Err(unconfirmed_hit());
         }
-        match select_generic_event(self.store.connection(), schema_name, key) {
+        match self
+            .store
+            .read_with_busy_timeout(budget.remaining(), |conn| {
+                select_generic_event(conn, schema_name, key)
+            }) {
             Ok(Some(StoredGenericEvent {
                 receipt,
                 redacted_at: Some(redacted_at),
@@ -786,6 +961,42 @@ mod tests {
     }
 
     // ===== keyed append outcome matrix =====
+
+    #[test]
+    fn append_shares_the_busy_wait_between_checkpoint_and_write() {
+        let (_dir, path, mut writer) = file_service();
+        inserted(writer.append_generic_event(PID, &event("existing", b"x"), T0));
+        let mut reopened = KindlingService::open(&path).unwrap();
+        let busy = Duration::from_millis(300);
+        reopened.set_generic_event_settings(GenericEventServiceSettings {
+            keyed_busy_timeout: busy,
+            ..Default::default()
+        });
+        let external = writer.store().connection();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let started = Instant::now();
+        let result = reopened.append_generic_event(PID, &event("new", b"y"), T0);
+        let elapsed = started.elapsed();
+        external.execute_batch("ROLLBACK").unwrap();
+
+        assert!(matches!(result, Err(KeyedError::StoreBusy)));
+        assert!(
+            elapsed >= busy / 2,
+            "the checkpoint should wait on the held writer: {elapsed:?}"
+        );
+        assert!(
+            elapsed < busy * 2,
+            "the checkpoint and write exceeded a shared wait budget: {elapsed:?}"
+        );
+        assert!(reopened.generic_events_suspect());
+        assert_eq!(
+            reopened
+                .lookup_generic_event("example.audit", "new")
+                .unwrap(),
+            GenericEventLookup::NotFound,
+        );
+    }
 
     #[test]
     fn append_inserts_then_replays_the_byte_identical_receipt() {

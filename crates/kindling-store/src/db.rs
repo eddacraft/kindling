@@ -292,6 +292,18 @@ pub struct StoreOptions {
 /// (CLI `--db`, `KINDLING_DB_PATH`, tests) — it does not confine opens to a
 /// single root — but it rejects traversal segments, NUL, and SQLite URI names.
 pub fn open_database(path: &Path, options: &StoreOptions) -> StoreResult<Connection> {
+    open_database_with_busy_timeout(path, options, None)
+}
+
+pub(crate) fn open_database_with_busy_timeout(
+    path: &Path,
+    options: &StoreOptions,
+    busy: Option<Duration>,
+) -> StoreResult<Connection> {
+    let budget = busy.map(|timeout| OpenBusyBudget {
+        started: Instant::now(),
+        timeout,
+    });
     let path = validate_db_path(path)?;
 
     if !options.readonly {
@@ -303,8 +315,11 @@ pub fn open_database(path: &Path, options: &StoreOptions) -> StoreResult<Connect
     }
 
     let conn = Connection::open_with_flags(&path, open_flags(options.readonly))?;
-    configure(&conn, options.readonly)?;
-    ensure_schema(&conn, options.readonly)?;
+    configure(&conn, options.readonly, budget)?;
+    ensure_schema(&conn, options.readonly, budget)?;
+    if busy.is_some() {
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    }
     Ok(conn)
 }
 
@@ -392,15 +407,35 @@ fn is_sqlite_special_filename(raw: &str) -> bool {
 /// scratch-space convenience; never version-gated because it is always fresh.
 pub fn open_in_memory() -> StoreResult<Connection> {
     let conn = Connection::open_in_memory()?;
-    configure(&conn, false)?;
-    ensure_schema(&conn, false)?;
+    configure(&conn, false, None)?;
+    ensure_schema(&conn, false, None)?;
     Ok(conn)
 }
 
-fn configure(conn: &Connection, readonly: bool) -> StoreResult<()> {
+#[derive(Clone, Copy)]
+struct OpenBusyBudget {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl OpenBusyBudget {
+    fn remaining(&self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+}
+
+fn refresh_open_timeout(conn: &Connection, budget: Option<OpenBusyBudget>) -> StoreResult<()> {
+    if let Some(budget) = budget {
+        conn.busy_timeout(budget.remaining())?;
+    }
+    Ok(())
+}
+
+fn configure(conn: &Connection, readonly: bool, budget: Option<OpenBusyBudget>) -> StoreResult<()> {
+    let busy = budget.map_or(DEFAULT_BUSY_TIMEOUT, |budget| budget.remaining());
     // Set busy_timeout before any locking PRAGMA so concurrent openers wait
     // instead of failing immediately with SQLITE_BUSY.
-    conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    conn.busy_timeout(busy)?;
     if !readonly {
         // journal_mode is persistent in the DB file; read-only connections
         // inherit it and may not change it. Switching a legacy DELETE-mode DB
@@ -408,7 +443,8 @@ fn configure(conn: &Connection, readonly: bool) -> StoreResult<()> {
         // SQLITE_BUSY immediately (without invoking busy_timeout) when two
         // connections race. Bound all retries by a single busy-timeout deadline
         // and restore DEFAULT_BUSY_TIMEOUT afterward.
-        ensure_wal_mode(conn, DEFAULT_BUSY_TIMEOUT)?;
+        ensure_wal_mode(conn, budget.map_or(busy, |budget| budget.remaining()))?;
+        refresh_open_timeout(conn, budget)?;
         // Checkpoints copy WAL frames into the database file. With FULL keyed
         // commits a macOS checkpoint must use F_FULLFSYNC too, or it could move
         // keyed rows with a plain fsync (KINTEG-015 amendment 7). A no-op on
@@ -416,6 +452,7 @@ fn configure(conn: &Connection, readonly: bool) -> StoreResult<()> {
         conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    refresh_open_timeout(conn, budget)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -64000)?;
     Ok(())
@@ -453,9 +490,15 @@ fn ensure_wal_mode(conn: &Connection, timeout: Duration) -> StoreResult<()> {
 
 /// Apply the canonical schema to a fresh database, or verify that an existing
 /// database's `PRAGMA user_version` is within the supported window.
-fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
+fn ensure_schema(
+    conn: &Connection,
+    readonly: bool,
+    budget: Option<OpenBusyBudget>,
+) -> StoreResult<()> {
     let contract = schema_version();
+    refresh_open_timeout(conn, budget)?;
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    refresh_open_timeout(conn, budget)?;
     let has_tables: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations')",
         [],
@@ -469,6 +512,7 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
         // Bootstrap atomically inside a single immediate transaction so an
         // interruption or disk-full error cannot leave schema_migrations row 7
         // committed without the generic_events tables and triggers.
+        refresh_open_timeout(conn, budget)?;
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let already_initialized: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations')",
@@ -483,7 +527,7 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
         tx.commit()?;
         // Another opener initialized the DB while we waited on BEGIN IMMEDIATE;
         // fall through with fresh metadata to verify compatibility.
-        return ensure_schema(conn, readonly);
+        return ensure_schema(conn, readonly, budget);
     }
 
     // Pre-005 TypeScript databases have tables but user_version = 0; they
@@ -502,14 +546,17 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
     }
     if !readonly {
         if user_version == 5 {
+            refresh_open_timeout(conn, budget)?;
             conn.execute_batch(MIGRATION_006_SCOPED_KEYSET_INDEXES)?;
         }
+        refresh_open_timeout(conn, budget)?;
         let has_migrations_table: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
             [],
             |row| row.get(0),
         )?;
         let has_rev_7: bool = if has_migrations_table {
+            refresh_open_timeout(conn, budget)?;
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 7)",
                 [],
@@ -519,22 +566,27 @@ fn ensure_schema(conn: &Connection, readonly: bool) -> StoreResult<()> {
             false
         };
         if !has_rev_7 {
+            refresh_open_timeout(conn, budget)?;
             conn.execute_batch(MIGRATION_007_GENERIC_EVENTS)?;
         }
+        refresh_open_timeout(conn, budget)?;
         let has_rev_8: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 8)",
             [],
             |row| row.get(0),
         )?;
         if !has_rev_8 {
+            refresh_open_timeout(conn, budget)?;
             conn.execute_batch(MIGRATION_008_OBSERVATION_META)?;
         }
+        refresh_open_timeout(conn, budget)?;
         let has_rev_9: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 9)",
             [],
             |row| row.get(0),
         )?;
         if !has_rev_9 {
+            refresh_open_timeout(conn, budget)?;
             migrate_009(conn)?;
         }
     }
@@ -618,6 +670,35 @@ mod tests {
         assert_eq!(restored_timeout_ms, DEFAULT_BUSY_TIMEOUT.as_millis() as i64);
 
         holder.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn keyed_reopen_uses_remaining_wait_and_restores_ordinary_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x INTEGER); BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        let options = StoreOptions::default();
+        let start = Instant::now();
+        let err = open_database_with_busy_timeout(&path, &options, Some(Duration::ZERO))
+            .expect_err("exclusive lock must prevent the keyed connection opening");
+        assert!(matches!(
+            err,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        holder.execute_batch("ROLLBACK;").unwrap();
+        let conn = open_database_with_busy_timeout(&path, &options, Some(Duration::ZERO))
+            .expect("keyed connection opens after exclusive lock is released");
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, DEFAULT_BUSY_TIMEOUT.as_millis() as i64);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
@@ -75,10 +75,10 @@ impl Drop for RestoreGuard<'_> {
         if cfg!(target_os = "macos") && result.is_ok() {
             result = self.conn.pragma_update(None, "fullfsync", "OFF");
         }
-        if result.is_ok() {
-            result = self.conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
-        }
-        if let Err(err) = result {
+        // Restore the ordinary wait even if resetting a durability pragma
+        // failed under the keyed operation's shorter timeout.
+        let timeout = self.conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        if let Err(err) = result.and(timeout) {
             RESTORE_FAILURES.fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "kindling: failed to restore connection settings after a durable write: {err}"
@@ -103,6 +103,30 @@ fn classify_before_commit(err: StoreError) -> DurableWriteError {
 }
 
 impl SqliteKindlingStore {
+    /// Run a keyed read with its remaining SQLite busy-wait budget.
+    #[doc(hidden)]
+    pub fn read_with_busy_timeout<T>(
+        &self,
+        busy: Duration,
+        read: impl FnOnce(&Connection) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        struct RestoreTimeout<'a>(&'a Connection);
+
+        impl Drop for RestoreTimeout<'_> {
+            fn drop(&mut self) {
+                if self.0.busy_timeout(DEFAULT_BUSY_TIMEOUT).is_err() {
+                    RESTORE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("kindling: failed to restore timeout after a keyed read");
+                }
+            }
+        }
+
+        let conn = self.connection();
+        conn.busy_timeout(busy)?;
+        let _restore = RestoreTimeout(conn);
+        read(conn)
+    }
+
     /// The durability barrier's checkpoint: `PRAGMA wal_checkpoint(FULL)`
     /// under `synchronous=FULL` (plus `fullfsync` on macOS), restored after.
     ///
@@ -113,11 +137,13 @@ impl SqliteKindlingStore {
     pub fn durable_checkpoint(&self, busy: Duration) -> StoreResult<bool> {
         let conn = self.connection();
         let _restore = RestoreGuard { conn };
+        let start = Instant::now();
+        conn.busy_timeout(busy)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         if cfg!(target_os = "macos") {
             conn.pragma_update(None, "fullfsync", "ON")?;
         }
-        conn.busy_timeout(busy)?;
+        conn.busy_timeout(busy.saturating_sub(start.elapsed()))?;
         let (blocked, log, checkpointed): (i64, i64, i64) =
             conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -137,13 +163,15 @@ impl SqliteKindlingStore {
     ) -> Result<T, DurableWriteError> {
         let conn = self.connection();
         let _restore = RestoreGuard { conn };
+        let start = Instant::now();
         let setup = (|| -> rusqlite::Result<bool> {
+            conn.busy_timeout(busy)?;
             conn.pragma_update(None, "synchronous", "FULL")?;
             if cfg!(target_os = "macos") {
                 conn.pragma_update(None, "fullfsync", "ON")?;
             }
             let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
-            conn.busy_timeout(busy)?;
+            conn.busy_timeout(busy.saturating_sub(start.elapsed()))?;
             Ok(sync == 2)
         })();
         match setup {
@@ -232,8 +260,10 @@ mod tests {
     #[test]
     fn closure_runs_in_an_immediate_full_sync_transaction_then_restores() {
         let (_dir, store) = file_store();
+        let timeout = Duration::from_secs(1);
+        let started = std::time::Instant::now();
         let seen = store
-            .durable_write(Duration::from_millis(1000), |tx| {
+            .durable_write(timeout, |tx| {
                 tx.execute("INSERT INTO t VALUES (1)", [])?;
                 let sync: i64 = tx.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
                 let busy: i64 = tx.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
@@ -242,7 +272,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(seen.0, 2, "synchronous=FULL inside the closure");
-        assert_eq!(seen.1, 1000, "requested busy timeout inside the closure");
+        let minimum = timeout.saturating_sub(started.elapsed()).as_millis() as i64;
+        assert!(
+            (minimum..=timeout.as_millis() as i64).contains(&seen.1),
+            "closure uses the remaining busy timeout: {} ms",
+            seen.1
+        );
         assert_eq!(
             seen.2,
             i64::from(cfg!(target_os = "macos")),
