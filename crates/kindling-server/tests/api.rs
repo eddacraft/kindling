@@ -1,4 +1,9 @@
 //! Integration tests for the v1 HTTP API over a Unix domain socket.
+//!
+//! Unix-only: the shared `support` daemon harness talks HTTP over a Unix
+//! domain socket.
+
+#![cfg(unix)]
 
 mod support;
 

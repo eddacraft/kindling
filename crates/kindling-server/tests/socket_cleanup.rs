@@ -1,6 +1,11 @@
 //! Socket-path cleanup must not destroy a regular file that occupies the
 //! daemon's socket path, either at startup or because the path was replaced
 //! after bind.
+//!
+//! Unix-only: the daemon's Unix-domain socket and `FileTypeExt` have no
+//! Windows equivalent here.
+
+#![cfg(unix)]
 
 use std::os::unix::fs::FileTypeExt;
 use std::time::Duration;

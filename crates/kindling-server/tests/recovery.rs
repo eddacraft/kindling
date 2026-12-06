@@ -1,5 +1,10 @@
 //! The daemon closes abandoned Claude Code hook session capsules in the
 //! background after it first opens a project, without delaying requests.
+//!
+//! Unix-only: the shared `support` daemon harness talks HTTP over a Unix
+//! domain socket.
+
+#![cfg(unix)]
 
 mod support;
 

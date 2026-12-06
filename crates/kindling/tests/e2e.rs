@@ -1104,11 +1104,13 @@ async fn capture_after_resume_attaches_to_the_new_capsule_not_the_closed_one() {
 /// `GET /v1/capsules/open` with a 500 and forwards every other request. The
 /// client opens one connection per request, so the request line of each
 /// connection decides.
+#[cfg(unix)]
 async fn start_capsule_lookup_failing_proxy(dir: &Path, upstream: PathBuf) -> PathBuf {
     start_capsule_lookup_proxy(dir, upstream, LookupFault::Error).await
 }
 
 /// How [`start_capsule_lookup_proxy`] breaks `GET /v1/capsules/open`.
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum LookupFault {
     /// Answer with a 500.
@@ -1119,6 +1121,7 @@ enum LookupFault {
 
 /// A proxy socket in front of the daemon that breaks `GET /v1/capsules/open`
 /// as `fault` says and forwards every other request.
+#[cfg(unix)]
 async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: LookupFault) -> PathBuf {
     use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
@@ -1164,6 +1167,7 @@ async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: Lookup
 
 /// When the capsule lookup fails, the hook logs a warning and still stores the
 /// observation, unattached.
+#[cfg(unix)]
 #[tokio::test]
 async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
     let daemon = Daemon::start().await;
@@ -1197,6 +1201,7 @@ async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
 /// A capsule lookup that never answers is abandoned after the lookup cap
 /// (#341's hook budget): the hook logs it, still stores the observation
 /// unattached, and does not spend a full request timeout on the lookup.
+#[cfg(unix)]
 #[tokio::test]
 async fn capture_abandons_a_stalled_capsule_lookup_and_still_stores() {
     let daemon = Daemon::start().await;
@@ -1590,6 +1595,7 @@ async fn session_start_wrong_typed_source_still_injects() {
 /// A Unix-socket proxy in front of the daemon that answers every request for
 /// `fail_path` with `500` and forwards everything else unchanged. The client
 /// opens one connection per request, so the first request line decides.
+#[cfg(unix)]
 fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDir, PathBuf) {
     use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
@@ -1643,6 +1649,7 @@ fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDi
 /// After compaction and on resume the hook makes one context request, to
 /// `/v1/context/session-start`, and none to `/v1/context/pre-compact`: a proxy
 /// failing that path changes nothing, and nothing is logged.
+#[cfg(unix)]
 #[tokio::test]
 async fn session_start_compact_makes_no_pre_compact_request() {
     let daemon = Daemon::start().await;
@@ -2238,6 +2245,7 @@ async fn post_tool_use_sanitizes_command_assignments_urls_and_provenance_end_to_
 /// A daemon that accepts the connection and then never answers must not hold
 /// a capture hook past Claude Code's 5 s hook timeout (#341): the client's
 /// request deadline fires, the hook logs it, and the process still exits 0.
+#[cfg(unix)]
 #[tokio::test]
 async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
     /// The plugin's `timeout` for capture hooks (`hooks.json`).
