@@ -50,8 +50,8 @@ Search across captured context with full-text retrieval:
 kindling search "JWT" --all-repos --db ~/.kindling/demo/kindling.db
 ```
 
-Results are ranked deterministically: pins first, then the current session
-summary, then provider hits with provenance explaining why each item matched.
+Search returns pins first, then the latest closed-capsule summary in scope,
+then ranked matches with provenance explaining why each item matched.
 
 Search reads the whole project database by default, from the repository root
 or any subdirectory. Each project already has its own database, chosen from the

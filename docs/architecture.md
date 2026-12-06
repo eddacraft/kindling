@@ -352,10 +352,11 @@ kindling supports scoped queries via `ScopeIds` (all five optional):
 
 Scope IDs are denormalized into store columns for filtering — **except `taskId`**, which has no denormalized column and is intentionally **not retrieval-filterable**. It is carried for provenance only.
 
-All queries accept optional scope filters. Default behavior:
-
-- Retrieval: scoped to the current session + repo
-- Export: can export by scope or global
+Retrieval applies the scope filters each caller sends. An empty scope reads
+across the routed project database. `kindling search` without `--repo` and
+Claude Code session-start context read across that project database by default.
+Export can cover the entire database or a specified scope. See
+[Default scoping](retrieval-contract.md#default-scoping).
 
 The daemon adds a project axis on top of scoping: every data request carries `X-Kindling-Project`, and the server caches one service per project, each backed by its own per-project DB.
 
@@ -408,13 +409,16 @@ Round-trip guarantees: `export -> import -> export` produces identical data.
 
 ## Schema and Migrations
 
-kindling is at **schema v6**, governed by a **cross-language schema contract** so the Rust engine and any language bindings agree on the layout:
+The [schema contract](../schema/README.md) defines the database layout in
+`schema/schema.sql` and tracks three numbers in `schema/version.json`.
 
-- `schema/schema.sql` - canonical schema
-- `schema/version.json` - schema version (`6`, `minCompatible: 1`); `PRAGMA user_version` matches it
-- FTS5 tokenizer: `porter unicode61`
+| Field         | Value | Where to read it                                                         |
+| ------------- | ----- | ------------------------------------------------------------------------ |
+| `version`     | 9     | `MAX(schema_migrations.version)` in SQLite or `schemaRevision` in health |
+| `minReader`   | 6     | `PRAGMA user_version` in SQLite                                          |
+| `wireVersion` | 6     | `schemaVersion` in the daemon health response                            |
 
-**Tables:** `observations`, `capsules`, `capsule_observations`, `summaries`, `pins`, `observations_fts`, `summaries_fts`, `schema_migrations`.
+The FTS5 tokenizer is `porter unicode61`. See the [data model](data-model.md#database-schema) for the tables and indexes.
 
 Scope IDs are denormalized into columns on the relevant tables (see Scoping). Migrations are applied on database open, additive, and idempotent; the `schema_migrations` table tracks applied versions.
 

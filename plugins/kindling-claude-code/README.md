@@ -33,10 +33,9 @@ they no-op and never block your session.)
 claude --plugin-dir ./plugins/kindling-claude-code
 ```
 
-The plugin has no build step and no npm dependencies — both the capture
-hooks and the memory slash commands (`/kindling:memory-search` and the others)
-shell out to the `kindling` binary, so all you need is that binary on your
-`PATH` (see the prerequisite above).
+The plugin has no build step or npm dependencies. The capture hooks run the
+`kindling` binary directly. The memory commands listed below also need `node`
+on your `PATH` to run their bundled scripts.
 
 ## What It Does
 
@@ -48,9 +47,14 @@ When you start a Claude Code session, kindling:
 4. **Captures your messages** as observations
 5. **Closes the capsule** when the session ends (Claude Code's `SessionEnd`), not after each response
 
-After compaction, or when you resume a session, kindling adds your pinned items
-and the latest session summary back to the context. Before compaction, it asks
-the summariser to keep the current task and its next steps.
+After compaction or on resume, kindling injects one context block with your
+pins, recent activity and the latest summary in the project, when available.
+Before compaction, it asks the summariser to keep the current task and its
+next steps.
+
+If a session ends without `SessionEnd`, the daemon closes its capsule after
+24 hours without activity by default. Set `KINDLING_ABANDONED_CAPSULE_HOURS`
+in the daemon's environment to change the threshold.
 
 All captured data is stored in a project-scoped SQLite database with FTS5 full-text search.
 
@@ -102,8 +106,8 @@ Environment variables:
 | `KINDLING_REPO_ROOT`   | unset          | Project-root override, used only when the working directory is inside it |
 | `KINDLING_SOCK`        | default socket | Daemon socket path override                                              |
 
-The hooks read only these variables. Context injection is always on, and the
-database is chosen from the project root (see Data Storage below).
+Context injection is always on. The hooks choose the database from the project
+root (see [Data Storage](#data-storage)).
 
 ## Data Storage
 
