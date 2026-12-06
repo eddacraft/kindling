@@ -1,3 +1,5 @@
+<!-- Archived: 2026-12-07 | Reason: Early background research; not current roadmap or implementation authority. -->
+
 # Patterns from Atuin Applicable to kindling
 
 Research date: 2026-02-23

@@ -3,13 +3,13 @@
 > Reconciled 2026-11-13: Rust-canonical implementation is delivered through v0.4.1. D-010 retires the proposed npm binary channel. The active PORT module owns outstanding native/plugin acceptance and lifecycle decisions.
 > Current status and archive: [plan index](../index.aps.md).
 
-| Field      | Value                                                        |
-| ---------- | ------------------------------------------------------------ |
-| Status     | Decided                                                      |
-| Owner      | @aneki                                                       |
-| Created    | 2026-05-03                                                   |
-| Supersedes | `plans/specs/2026-04-15-rust-port-design.md` (dual-maintain) |
-| APS Module | `plans/modules/05-rust-port.aps.md`                          |
+| Field      | Value                                                                |
+| ---------- | -------------------------------------------------------------------- |
+| Status     | Decided                                                              |
+| Owner      | @aneki                                                               |
+| Created    | 2026-05-03                                                           |
+| Supersedes | `plans/archive/specs/2026-04-15-rust-port-design.md` (dual-maintain) |
+| APS Module | `plans/modules/05-rust-port.aps.md`                                  |
 
 ## Context
 

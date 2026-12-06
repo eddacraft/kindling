@@ -1,7 +1,9 @@
+<!-- Archived: 2026-12-07 | Reason: Superseded cross-repository brainstorm; no current kindling execution authority. -->
+
 # Hearth Rearchitecture Plan
 
 > Reconciled 2026-11-13: Historical cross-repository design proposal, not current kindling execution authority. Its hybrid/npm, monorepo relocation and crate-layout statements do not override D-005/D-010 or the current Rust-canonical standalone repository. Retained for rationale; no restoration or delivery is inferred.
-> Current status and archive: [plan index](../index.aps.md).
+> Current status and archive: [plan index](../../index.aps.md).
 
 | Field     | Value                                                                         |
 | --------- | ----------------------------------------------------------------------------- |
@@ -532,6 +534,6 @@ For context, the current `crates/` directory in `eddacraft/anvil-001` holds: `an
 - **`docs/architecture/overview.md`** — Edda Stack three-layer model, governing rules, truth flow.
 - **`plans/decisions/`** — ADR-011a (Rust core), ADR-014 (language allocation), ADR-015 (intercept daemon), ADR-018 (product/IP), ADR-026/029 (scanner/suppression authority), ADR-030/033 (surface drivers, archive).
 - **`plans/brainstorms/missing-features-analysis.md`** — auto-fix, MCP, web dashboard gaps.
-- **`eddacraft/kindling` `plans/specs/2026-04-15-rust-port-design.md`** — D-003 dual-maintain Rust + TS.
+- **`eddacraft/kindling` `plans/archive/specs/2026-04-15-rust-port-design.md`** — D-003 dual-maintain Rust + TS.
 - **`eddacraft/kindling` `docs/architecture.md`, `docs/data-model.md`, `docs/retrieval-contract.md`** — write-emit contract, FTS-only retrieval.
 - **<https://github.com/dropbox/witchcraft>** (read 2026-05-01) — library API, schema, embedder options, perf claims, license.

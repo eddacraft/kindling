@@ -9,15 +9,16 @@
 | Work Item  | KINTEG-015 (015a–015e)                                   |
 | Council    | plan-9ad9b830                                            |
 
-## Note 
-Release 0.5.0 ships without a release candidate (Q-12), so this contract 
+## Note
+
+Release 0.5.0 ships without a release candidate (Q-12), so this contract
 must be right the first time. Where it disagrees with the original KINTEG-015 wording, this spec wins (see
 [Amendments](#amendments-to-the-original-kinteg-015-wording)).
 
 ## Context
 
-anvil as a primary consumer must store governance and audit evidence 
-(its `anvil.governance.v1` payload) 
+anvil as a primary consumer must store governance and audit evidence
+(its `anvil.governance.v1` payload)
 durably and retrieve it by exact key after a restart; anvil Track B (KFIT-007,
 -009, -010, -011, -013) waits on this release. Through `kindling-runtime`,
 kindling must provide a versioned envelope around an opaque, size-bounded

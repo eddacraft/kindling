@@ -10,7 +10,7 @@
 
 Completed work is indexed in [completed.aps.md](../../completed.aps.md).
 Release receipts and the full inventory are in the
-[reconciliation report](../../reconciliation/2026-11-13-aps-cleanup.md).
+[reconciliation report](../reconciliation/2026-11-13-aps-cleanup.md).
 Original outcomes, validation commands, implementation notes and earlier status
 receipts below are historical. Removed TypeScript packages and superseded crate
 layouts are not current setup instructions. Completion records delivery at the

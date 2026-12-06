@@ -1,7 +1,9 @@
+<!-- Archived: 2026-12-07 | Reason: Historical post-merge evidence; active conversion acceptance lives in module 08. -->
+
 # Post-merge: feat/conversion-surface
 
 Reconciled 2026-11-13. v0.4.0 and v0.4.1 are published; the
-[active conversion module](../../modules/08-conversion-surface.aps.md) owns
+[active conversion module](../../../modules/08-conversion-surface.aps.md) owns
 C0/C2/C12 acceptance. This checklist no longer authorises a new release.
 
 ## Release ops

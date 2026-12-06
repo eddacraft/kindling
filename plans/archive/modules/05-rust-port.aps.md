@@ -10,7 +10,7 @@
 
 Completed work is indexed in [completed.aps.md](../../completed.aps.md).
 Release receipts and the full inventory are in the
-[reconciliation report](../../reconciliation/2026-11-13-aps-cleanup.md).
+[reconciliation report](../reconciliation/2026-11-13-aps-cleanup.md).
 Original outcomes, validation commands, implementation notes and earlier status
 receipts below are historical. Removed TypeScript packages and superseded crate
 layouts are not current setup instructions. Completion records delivery at the
@@ -172,7 +172,7 @@ PORT-018 below was superseded before registry delivery and is excluded from comp
   in `anvil-cli` over `kindling-client@0.2` + `spool`; NDJSON-vs-daemon parity
   and spool replay tests green. Opt-in via `ANVIL_KINDLING_SINK=daemon` (default
   `ndjson` unchanged). Tracked in kindling [#124](https://github.com/eddacraft/kindling/issues/124).
-  Handoff: [`plans/execution/PORT-011-anvil-handoff.md`](../../execution/PORT-011-anvil-handoff.md).
+  Handoff: [`plans/archive/execution/PORT-011-anvil-handoff.md`](../execution/PORT-011-anvil-handoff.md).
 - **Dependencies:** PORT-008 (Done), KINTEG-001 (Done)
 
 > **Note (`kindling-client` spool):** The reusable durable-emit layer is `kindling-client::spool::SpooledClient` (opt-in `features = ["spool"]` — no standalone `kindling-spool` crate). It keeps the daemon (SQLite) authoritative and treats a local append-only NDJSON spool as a transient write buffer: `append_observation` tries the socket and, on a connectivity failure only (`Unavailable`/`Http`), buffers to the spool; daemon-rejection errors (`Api`/`SchemaMismatch`/…) propagate and are never spooled. The spool drains on `flush()` and opportunistically on the next successful append. PORT-011's anvil sink (and any other producer that wants outage-survivable emits, e.g. the `usage.ndjson` pattern) builds on this instead of reinventing a fallback. v1 is at-least-once on a stable observation id; exactly-once is a noted follow-up (daemon-side dedup-on-id).

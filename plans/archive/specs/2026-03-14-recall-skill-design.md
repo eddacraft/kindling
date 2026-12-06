@@ -1,3 +1,5 @@
+<!-- Archived: 2026-12-07 | Reason: Recall skill is implemented; retained as historical design rationale. -->
+
 # Recall Skill Design
 
 **Date:** 2026-03-14

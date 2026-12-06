@@ -1,3 +1,5 @@
+<!-- Archived: 2026-12-07 | Reason: Superseded by the Rust-canonical thin-client design on 2026-05-03. -->
+
 # Rust Port — Design Spec
 
 | Field         | Value                                                         |
@@ -124,7 +126,7 @@ anvil unblocks at the end of Phase 2 (the TS bridge can start being removed). Ho
 
 **Why Rust-canonical, not shared IDL:** A neutral IDL (JSON Schema, Protobuf) is defensible but adds a third build step for questionable gain when Rust is already the production source of truth. Revisit if a third implementation appears.
 
-**Why supersede 02/03 instead of keeping them:** The hybrid phasing (hooks first, CLI second, TS stays canonical) doesn't survive the direction change. Keeping the superseded plans around as sub-modules would require pretending HOOK-_ and CLI-_ tasks still model the work correctly — they don't. Archive them, reference them from the new plan for anyone reading history.
+**Why supersede 02/03 instead of keeping them:** The hybrid phasing (hooks first, CLI second, TS stays canonical) doesn't survive the direction change. Keeping the superseded plans around as sub-modules would require pretending `HOOK-_` and `CLI-_` tasks still model the work correctly — they don't. Archive them, reference them from the new plan for anyone reading history.
 
 ## Open Questions
 

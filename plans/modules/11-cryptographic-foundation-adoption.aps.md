@@ -3,9 +3,9 @@
 
 # Shared Cryptographic Foundation Adoption
 
-| ID | Owner | Status | Reasoning |
-| --- | --- | --- | --- |
-| KCRYP | @aneki | Draft | high |
+| ID    | Owner  | Status | Reasoning |
+| ----- | ------ | ------ | --------- |
+| KCRYP | @aneki | Draft  | high      |
 
 **Last reviewed:** 2026-12-06. All items are Draft; review and maintainer
 approval are required before promotion. This proposal neither changes the
@@ -80,14 +80,14 @@ promotion. If the installed APS version does not resolve external
 dependencies, use the recorded receipt as a manual hard gate; never treat
 a planning merge as capability delivery.
 
-| External item | Required handoff |
-| --- | --- |
-| crypto:CRYPTO-002 | Classical compatibility candidate, stable encodings and vetted primitive evidence |
+| External item     | Required handoff                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------- |
+| crypto:CRYPTO-002 | Classical compatibility candidate, stable encodings and vetted primitive evidence        |
 | crypto:CRYPTO-003 | ML-DSA signature candidate, strict signature/profile policy and interoperability vectors |
-| crypto:CRYPTO-005 | Reviewed ML-KEM recipient envelope, only when recipient encryption is required |
-| crypto:CRYPTO-006 | Scoped key/custody capability and lifecycle evidence |
+| crypto:CRYPTO-005 | Reviewed ML-KEM recipient envelope, only when recipient encryption is required           |
+| crypto:CRYPTO-006 | Scoped key/custody capability and lifecycle evidence                                     |
 | crypto:CRYPTO-008 | Approved public-consumer package distribution, licensing and clean dependency resolution |
-| crypto:CRYPTO-009 | Independently qualified production release for exact adopted scope |
+| crypto:CRYPTO-009 | Independently qualified production release for exact adopted scope                       |
 
 Candidate proofs may run in an approved isolated, unpublished workspace with
 synthetic data, returning sanitised interoperability evidence. No private
@@ -177,14 +177,14 @@ behaviour; do not vendor private code or create a fork of the primitives.
 
 ## Delivery sequencing
 
-| Wave | Work | Gate |
-| --- | --- | --- |
-| 0 | KCRYP-001, then KCRYP-006 independently | Maintainer-approved design and data classification |
-| 1 | KCRYP-002 after CRYPTO-002 | Isolated compatibility receipt |
-| 2 | KCRYP-003 after CRYPTO-003 | Isolated journal proof supplied for CRYPTO-009 |
-| 3 | KCRYP-004 after CRYPTO-008 | Clean public package distribution |
-| 4 | KCRYP-005/007 as separately approved | Exact scoped CRYPTO-009 release and additional capability receipts |
-| 5 | KCRYP-008 per accepted slice | Existing release and downstream acceptance |
+| Wave | Work                                    | Gate                                                               |
+| ---- | --------------------------------------- | ------------------------------------------------------------------ |
+| 0    | KCRYP-001, then KCRYP-006 independently | Maintainer-approved design and data classification                 |
+| 1    | KCRYP-002 after CRYPTO-002              | Isolated compatibility receipt                                     |
+| 2    | KCRYP-003 after CRYPTO-003              | Isolated journal proof supplied for CRYPTO-009                     |
+| 3    | KCRYP-004 after CRYPTO-008              | Clean public package distribution                                  |
+| 4    | KCRYP-005/007 as separately approved    | Exact scoped CRYPTO-009 release and additional capability receipts |
+| 5    | KCRYP-008 per accepted slice            | Existing release and downstream acceptance                         |
 
 A private proof can happen before public package availability, and public
 distribution can be deferred without changing kindling's current public
