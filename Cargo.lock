@@ -1295,6 +1295,7 @@ dependencies = [
  "kindling-service",
  "kindling-store",
  "kindling-types",
+ "mime",
  "serde",
  "serde_json",
  "serde_path_to_error",

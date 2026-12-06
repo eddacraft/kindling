@@ -46,4 +46,16 @@ pub enum StoreError {
     UnexpectedRowValue { column: &'static str, value: String },
 }
 
+impl StoreError {
+    /// Whether SQLite returned `SQLITE_BUSY`.
+    #[doc(hidden)]
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+}
+
 pub type StoreResult<T> = Result<T, StoreError>;

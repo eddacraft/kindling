@@ -14,13 +14,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use kindling_service::{
     GenericEventPreparer, KeyedAppend, KeyedError, KindlingService, ServiceError,
+    DEFAULT_KEYED_BUSY_TIMEOUT,
 };
-use kindling_store::{project_db_path, project_id, StoreError, StoreOptions};
+use kindling_store::{project_db_path, project_id, SqliteKindlingStore, StoreError, StoreOptions};
 use kindling_types::GenericEvent;
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -88,6 +89,7 @@ pub struct AppState {
     kindling_home: PathBuf,
     services: Registry,
     project_open: Arc<Mutex<()>>,
+    request_open: Arc<AsyncMutex<()>>,
     pub(crate) keyed_metrics: Arc<KeyedMetrics>,
     activity: Arc<Activity>,
     /// Idle time after which an open `session` capsule is closed as abandoned.
@@ -108,8 +110,36 @@ pub struct AppState {
 #[derive(Debug)]
 pub(crate) enum KeyedTaskError {
     OpenProject,
+    OpenBusy,
     PrepareFailed,
     WorkerFailed,
+}
+
+#[derive(Debug)]
+enum ProjectOpenError {
+    Busy,
+    Store(StoreError),
+    Task(ApiError),
+}
+
+impl From<ProjectOpenError> for ApiError {
+    fn from(error: ProjectOpenError) -> Self {
+        match error {
+            ProjectOpenError::Busy => Self::Internal("opening project db: store busy".into()),
+            ProjectOpenError::Store(err) => Self::Internal(format!("opening project db: {err}")),
+            ProjectOpenError::Task(err) => err,
+        }
+    }
+}
+
+impl From<ProjectOpenError> for KeyedTaskError {
+    fn from(error: ProjectOpenError) -> Self {
+        match error {
+            ProjectOpenError::Busy => Self::OpenBusy,
+            ProjectOpenError::Store(err) if err.is_busy() => Self::OpenBusy,
+            ProjectOpenError::Store(_) | ProjectOpenError::Task(_) => Self::OpenProject,
+        }
+    }
 }
 
 impl AppState {
@@ -128,6 +158,7 @@ impl AppState {
             kindling_home,
             services: Arc::new(Mutex::new(HashMap::new())),
             project_open: Arc::new(Mutex::new(())),
+            request_open: Arc::new(AsyncMutex::new(())),
             keyed_metrics: Arc::new(KeyedMetrics::default()),
             activity: Arc::new(Activity::new()),
             abandoned_after,
@@ -214,7 +245,7 @@ impl AppState {
     /// hold this lock across an `.await`. The HTTP handlers use [`Self::read`]
     /// and [`Self::write`] instead, which also move the work off async threads.
     pub fn service_for(&self, project_root: &str) -> Result<Arc<Mutex<KindlingService>>, ApiError> {
-        Ok(Arc::clone(&self.project_for(project_root)?.writer))
+        Ok(Arc::clone(&self.open_project(project_root, None)?.writer))
     }
 
     fn opened_project(&self, key: &str) -> Option<Arc<Project>> {
@@ -225,31 +256,80 @@ impl AppState {
             .cloned()
     }
 
-    async fn project_for_request(&self, project_root: String) -> Result<Arc<Project>, ApiError> {
-        if let Some(project) = self.opened_project(&project_id(&project_root)) {
+    async fn project_for_request(
+        &self,
+        project_root: String,
+        deadline: Option<Instant>,
+    ) -> Result<Arc<Project>, ProjectOpenError> {
+        let key = project_id(&project_root);
+        if let Some(project) = self.opened_project(&key) {
+            return Ok(project);
+        }
+
+        // Wait off the blocking pool for either kind of HTTP cold open. A
+        // keyed request also charges time queued here to its own open budget.
+        let admission = Arc::clone(&self.request_open).lock_owned();
+        let admission = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), admission)
+                .await
+                .map_err(|_| ProjectOpenError::Busy)?,
+            None => admission.await,
+        };
+        if let Some(project) = self.opened_project(&key) {
             return Ok(project);
         }
         let state = self.clone();
-        run_blocking(self, move || state.project_for(&project_root)).await
+        run_blocking(self, move || {
+            let _admission = admission;
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                return Ok(Err(ProjectOpenError::Busy));
+            }
+            Ok(state.open_project(&project_root, remaining))
+        })
+        .await
+        .map_err(ProjectOpenError::Task)?
     }
 
     /// Open and migrate the writer before any read-only connection opens.
-    fn project_for(&self, project_root: &str) -> Result<Arc<Project>, ApiError> {
+    fn open_project(
+        &self,
+        project_root: &str,
+        busy: Option<Duration>,
+    ) -> Result<Arc<Project>, ProjectOpenError> {
         let key = project_id(project_root);
         if let Some(project) = self.opened_project(&key) {
             return Ok(project);
         }
 
-        let opening = self
-            .project_open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // service_for may be called synchronously outside HTTP admission.
+        // A keyed request does not wait behind that ordinary SQLite open.
+        let opening = if busy.is_some() {
+            match self.project_open.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(TryLockError::WouldBlock) => return Err(ProjectOpenError::Busy),
+            }
+        } else {
+            self.project_open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
         if let Some(project) = self.opened_project(&key) {
             return Ok(project);
         }
         let db_path = project_db_path(&self.kindling_home, project_root);
-        let writer = KindlingService::open(&db_path)
-            .map_err(|e| ApiError::Internal(format!("opening project db: {e}")))?;
+        let store = match busy {
+            Some(busy) => SqliteKindlingStore::open_with_busy_timeout(
+                &db_path,
+                &StoreOptions::default(),
+                busy,
+            ),
+            None => SqliteKindlingStore::open(&db_path),
+        }
+        .map_err(ProjectOpenError::Store)?;
+        let writer = KindlingService::new(store);
         let preparer = writer.generic_event_preparer();
         let project = Arc::new(Project {
             writer: Arc::new(Mutex::new(writer)),
@@ -388,13 +468,29 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&KindlingService) -> Result<T, ServiceError> + Send + 'static,
     {
-        let project = self.project_for_request(project_root).await?;
+        let project = self.project_for_request(project_root, None).await?;
         let admission = Arc::clone(&project.admission).lock_owned().await;
         run_blocking(self, move || {
             let _admission = admission;
             Ok(op(&project.lock_writer())?)
         })
         .await
+    }
+
+    /// A request that starts cold charges the open and write against the
+    /// same deadline. Warm requests use the service's configured budget.
+    async fn keyed_project_for_request(
+        &self,
+        project_root: String,
+    ) -> Result<(Arc<Project>, Option<Instant>), KeyedTaskError> {
+        if let Some(project) = self.opened_project(&project_id(&project_root)) {
+            return Ok((project, None));
+        }
+        let deadline = Instant::now() + DEFAULT_KEYED_BUSY_TIMEOUT;
+        let project = self
+            .project_for_request(project_root, Some(deadline))
+            .await?;
+        Ok((project, Some(deadline)))
     }
 
     /// Prepare an append off the async runtime and outside writer admission.
@@ -406,10 +502,7 @@ impl AppState {
         event: GenericEvent,
     ) -> Result<Result<KeyedAppend, KeyedError>, KeyedTaskError> {
         let id = project_id(&project_root);
-        let project = self
-            .project_for_request(project_root)
-            .await
-            .map_err(|_| KeyedTaskError::OpenProject)?;
+        let (project, deadline) = self.keyed_project_for_request(project_root).await?;
         let preparation = Arc::clone(&project.keyed_preparation).lock_owned().await;
         let preparer = project.preparer.clone();
         let metrics = self.keyed_metrics.clone();
@@ -433,7 +526,13 @@ impl AppState {
         let metrics = self.keyed_metrics.clone();
         self.run_keyed(project, move |service| {
             let start = Instant::now();
-            let outcome = service.append_prepared_generic_event(prepared, wall_clock_ms());
+            let busy_limit =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let outcome = service.append_prepared_generic_event_with_busy_timeout(
+                prepared,
+                wall_clock_ms(),
+                busy_limit,
+            );
             metrics.record_suspect(service.generic_events_suspect());
             metrics.record_append(&outcome, start.elapsed());
             outcome
@@ -450,13 +549,15 @@ impl AppState {
     ) -> Result<Result<T, KeyedError>, KeyedTaskError>
     where
         T: Send + 'static,
-        F: FnOnce(&mut KindlingService) -> Result<T, KeyedError> + Send + 'static,
+        F: FnOnce(&mut KindlingService, Option<Duration>) -> Result<T, KeyedError> + Send + 'static,
     {
-        let project = self
-            .project_for_request(project_root)
-            .await
-            .map_err(|_| KeyedTaskError::OpenProject)?;
-        self.run_keyed(project, op).await
+        let (project, deadline) = self.keyed_project_for_request(project_root).await?;
+        self.run_keyed(project, move |service| {
+            let busy_limit =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            op(service, busy_limit)
+        })
+        .await
     }
 
     async fn run_keyed<T, F>(
@@ -495,9 +596,9 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&KindlingService) -> Result<T, ServiceError> + Send + 'static,
     {
+        let project = self.project_for_request(project_root, None).await?;
         let state = self.clone();
         run_blocking(self, move || {
-            let project = state.project_for(&project_root)?;
             let result = match project.readers.acquire() {
                 Ok(reader) => state.read_in_snapshot(&reader, op),
                 Err(_) => {
@@ -889,6 +990,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn keyed_writer_receives_only_the_budget_left_after_cold_admission() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        const PROJECT: &str = "/test/keyed-cold-budget";
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf());
+        let opening = state.request_open.lock().await;
+        let mut cold = Box::pin(state.keyed(PROJECT.to_string(), |_, limit| Ok(limit)));
+        poll_fn(|cx| {
+            assert!(cold.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        let queued = Duration::from_millis(50);
+        tokio::time::sleep(queued).await;
+        drop(opening);
+        let remaining = cold
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("cold request has a deadline");
+        assert!(remaining <= DEFAULT_KEYED_BUSY_TIMEOUT - queued);
+        assert_eq!(
+            state
+                .keyed(PROJECT.to_string(), |_, limit| Ok(limit))
+                .await
+                .unwrap()
+                .unwrap(),
+            None,
+            "warm requests use the service's configured timeout",
+        );
+    }
+
     #[test]
     fn cancelled_keyed_writer_retains_its_permit_and_fair_admission() {
         use std::future::{poll_fn, Future};
@@ -932,7 +1069,7 @@ mod tests {
             let shared = state.clone();
             let cancelled = tokio::spawn(async move {
                 shared
-                    .keyed(PROJECT.to_string(), move |writer| {
+                    .keyed(PROJECT.to_string(), move |writer, _busy_limit| {
                         entered.send(()).unwrap();
                         paused_first.recv_timeout(RELEASE).unwrap();
                         let event = kindling_types::GenericEvent {
@@ -957,7 +1094,7 @@ mod tests {
             let shared = state.clone();
             let mut second = Box::pin(async move {
                 shared
-                    .keyed(PROJECT.to_string(), move |_| {
+                    .keyed(PROJECT.to_string(), move |_, _busy_limit| {
                         second_entered.send(()).unwrap();
                         paused_second.recv_timeout(RELEASE).unwrap();
                         Ok(())
@@ -966,8 +1103,11 @@ mod tests {
             });
             confirm_pending(&mut second).await;
             let shared = state.clone();
-            let mut third =
-                Box::pin(async move { shared.keyed(PROJECT.to_string(), |_| Ok(())).await });
+            let mut third = Box::pin(async move {
+                shared
+                    .keyed(PROJECT.to_string(), |_, _busy_limit| Ok(()))
+                    .await
+            });
             confirm_pending(&mut third).await;
 
             // Poll enough ordinary HTTP appends to exceed the async worker
@@ -1032,7 +1172,7 @@ mod tests {
                 .unwrap();
 
             let retained = state
-                .keyed(PROJECT.to_string(), |writer| {
+                .keyed(PROJECT.to_string(), |writer, _busy_limit| {
                     writer.lookup_generic_event("example.audit", "retained-after-timeout")
                 })
                 .await
@@ -1051,7 +1191,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let state = AppState::new(home.path().to_path_buf());
         let aborted = state
-            .keyed::<(), _>(PROJECT.to_string(), |_| {
+            .keyed::<(), _>(PROJECT.to_string(), |_, _busy_limit| {
                 panic!("test-only keyed worker panic");
             })
             .await;

@@ -16,7 +16,7 @@ use kindling_types::{
     ScopeIds, Summary, Timestamp,
 };
 
-use crate::db::{open_database, open_database_with_busy_timeout, open_in_memory, StoreOptions};
+use crate::db::{open_database_with_busy_timeout, open_in_memory, StoreOptions};
 use crate::error::{StoreError, StoreResult};
 
 /// Evidence snippet with context. Mirrors `EvidenceSnippet` in the TS store.
@@ -69,8 +69,27 @@ impl SqliteKindlingStore {
 
     /// Open the database at `path` with explicit options.
     pub fn open_with_options(path: &Path, options: &StoreOptions) -> StoreResult<Self> {
+        Self::open_with_budget(path, options, None)
+    }
+
+    /// Open a keyed caller's project within its remaining SQLite busy-wait
+    /// budget. The connection uses the ordinary timeout once opened.
+    #[doc(hidden)]
+    pub fn open_with_busy_timeout(
+        path: &Path,
+        options: &StoreOptions,
+        busy: Duration,
+    ) -> StoreResult<Self> {
+        Self::open_with_budget(path, options, Some(busy))
+    }
+
+    fn open_with_budget(
+        path: &Path,
+        options: &StoreOptions,
+        busy: Option<Duration>,
+    ) -> StoreResult<Self> {
         Ok(Self {
-            conn: open_database(path, options)?,
+            conn: open_database_with_busy_timeout(path, options, busy)?,
             reopen: Some((path.to_path_buf(), options.clone())),
         })
     }

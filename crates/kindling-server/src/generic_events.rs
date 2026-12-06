@@ -4,17 +4,18 @@ use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use axum::extract::rejection::JsonRejection;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use kindling_service::{KeyedAppend, KeyedError, LookupFailure};
-use kindling_types::{
-    GenericEvent, GenericEventLookup, GenericEventReceipt, GENERIC_EVENT_MAX_PAYLOAD_BYTES,
+use kindling_service::{
+    validate_key_request, validate_keyed_append, KeyedAppend, KeyedError, LookupFailure,
 };
-use serde::Deserialize;
+use kindling_types::{GenericEventLookup, GenericEventReceipt, GENERIC_EVENT_MAX_PAYLOAD_BYTES};
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
 use crate::handlers::project_root;
@@ -62,11 +63,12 @@ struct KeyRequest {
 async fn append(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Result<Json<GenericEvent>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<GenericEventReceipt>), WireError> {
-    let (root, event) = extract_request(&state, &headers, body)?;
+    let (root, event) = extract_request(&state, &headers, body, validate_keyed_append).await?;
     let outcome = state.keyed_append(root, event).await.map_err(|failure| {
         let error = match failure {
+            KeyedTaskError::OpenBusy => KeyedError::StoreBusy,
             KeyedTaskError::OpenProject | KeyedTaskError::PrepareFailed => {
                 KeyedError::CommitFailed {
                     message: String::new(),
@@ -90,13 +92,20 @@ async fn append(
 async fn lookup(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Result<Json<KeyRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<GenericEventLookup>, WireError> {
-    let (root, request) = extract_request(&state, &headers, body)?;
+    let (root, request) = extract_request(&state, &headers, body, |request: &KeyRequest| {
+        validate_key_request(&request.schema_name, &request.key)
+    })
+    .await?;
     let metrics = state.keyed_metrics.clone();
     let outcome = state
-        .keyed(root, move |service| {
-            let outcome = service.lookup_generic_event(&request.schema_name, &request.key);
+        .keyed(root, move |service, busy_limit| {
+            let outcome = service.lookup_generic_event_with_busy_timeout(
+                &request.schema_name,
+                &request.key,
+                busy_limit,
+            );
             metrics.record_suspect(service.generic_events_suspect());
             if let Err(err) = &outcome {
                 metrics.record_error(err);
@@ -117,28 +126,52 @@ async fn lookup(
         .map_err(|err| WireError::from_service(&err))
 }
 
-fn extract_request<T>(
+async fn extract_request<T: DeserializeOwned + Send + 'static>(
     state: &AppState,
     headers: &HeaderMap,
-    body: Result<Json<T>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
+    validate: fn(&T) -> Result<(), KeyedError>,
 ) -> Result<(String, T), WireError> {
-    let request: Result<_, WireError> = (|| {
-        let root = project_root(headers).map_err(|_| {
-            WireError::new(
-                StatusCode::BAD_REQUEST,
-                "missing_project",
-                "a project header is required",
-                Value::Null,
-            )
-        })?;
-        let Json(body) = body.map_err(WireError::from_json)?;
-        Ok((root, body))
-    })();
+    let request = decode_request(headers, body, validate).await;
     if let Err(err) = &request {
         state.keyed_metrics.rejected.fetch_add(1, Relaxed);
         err.log();
     }
     request
+}
+
+async fn decode_request<T: DeserializeOwned + Send + 'static>(
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+    validate: fn(&T) -> Result<(), KeyedError>,
+) -> Result<(String, T), WireError> {
+    let root = project_root(headers).map_err(|_| {
+        WireError::new(
+            StatusCode::BAD_REQUEST,
+            "missing_project",
+            "a project header is required",
+            Value::Null,
+        )
+    })?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok());
+    if !content_type.is_some_and(|value| {
+        value.type_() == mime::APPLICATION
+            && (value.subtype() == mime::JSON || value.suffix() == Some(mime::JSON))
+    }) {
+        return Err(WireError::invalid_body());
+    }
+    let bytes = body.map_err(|error| WireError::from_json(error.into()))?;
+    let decoded = tokio::task::spawn_blocking(move || {
+        let Json(decoded) = Json::<T>::from_bytes(&bytes).map_err(WireError::from_json)?;
+        validate(&decoded).map_err(|error| WireError::from_service(&error))?;
+        Ok::<T, WireError>(decoded)
+    })
+    .await
+    .map_err(|_| WireError::invalid_body())??;
+    Ok((root, decoded))
 }
 
 #[derive(Debug)]
@@ -157,6 +190,15 @@ impl WireError {
             message,
             details,
         }
+    }
+
+    fn invalid_body() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_envelope",
+            "invalid JSON request",
+            json!({ "field": "envelope" }),
+        )
     }
 
     fn from_json(error: JsonRejection) -> Self {

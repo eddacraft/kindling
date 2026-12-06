@@ -42,9 +42,9 @@ pub use export::{
 // semver-covered embedded API.
 #[doc(hidden)]
 pub use keyed::{
-    FreeSpaceProbe, GenericEventPreparer, GenericEventServiceSettings, KeyedAppend, KeyedError,
-    LookupFailure, PreparedGenericEvent, StatvfsProbe, DEFAULT_KEYED_BUSY_TIMEOUT,
-    DEFAULT_LOW_DISK_FLOOR_BYTES,
+    validate_key_request, validate_keyed_append, FreeSpaceProbe, GenericEventPreparer,
+    GenericEventServiceSettings, KeyedAppend, KeyedError, LookupFailure, PreparedGenericEvent,
+    StatvfsProbe, DEFAULT_KEYED_BUSY_TIMEOUT, DEFAULT_LOW_DISK_FLOOR_BYTES,
 };
 /// Retrieval errors carried by [`ServiceError::Provider`].
 pub use kindling_provider::ProviderError;

@@ -130,6 +130,77 @@ async fn held_keyed_probe_does_not_hold_the_project_writer() {
 }
 
 #[tokio::test]
+async fn cold_keyed_open_and_invalid_requests_have_bounded_waits() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let home = tempfile::tempdir().unwrap();
+    let path = kindling_store::project_db_path(home.path(), PROJECT_A);
+    let external = kindling_service::KindlingService::open(&path).unwrap();
+    let connection = external.store().connection();
+    connection
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let router = build_router(state.clone(), None);
+
+    let mut invalid = envelope();
+    invalid["envelopeVersion"] = json!(2);
+    timeout(
+        Duration::from_millis(350),
+        assert_error(
+            &router,
+            APPEND,
+            Some(PROJECT_A),
+            invalid,
+            StatusCode::BAD_REQUEST,
+            "unsupported_envelope_version",
+            json!({"supported": 1}),
+        ),
+    )
+    .await
+    .expect("an invalid append must not touch the contended database");
+    timeout(
+        Duration::from_millis(350),
+        assert_error(
+            &router,
+            LOOKUP,
+            Some(PROJECT_A),
+            json!({"schemaName": "bad name", "key": "event-1"}),
+            StatusCode::BAD_REQUEST,
+            "invalid_envelope",
+            json!({"field": "schemaName"}),
+        ),
+    )
+    .await
+    .expect("an invalid lookup must not touch the contended database");
+
+    timeout(
+        Duration::from_secs(3),
+        assert_error(
+            &router,
+            APPEND,
+            Some(PROJECT_A),
+            envelope(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "store_busy",
+            Value::Null,
+        ),
+    )
+    .await
+    .expect("the keyed cold open must finish before the ordinary 5s default");
+    assert!(state.known_project_ids().is_empty());
+
+    connection.execute_batch("ROLLBACK").unwrap();
+    let (status, _) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a retry can initialize the project after the lock clears"
+    );
+}
+
+#[tokio::test]
 async fn keyed_routes_round_trip_and_isolate_projects() {
     let home = tempfile::tempdir().unwrap();
     let router = build_router(AppState::new(home.path().to_path_buf()), None);

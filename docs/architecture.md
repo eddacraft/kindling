@@ -194,9 +194,10 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 `POST /v1/generic-events` appends a keyed event and returns 201 on insert or
 200 with the original receipt on replay. `POST /v1/generic-events/lookup`
 returns `found`, `redacted` or `notFound` with HTTP 200. Both routes require
-`X-Kindling-Project`. The daemon validates, hashes and checks free space on
-blocking threads before acquiring the project writer. The barrier and write
-share one SQLite busy-wait budget. The daemon keeps the keyed permit and
+`X-Kindling-Project`. The daemon decodes and validates keyed bodies on the
+blocking pool. Hashing and free-space checks run before writer admission.
+Keyed project opening, durability barriers and database operations draw from
+one SQLite busy-wait budget. The daemon keeps the keyed permit and
 writer admission until the database operation finishes, even after a client
 deadline. Capability discovery is currently enabled only by the
 server's non-default `test-advertise` feature. See the
