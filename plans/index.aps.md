@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-11-29  |
+| Updated | 2026-12-06  |
 
 ## Current truth
 
@@ -19,8 +19,10 @@ and the old TypeScript engine are retired by D-010.
 
 [completed.aps.md](./completed.aps.md) indexes 44 completed items and the archived
 task detail. Fourteen superseded items are historical, not completed deliveries.
-Thirty-eight items remain active across six modules. See the
-[full reconciliation](./reconciliation/2026-11-13-aps-cleanup.md) for all 87 dispositions.
+Thirty-eight items remained active across six modules at reconciliation; eight
+proposed cryptographic adoption items now bring the active plan to 46 items
+across seven modules. See the
+[full reconciliation](./reconciliation/2026-11-13-aps-cleanup.md) for the historical 87 dispositions.
 
 ## Success criteria
 
@@ -45,6 +47,7 @@ Thirty-eight items remain active across six modules. See the
 | [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth, distribution and docs                | In Progress | 12           | Rust runtime and C1/C3/C4 delivered                                  |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Roadmap, contributor opportunities and one-way projection           | In Progress | 5            | PUBDIR-001/002 live                                                  |
 | [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)             | In Progress | 4            | #306 exact ranking; #311 literal queries; PERF-001..004 merged       |
+| [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Shared crypto reference proof, checkpoints and scoped confidentiality | Draft | 8 | External versioned capability and public-package gates not yet delivered |
 
 ## Next decisions and acceptance
 
@@ -69,6 +72,12 @@ Thirty-eight items remain active across six modules. See the
   wait on the next release, which the KINTEG-015 freeze holds back.
 - PUBDIR-003..007 and C5..C11/C13/C14 remain Draft. Delivered dependencies do not
   automatically authorise their implementation.
+
+- KCRYP-001..008 are Draft: propose a maintainer-reviewed journal/checkpoint
+  design and isolated reference proofs against versioned shared-crypto
+  candidates. Public package adoption requires public-safe distribution and
+  independently qualified capability receipts. No private dependency, release
+  freeze change, or restoration of the retired KINTENT contract is authorised.
 
 ## Archive locations
 
