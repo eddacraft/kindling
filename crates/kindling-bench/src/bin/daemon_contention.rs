@@ -256,16 +256,19 @@ async fn phase(
         let client = client.clone();
         let stop = Arc::clone(&stop);
         broad_tasks.push(tokio::spawn(async move {
+            // Readers run through warm-up and past the phase end, so keep each
+            // request's start and finish for `within_window` to filter.
             let mut samples = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 let started = Instant::now();
                 client.retrieve(broad_query()).await?;
-                samples.push(started.elapsed());
+                samples.push((started, Instant::now()));
             }
             Ok::<_, BoxError>(samples)
         }));
     }
-    // Let the broad readers saturate before measuring.
+    // Let the broad readers saturate before measuring. Their warm-up requests
+    // keep the load realistic but are not measured.
     if readers > 0 {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -303,13 +306,15 @@ async fn phase(
 
     let append_samples = appender.await??;
     let small_samples = small.await??;
-    let elapsed = phase_started.elapsed();
+    let phase_ended = Instant::now();
+    let elapsed = phase_ended - phase_started;
     stop.store(true, Ordering::Relaxed);
 
-    let mut broad_samples = Vec::new();
+    let mut broad_timed = Vec::new();
     for task in broad_tasks {
-        broad_samples.extend(task.await??);
+        broad_timed.extend(task.await??);
     }
+    let broad_samples = within_window(&broad_timed, phase_started, phase_ended);
 
     Ok(Phase {
         name: name.into(),
@@ -318,6 +323,18 @@ async fn phase(
         broad_retrieve: (readers > 0)
             .then(|| LatencySummary::from_samples(&broad_samples, elapsed)),
     })
+}
+
+/// Latencies of the requests that started and finished inside
+/// `[start, end]`, the interval the throughput denominator covers. Warm-up
+/// requests, and any still running when the phase ends, are left out of both
+/// the latency distribution and the throughput count.
+fn within_window(samples: &[(Instant, Instant)], start: Instant, end: Instant) -> Vec<Duration> {
+    samples
+        .iter()
+        .filter(|&&(started, finished)| started >= start && finished <= end)
+        .map(|&(started, finished)| finished - started)
+        .collect()
 }
 
 /// Seed the project directly through the in-process service (fast, no HTTP).
@@ -416,5 +433,32 @@ impl XorShift {
         x ^= x >> 27;
         self.0 = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measured_window_keeps_only_requests_inside_the_phase() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let samples = [
+            (at(0), at(100)),     // warm-up
+            (at(450), at(550)),   // started during warm-up
+            (at(500), at(600)),   // starts as the phase starts
+            (at(700), at(800)),   // inside
+            (at(1450), at(1500)), // ends as the phase ends
+            (at(1480), at(1600)), // still running when the phase ends
+        ];
+
+        let measured = within_window(&samples, at(500), at(1500));
+
+        assert_eq!(
+            measured,
+            [100, 100, 50].map(Duration::from_millis).to_vec(),
+            "only requests that start and finish inside the phase count"
+        );
     }
 }
