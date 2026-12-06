@@ -3,6 +3,6 @@
 # stable can introduce lints that fail CI without any code change here.
 # Keep this >= the workspace `rust-version` (MSRV) in Cargo.toml.
 [toolchain]
-channel = "1.95.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
