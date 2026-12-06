@@ -127,6 +127,60 @@ async fn no_connection_means_unavailable() {
     assert!(matches!(result, Err(LookupEventError::Unavailable { .. })));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadline_while_spawning_is_unavailable_and_never_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = client(dir.path()).config().clone();
+    let port_path = config.port_path.clone();
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finished, mut finished_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    config.spawn = Spawner::custom(move || {
+        started.send(()).unwrap();
+        release_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(std::io::Error::other)?;
+        std::fs::write(&port_path, port.to_string())?;
+        finished.send(()).unwrap();
+        Ok(())
+    });
+
+    let mut append = tokio::spawn(async move {
+        let opts = GenericEventOptions::default().with_attempt_timeout(Duration::from_millis(500));
+        Client::with_config(config)
+            .append_generic_event(&event(), &opts)
+            .await
+    });
+    let guard = Duration::from_secs(4);
+    assert_eq!(
+        tokio::time::timeout(guard, started_rx.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+    // Do not release the setup until the caller has returned. The guard keeps
+    // a regression from deadlocking the test without relying on a tight time
+    // comparison on a busy CI runner.
+    let result = tokio::time::timeout(guard, &mut append).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(guard, finished_rx.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+    assert!(matches!(
+        result.expect("keyed request waited for the spawner").unwrap(),
+        Err(AppendEventError::Unavailable { message }) if message == "attempt timed out"
+    ));
+    assert_no_request(&listener).await;
+}
+
 #[tokio::test]
 async fn drop_after_send_replays_identical_bytes_and_returns_receipt() {
     let dir = tempfile::tempdir().unwrap();

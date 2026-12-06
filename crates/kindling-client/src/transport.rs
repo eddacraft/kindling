@@ -76,8 +76,16 @@ pub(crate) struct AttemptFailure {
 
 #[derive(Default)]
 struct AttemptProgress {
+    deadline: Option<tokio::time::Instant>,
     sent: AtomicBool,
     status: AtomicU16,
+}
+
+impl AttemptProgress {
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
 }
 
 /// A keyed attempt's deadline covers connecting, sending and reading. Track
@@ -88,14 +96,18 @@ pub(crate) async fn request_attempt(
     attempt_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, AttemptFailure> {
-    let progress = AttemptProgress::default();
-    let response = tokio::time::timeout(
-        attempt_timeout,
-        request_inner(cfg, None, req, Some(&progress)),
-    )
-    .await;
+    let progress = AttemptProgress {
+        deadline: tokio::time::Instant::now().checked_add(attempt_timeout),
+        ..Default::default()
+    };
+    let request = request_inner(cfg, None, req, Some(&progress));
+    let response = match progress.deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, request).await,
+        None => Ok(request.await),
+    };
     let message = match response {
         Ok(Ok(raw)) => return Ok(raw),
+        Ok(Err(_)) if progress.expired() => "attempt timed out",
         Ok(Err(ClientError::Unavailable(_))) => "daemon connection unavailable",
         Ok(Err(ClientError::InvalidRequest(_))) => "HTTP request could not be built",
         Ok(Err(_)) => "HTTP exchange failed",
@@ -127,6 +139,7 @@ async fn request_inner(
     // Reject permanently invalid local headers before connect/spawn so a
     // malformed request is never mistaken for an outage (and never spooled).
     validate_outgoing(&req)?;
+    let offload_setup = progress.is_some();
     match cfg.transport {
         #[cfg(unix)]
         Transport::Uds => {
@@ -136,6 +149,7 @@ async fn request_inner(
                 cfg.connect_timeout,
                 cfg.poll_interval,
                 cfg.effective_spawn_log_path().as_deref(),
+                offload_setup,
             )
             .await?;
             // UDS authenticates by filesystem permissions; no bearer token.
@@ -148,6 +162,7 @@ async fn request_inner(
                 cfg.connect_timeout,
                 cfg.poll_interval,
                 cfg.effective_spawn_log_path().as_deref(),
+                offload_setup,
             )
             .await?;
             // Loopback TCP has no per-user boundary, so the daemon requires a
@@ -156,7 +171,8 @@ async fn request_inner(
             // by the daemon before it binds — so it exists once we can connect.
             // Read it best-effort: a missing token yields a 401 from the daemon
             // (surfaced as a normal error) rather than a panic here.
-            let token = std::fs::read_to_string(token_path_for(&cfg.port_path))
+            let token = read_setup_file(&token_path_for(&cfg.port_path), offload_setup)
+                .await
                 .ok()
                 .map(|s| s.trim().to_string());
             send_http(stream, req, token.as_deref(), request_timeout, progress).await
@@ -293,6 +309,13 @@ struct TrackedIo<'a, S> {
 }
 
 impl<S> TrackedIo<'_, S> {
+    fn check_deadline(&self) -> io::Result<()> {
+        if self.progress.is_some_and(AttemptProgress::expired) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
     fn track(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
             if let Some(progress) = self.progress {
@@ -319,6 +342,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedIo<'_, S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // A setup completion and the timer can be ready on the same poll.
+        // A timed-out attempt must not write any more request bytes.
+        self.check_deadline()?;
         let result = Pin::new(&mut self.stream).poll_write(cx, buf);
         self.track(result)
     }
@@ -328,6 +354,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedIo<'_, S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.check_deadline()?;
         let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
         self.track(result)
     }
@@ -361,6 +388,7 @@ async fn ensure_connected(
     connect_timeout: Duration,
     poll_interval: Duration,
     spawn_log_path: Option<&Path>,
+    offload_setup: bool,
 ) -> Result<UnixStream, ClientError> {
     let deadline = Instant::now() + connect_timeout;
     let timeout_target = format!("daemon socket {}", socket_path.display());
@@ -381,14 +409,15 @@ async fn ensure_connected(
                 connect_timeout,
                 "connect timed out",
                 spawn_log_path,
+                offload_setup,
             );
         }
     }
 
     // Spawn exactly once, then poll within the remaining budget.
-    if let Err(e) = spawner.spawn() {
+    if let Err(e) = spawn_daemon(spawner, deadline, offload_setup).await {
         let msg = format!("failed to spawn kindling daemon: {e}");
-        log_spawn_failure(spawn_log_path, &msg);
+        log_spawn_failure(spawn_log_path, &msg, offload_setup);
         return Err(ClientError::Unavailable(msg));
     }
 
@@ -398,6 +427,7 @@ async fn ensure_connected(
             connect_timeout,
             "spawn exhausted the connect budget",
             spawn_log_path,
+            offload_setup,
         );
     }
 
@@ -408,7 +438,7 @@ async fn ensure_connected(
             Ok(Err(e)) if is_absent(&e) => last_err = e.to_string(),
             Ok(Err(e)) => {
                 let msg = format!("connecting to {} after spawn: {e}", socket_path.display());
-                log_spawn_failure(spawn_log_path, &msg);
+                log_spawn_failure(spawn_log_path, &msg, offload_setup);
                 return Err(ClientError::Unavailable(msg));
             }
             Err(BudgetExhausted) => {
@@ -417,6 +447,7 @@ async fn ensure_connected(
                     connect_timeout,
                     &last_err,
                     spawn_log_path,
+                    offload_setup,
                 );
             }
         }
@@ -426,6 +457,7 @@ async fn ensure_connected(
                 connect_timeout,
                 &last_err,
                 spawn_log_path,
+                offload_setup,
             );
         }
     }
@@ -452,12 +484,13 @@ async fn ensure_connected_tcp(
     connect_timeout: Duration,
     poll_interval: Duration,
     spawn_log_path: Option<&Path>,
+    offload_setup: bool,
 ) -> Result<TcpStream, ClientError> {
     let deadline = Instant::now() + connect_timeout;
     let timeout_target = format!("daemon TCP port (via {})", port_path.display());
 
     // Fast path: port file present and daemon already up.
-    if let Some(port) = read_port(port_path) {
+    if let Some(port) = read_port(port_path, deadline, offload_setup).await {
         match within_budget(deadline, TcpStream::connect(("127.0.0.1", port))).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) if is_absent(&e) => { /* stale port file; spawn + poll */ }
@@ -472,15 +505,16 @@ async fn ensure_connected_tcp(
                     connect_timeout,
                     "connect timed out",
                     spawn_log_path,
+                    offload_setup,
                 );
             }
         }
     }
 
     // Spawn exactly once, then poll within the remaining budget.
-    if let Err(e) = spawner.spawn() {
+    if let Err(e) = spawn_daemon(spawner, deadline, offload_setup).await {
         let msg = format!("failed to spawn kindling daemon: {e}");
-        log_spawn_failure(spawn_log_path, &msg);
+        log_spawn_failure(spawn_log_path, &msg, offload_setup);
         return Err(ClientError::Unavailable(msg));
     }
 
@@ -490,12 +524,13 @@ async fn ensure_connected_tcp(
             connect_timeout,
             "spawn exhausted the connect budget",
             spawn_log_path,
+            offload_setup,
         );
     }
 
     let mut last_err = format!("port file {} not yet present", port_path.display());
     loop {
-        match read_port(port_path) {
+        match read_port(port_path, deadline, offload_setup).await {
             Some(port) => {
                 match within_budget(deadline, TcpStream::connect(("127.0.0.1", port))).await {
                     Ok(Ok(stream)) => return Ok(stream),
@@ -504,7 +539,7 @@ async fn ensure_connected_tcp(
                     }
                     Ok(Err(e)) => {
                         let msg = format!("connecting to 127.0.0.1:{port} after spawn: {e}");
-                        log_spawn_failure(spawn_log_path, &msg);
+                        log_spawn_failure(spawn_log_path, &msg, offload_setup);
                         return Err(ClientError::Unavailable(msg));
                     }
                     Err(BudgetExhausted) => {
@@ -513,6 +548,7 @@ async fn ensure_connected_tcp(
                             connect_timeout,
                             &last_err,
                             spawn_log_path,
+                            offload_setup,
                         );
                     }
                 }
@@ -527,14 +563,60 @@ async fn ensure_connected_tcp(
                 connect_timeout,
                 &last_err,
                 spawn_log_path,
+                offload_setup,
             );
         }
     }
 }
 
-fn log_spawn_failure(spawn_log_path: Option<&Path>, detail: &str) {
-    if let Some(path) = spawn_log_path {
-        append_spawn_log(path, detail);
+/// Offload keyed-only setup that can block in a process call or filesystem.
+/// Dropping the wait cancels queued work when possible. A running call may
+/// finish on its worker, but the worker does not own the request or socket.
+async fn run_blocking_setup<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    struct AbortQueuedSetup<T>(tokio::task::JoinHandle<T>);
+
+    impl<T> Drop for AbortQueuedSetup<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let mut task = AbortQueuedSetup(tokio::task::spawn_blocking(work));
+    (&mut task.0).await.map_err(io::Error::other)?
+}
+
+async fn spawn_daemon(spawner: &Spawner, deadline: Instant, offload_setup: bool) -> io::Result<()> {
+    if offload_setup {
+        let spawner = spawner.clone();
+        within_budget(deadline, run_blocking_setup(move || spawner.spawn()))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+    } else {
+        spawner.spawn()
+    }
+}
+
+async fn read_setup_file(path: &Path, offload_setup: bool) -> io::Result<String> {
+    if offload_setup {
+        let path = path.to_owned();
+        run_blocking_setup(move || std::fs::read_to_string(path)).await
+    } else {
+        std::fs::read_to_string(path)
+    }
+}
+
+fn log_spawn_failure(path: Option<&Path>, detail: &str, offload_setup: bool) {
+    if let Some(path) = path {
+        if offload_setup {
+            let path = path.to_owned();
+            drop(tokio::task::spawn_blocking(move || {
+                append_spawn_log(&path, "keyed daemon connection setup failed");
+            }));
+        } else {
+            append_spawn_log(path, detail);
+        }
     }
 }
 
@@ -543,9 +625,10 @@ fn timeout_unavailable<T>(
     connect_timeout: Duration,
     last_err: &str,
     spawn_log_path: Option<&Path>,
+    offload_setup: bool,
 ) -> Result<T, ClientError> {
     let msg = format!("{what} did not become reachable within {connect_timeout:?} ({last_err})");
-    log_spawn_failure(spawn_log_path, &msg);
+    log_spawn_failure(spawn_log_path, &msg, offload_setup);
     Err(ClientError::Unavailable(msg))
 }
 
@@ -590,10 +673,14 @@ async fn sleep_poll_interval(
 /// Read and parse the daemon's published TCP port. Returns `None` when the file
 /// is missing, empty, or does not contain a valid `u16` (treated identically to
 /// "daemon not listening yet").
-fn read_port(port_path: &Path) -> Option<u16> {
-    std::fs::read_to_string(port_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok())
+async fn read_port(port_path: &Path, deadline: Instant, offload_setup: bool) -> Option<u16> {
+    let read = read_setup_file(port_path, offload_setup);
+    let contents = if offload_setup {
+        within_budget(deadline, read).await.ok()?
+    } else {
+        read.await
+    };
+    contents.ok()?.trim().parse().ok()
 }
 
 /// Whether a connect error means "daemon not (yet) listening": a missing socket

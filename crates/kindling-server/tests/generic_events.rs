@@ -65,6 +65,70 @@ async fn assert_error(
     );
 }
 
+struct HeldFreeSpace {
+    entered: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl kindling_service::FreeSpaceProbe for HeldFreeSpace {
+    fn free_bytes(&self, _db_path: &std::path::Path) -> Option<u64> {
+        self.entered.notify_one();
+        self.release
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        Some(u64::MAX)
+    }
+}
+
+#[tokio::test]
+async fn held_keyed_probe_does_not_hold_the_project_writer() {
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let (release, hold) = mpsc::channel();
+    let entered = Arc::new(Notify::new());
+    state
+        .service_for(PROJECT_A)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .set_free_space_probe(Box::new(HeldFreeSpace {
+            entered: entered.clone(),
+            release: hold,
+        }));
+    let router = build_router(state, None);
+    let keyed_router = router.clone();
+    let keyed =
+        tokio::spawn(async move { post(&keyed_router, APPEND, Some(PROJECT_A), envelope()).await });
+
+    let budget = Duration::from_secs(2);
+    timeout(budget, entered.notified())
+        .await
+        .expect("keyed probe started");
+    let health = Request::get("/v1/health").body(Body::empty()).unwrap();
+    let result = timeout(budget, router.clone().oneshot(health)).await;
+    assert_eq!(result.unwrap().unwrap().status(), StatusCode::OK);
+    let ordinary = timeout(budget, post(
+        &router,
+        "/v1/observations",
+        Some(PROJECT_A),
+        json!({ "kind": "message", "content": "write during keyed preparation", "scopeIds": {} }),
+    )).await;
+    release.send(()).unwrap();
+    assert_eq!(
+        ordinary.expect("writer stalled during keyed preparation").0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        timeout(budget, keyed).await.unwrap().unwrap().0,
+        StatusCode::CREATED
+    );
+}
+
 #[tokio::test]
 async fn keyed_routes_round_trip_and_isolate_projects() {
     let home = tempfile::tempdir().unwrap();

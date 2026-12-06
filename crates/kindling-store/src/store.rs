@@ -6,7 +6,7 @@
 //! schema contract; no method here touches the FTS tables directly.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{named_params, params_from_iter, Connection, OptionalExtension};
@@ -16,7 +16,7 @@ use kindling_types::{
     ScopeIds, Summary, Timestamp,
 };
 
-use crate::db::{open_database, open_in_memory, StoreOptions};
+use crate::db::{open_database, open_database_with_busy_timeout, open_in_memory, StoreOptions};
 use crate::error::{StoreError, StoreResult};
 
 /// Evidence snippet with context. Mirrors `EvidenceSnippet` in the TS store.
@@ -105,12 +105,23 @@ impl SqliteKindlingStore {
     /// On error the old connection is kept.
     #[doc(hidden)]
     pub fn reopen_in_place(&mut self) -> StoreResult<()> {
+        self.reopen_with_budget(None)
+    }
+
+    /// Replace the keyed writer's connection within its remaining SQLite
+    /// busy-wait budget. Restore the ordinary timeout on success.
+    #[doc(hidden)]
+    pub fn reopen_in_place_with_timeout(&mut self, busy: Duration) -> StoreResult<()> {
+        self.reopen_with_budget(Some(busy))
+    }
+
+    fn reopen_with_budget(&mut self, busy: Option<Duration>) -> StoreResult<()> {
         let Some((path, options)) = &self.reopen else {
             return Err(StoreError::Io(std::io::Error::other(
                 "this store has no file path to reopen",
             )));
         };
-        self.conn = open_database(path, options)?;
+        self.conn = open_database_with_busy_timeout(path, options, busy)?;
         Ok(())
     }
 

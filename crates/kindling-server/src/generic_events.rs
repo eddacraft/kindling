@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, State};
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::handlers::project_root;
-use crate::state::{wall_clock_ms, AppState, KeyedTaskError};
+use crate::state::{AppState, KeyedTaskError};
 
 /// Base64 expansion plus room for the rest of the envelope and JSON framing.
 const BODY_LIMIT: usize = 4 * (GENERIC_EVENT_MAX_PAYLOAD_BYTES as usize).div_ceil(3) + 16 * 1024;
@@ -65,30 +65,21 @@ async fn append(
     body: Result<Json<GenericEvent>, JsonRejection>,
 ) -> Result<(StatusCode, Json<GenericEventReceipt>), WireError> {
     let (root, event) = extract_request(&state, &headers, body)?;
-    let project_id = kindling_store::project_id(&root);
-    let metrics = state.keyed_metrics.clone();
-    let outcome = state
-        .keyed(root, move |service| {
-            let start = Instant::now();
-            let outcome = service.append_generic_event(&project_id, &event, wall_clock_ms());
-            metrics.record_suspect(service.generic_events_suspect());
-            metrics.record_append(&outcome, start.elapsed());
-            outcome
-        })
-        .await
-        .map_err(|failure| {
-            let error = match failure {
-                KeyedTaskError::OpenProject => KeyedError::CommitFailed {
+    let outcome = state.keyed_append(root, event).await.map_err(|failure| {
+        let error = match failure {
+            KeyedTaskError::OpenProject | KeyedTaskError::PrepareFailed => {
+                KeyedError::CommitFailed {
                     message: String::new(),
-                },
-                // A task may have finished the write before failing to return.
-                KeyedTaskError::WorkerFailed => KeyedError::CommitIndeterminate {
-                    message: String::new(),
-                },
-            };
-            state.keyed_metrics.record_error(&error);
-            WireError::from_service(&error)
-        })?;
+                }
+            }
+            // A task may have finished the write before failing to return.
+            KeyedTaskError::WorkerFailed => KeyedError::CommitIndeterminate {
+                message: String::new(),
+            },
+        };
+        state.keyed_metrics.record_error(&error);
+        WireError::from_service(&error)
+    })?;
     let (status, receipt) = match outcome.map_err(|err| WireError::from_service(&err))? {
         KeyedAppend::Inserted(receipt) => (StatusCode::CREATED, receipt),
         KeyedAppend::Replayed(receipt) => (StatusCode::OK, receipt),
@@ -340,13 +331,17 @@ pub(crate) struct KeyedMetrics {
 }
 
 impl KeyedMetrics {
-    fn record_suspect(&self, suspect: bool) {
+    pub(crate) fn record_suspect(&self, suspect: bool) {
         if suspect {
             self.keyed_suspect.fetch_add(1, Relaxed);
         }
     }
 
-    fn record_append(&self, result: &Result<KeyedAppend, KeyedError>, elapsed: Duration) {
+    pub(crate) fn record_append(
+        &self,
+        result: &Result<KeyedAppend, KeyedError>,
+        elapsed: Duration,
+    ) {
         match result {
             Ok(KeyedAppend::Inserted(_)) => {
                 let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
@@ -364,7 +359,7 @@ impl KeyedMetrics {
         }
     }
 
-    fn record_error(&self, error: &KeyedError) {
+    pub(crate) fn record_error(&self, error: &KeyedError) {
         use KeyedError::*;
 
         let counter = match error {

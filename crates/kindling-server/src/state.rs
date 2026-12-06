@@ -17,8 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use kindling_service::{KeyedError, KindlingService, ServiceError};
+use kindling_service::{
+    GenericEventPreparer, KeyedAppend, KeyedError, KindlingService, ServiceError,
+};
 use kindling_store::{project_db_path, project_id, StoreError, StoreOptions};
+use kindling_types::GenericEvent;
 
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
@@ -52,6 +55,9 @@ struct Project {
     admission: Arc<AsyncMutex<()>>,
     /// At most one keyed request may queue for the writer or use it.
     keyed_permit: Arc<Semaphore>,
+    /// Only append preparation waits on this queue; it never holds the writer.
+    keyed_preparation: Arc<AsyncMutex<()>>,
+    preparer: GenericEventPreparer,
     readers: ReaderPool,
     /// The background recovery pass started when the project was opened, so
     /// tests can wait for it. `None` once taken, or when it ran on a plain
@@ -102,6 +108,7 @@ pub struct AppState {
 #[derive(Debug)]
 pub(crate) enum KeyedTaskError {
     OpenProject,
+    PrepareFailed,
     WorkerFailed,
 }
 
@@ -243,10 +250,13 @@ impl AppState {
         let db_path = project_db_path(&self.kindling_home, project_root);
         let writer = KindlingService::open(&db_path)
             .map_err(|e| ApiError::Internal(format!("opening project db: {e}")))?;
+        let preparer = writer.generic_event_preparer();
         let project = Arc::new(Project {
             writer: Arc::new(Mutex::new(writer)),
             admission: Arc::new(AsyncMutex::new(())),
             keyed_permit: Arc::new(Semaphore::new(1)),
+            keyed_preparation: Arc::new(AsyncMutex::new(())),
+            preparer,
             readers: ReaderPool::new(db_path, MAX_READERS_PER_PROJECT),
             first_pass: Mutex::new(None),
         });
@@ -387,6 +397,50 @@ impl AppState {
         .await
     }
 
+    /// Prepare an append off the async runtime and outside writer admission.
+    /// A separate preparation queue bounds concurrent probes without putting
+    /// keyed work ahead of ordinary writer requests.
+    pub(crate) async fn keyed_append(
+        &self,
+        project_root: String,
+        event: GenericEvent,
+    ) -> Result<Result<KeyedAppend, KeyedError>, KeyedTaskError> {
+        let id = project_id(&project_root);
+        let project = self
+            .project_for_request(project_root)
+            .await
+            .map_err(|_| KeyedTaskError::OpenProject)?;
+        let preparation = Arc::clone(&project.keyed_preparation).lock_owned().await;
+        let preparer = project.preparer.clone();
+        let metrics = self.keyed_metrics.clone();
+        let in_flight = RequestGuard::new(Arc::clone(&self.activity));
+        let prepared = tokio::task::spawn_blocking(move || {
+            let _in_flight = in_flight;
+            let _preparation = preparation;
+            let result = preparer.prepare(&id, event);
+            if let Err(err) = &result {
+                metrics.record_error(err);
+            }
+            result
+        })
+        .await
+        .map_err(|_| KeyedTaskError::PrepareFailed)?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => return Ok(Err(err)),
+        };
+
+        let metrics = self.keyed_metrics.clone();
+        self.run_keyed(project, move |service| {
+            let start = Instant::now();
+            let outcome = service.append_prepared_generic_event(prepared, wall_clock_ms());
+            metrics.record_suspect(service.generic_events_suspect());
+            metrics.record_append(&outcome, start.elapsed());
+            outcome
+        })
+        .await
+    }
+
     /// Run one keyed operation with the writer admission and keyed permit
     /// held until the blocking task finishes, even after client cancellation.
     pub(crate) async fn keyed<T, F>(
@@ -402,6 +456,18 @@ impl AppState {
             .project_for_request(project_root)
             .await
             .map_err(|_| KeyedTaskError::OpenProject)?;
+        self.run_keyed(project, op).await
+    }
+
+    async fn run_keyed<T, F>(
+        &self,
+        project: Arc<Project>,
+        op: F,
+    ) -> Result<Result<T, KeyedError>, KeyedTaskError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut KindlingService) -> Result<T, KeyedError> + Send + 'static,
+    {
         let permit = Arc::clone(&project.keyed_permit)
             .acquire_owned()
             .await

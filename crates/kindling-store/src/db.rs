@@ -292,6 +292,16 @@ pub struct StoreOptions {
 /// (CLI `--db`, `KINDLING_DB_PATH`, tests) — it does not confine opens to a
 /// single root — but it rejects traversal segments, NUL, and SQLite URI names.
 pub fn open_database(path: &Path, options: &StoreOptions) -> StoreResult<Connection> {
+    open_database_with_busy_timeout(path, options, None)
+}
+
+pub(crate) fn open_database_with_busy_timeout(
+    path: &Path,
+    options: &StoreOptions,
+    busy: Option<Duration>,
+) -> StoreResult<Connection> {
+    let start = Instant::now();
+    let remaining = |budget: Duration| budget.saturating_sub(start.elapsed());
     let path = validate_db_path(path)?;
 
     if !options.readonly {
@@ -303,8 +313,18 @@ pub fn open_database(path: &Path, options: &StoreOptions) -> StoreResult<Connect
     }
 
     let conn = Connection::open_with_flags(&path, open_flags(options.readonly))?;
-    configure(&conn, options.readonly)?;
+    configure(
+        &conn,
+        options.readonly,
+        busy.map_or(DEFAULT_BUSY_TIMEOUT, remaining),
+    )?;
+    if let Some(budget) = busy {
+        conn.busy_timeout(remaining(budget))?;
+    }
     ensure_schema(&conn, options.readonly)?;
+    if busy.is_some() {
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    }
     Ok(conn)
 }
 
@@ -392,15 +412,15 @@ fn is_sqlite_special_filename(raw: &str) -> bool {
 /// scratch-space convenience; never version-gated because it is always fresh.
 pub fn open_in_memory() -> StoreResult<Connection> {
     let conn = Connection::open_in_memory()?;
-    configure(&conn, false)?;
+    configure(&conn, false, DEFAULT_BUSY_TIMEOUT)?;
     ensure_schema(&conn, false)?;
     Ok(conn)
 }
 
-fn configure(conn: &Connection, readonly: bool) -> StoreResult<()> {
+fn configure(conn: &Connection, readonly: bool, busy: Duration) -> StoreResult<()> {
     // Set busy_timeout before any locking PRAGMA so concurrent openers wait
     // instead of failing immediately with SQLITE_BUSY.
-    conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    conn.busy_timeout(busy)?;
     if !readonly {
         // journal_mode is persistent in the DB file; read-only connections
         // inherit it and may not change it. Switching a legacy DELETE-mode DB
@@ -408,7 +428,7 @@ fn configure(conn: &Connection, readonly: bool) -> StoreResult<()> {
         // SQLITE_BUSY immediately (without invoking busy_timeout) when two
         // connections race. Bound all retries by a single busy-timeout deadline
         // and restore DEFAULT_BUSY_TIMEOUT afterward.
-        ensure_wal_mode(conn, DEFAULT_BUSY_TIMEOUT)?;
+        ensure_wal_mode(conn, busy)?;
         // Checkpoints copy WAL frames into the database file. With FULL keyed
         // commits a macOS checkpoint must use F_FULLFSYNC too, or it could move
         // keyed rows with a plain fsync (KINTEG-015 amendment 7). A no-op on
@@ -618,6 +638,35 @@ mod tests {
         assert_eq!(restored_timeout_ms, DEFAULT_BUSY_TIMEOUT.as_millis() as i64);
 
         holder.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn keyed_reopen_uses_remaining_wait_and_restores_ordinary_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x INTEGER); BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        let options = StoreOptions::default();
+        let start = Instant::now();
+        let err = open_database_with_busy_timeout(&path, &options, Some(Duration::ZERO))
+            .expect_err("exclusive lock must prevent the keyed connection opening");
+        assert!(matches!(
+            err,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        holder.execute_batch("ROLLBACK;").unwrap();
+        let conn = open_database_with_busy_timeout(&path, &options, Some(Duration::ZERO))
+            .expect("keyed connection opens after exclusive lock is released");
+        let timeout_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, DEFAULT_BUSY_TIMEOUT.as_millis() as i64);
     }
 
     #[test]
