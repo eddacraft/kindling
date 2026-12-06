@@ -1,0 +1,405 @@
+//! Wire-level tests for the daemon's keyed event routes.
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use kindling_server::{build_router, AppState, PROJECT_HEADER};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const PROJECT_A: &str = "/test/kindling/keyed-a";
+const PROJECT_B: &str = "/test/kindling/keyed-b";
+const APPEND: &str = "/v1/generic-events";
+const LOOKUP: &str = "/v1/generic-events/lookup";
+
+fn envelope() -> Value {
+    json!({
+        "envelopeVersion": 1,
+        "schemaName": "example.audit",
+        "schemaVersion": 1,
+        "key": "event-1",
+        "scopeIds": { "sessionId": "session-1" },
+        "payload": "eyJrIjoidiJ9"
+    })
+}
+
+async fn post(
+    router: &Router,
+    route: &str,
+    project: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut builder = Request::post(route).header("content-type", "application/json");
+    if let Some(project) = project {
+        builder = builder.header(PROJECT_HEADER, project);
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+async fn assert_error(
+    router: &Router,
+    route: &str,
+    project: Option<&str>,
+    body: Value,
+    status: StatusCode,
+    code: &str,
+    details: Value,
+) {
+    let (actual_status, error) = post(router, route, project, body).await;
+    assert_eq!(actual_status, status, "{error}");
+    assert_eq!(
+        error,
+        json!({
+            "error": error["error"].as_str().expect("error message"),
+            "code": code,
+            "details": details,
+        }),
+    );
+}
+
+#[tokio::test]
+async fn keyed_routes_round_trip_and_isolate_projects() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+
+    let (status, receipt) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        receipt["scope"]["projectId"],
+        kindling_store::project_id(PROJECT_A)
+    );
+    assert_eq!(receipt["scope"]["sessionId"], "session-1");
+
+    let (status, replay) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt, replay);
+
+    let key = json!({ "schemaName": "example.audit", "key": "event-1" });
+    let (status, found) = post(&router, LOOKUP, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        found,
+        json!({ "state": "found", "receipt": receipt, "payload": "eyJrIjoidiJ9" })
+    );
+    let (status, absent) = post(&router, LOOKUP, Some(PROJECT_B), key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(absent, json!({ "state": "notFound" }));
+}
+
+#[tokio::test]
+async fn wire_rejections_distinguish_field_size_version_and_detection() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+    assert_error(
+        &router,
+        APPEND,
+        None,
+        envelope(),
+        StatusCode::BAD_REQUEST,
+        "missing_project",
+        Value::Null,
+    )
+    .await;
+
+    for (field, value, code, details) in [
+        (
+            "payload",
+            json!("unencoded!"),
+            "invalid_envelope",
+            json!({ "field": "payload" }),
+        ),
+        (
+            "payload",
+            json!(""),
+            "invalid_envelope",
+            json!({ "field": "payload" }),
+        ),
+        (
+            "envelopeVersion",
+            json!(2),
+            "unsupported_envelope_version",
+            json!({ "supported": 1 }),
+        ),
+        (
+            "key",
+            json!("not a key"),
+            "invalid_envelope",
+            json!({ "field": "key" }),
+        ),
+    ] {
+        let mut request = envelope();
+        request[field] = value;
+        assert_error(
+            &router,
+            APPEND,
+            Some(PROJECT_A),
+            request,
+            StatusCode::BAD_REQUEST,
+            code,
+            details,
+        )
+        .await;
+    }
+    assert_error(
+        &router,
+        LOOKUP,
+        Some(PROJECT_A),
+        json!({ "schemaName": "Not valid", "key": "one" }),
+        StatusCode::BAD_REQUEST,
+        "invalid_envelope",
+        json!({ "field": "schemaName" }),
+    )
+    .await;
+
+    let mut request: kindling_types::GenericEvent = serde_json::from_value(envelope()).unwrap();
+    let limit = kindling_types::GENERIC_EVENT_MAX_PAYLOAD_BYTES;
+    request.payload = vec![0; limit as usize + 1];
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        json!(request),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        json!({ "limit": limit, "actual": limit + 1 }),
+    )
+    .await;
+    request.payload.resize(limit as usize + 64 * 1024, 0);
+    let (status, body) = post(&router, APPEND, Some(PROJECT_A), json!(request)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body, Value::Null);
+
+    request.payload = ["-----BEGIN ", "PRIVATE KEY-----"].concat().into_bytes();
+    assert_error(
+        &router, APPEND, Some(PROJECT_A), json!(request),
+        StatusCode::UNPROCESSABLE_ENTITY, "secret_detected",
+        json!({ "field": "payload", "classes": ["privateKeyBlock"], "count": 1, "detectorVersion": 1 }),
+    ).await;
+    let (status, found) = post(
+        &router,
+        LOOKUP,
+        Some(PROJECT_A),
+        json!({ "schemaName": "example.audit", "key": "event-1" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found, json!({ "state": "notFound" }));
+}
+
+#[tokio::test]
+async fn wire_conflict_tombstone_and_digest_mismatch() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let router = build_router(state.clone(), None);
+    let (status, receipt) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut conflicting = envelope();
+    conflicting["payload"] = json!("YQ==");
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        conflicting,
+        StatusCode::CONFLICT,
+        "key_conflict",
+        json!({ "existing": receipt }),
+    )
+    .await;
+
+    let service = state.service_for(PROJECT_A).unwrap();
+    service
+        .lock()
+        .unwrap()
+        .store()
+        .connection()
+        .execute(
+            "UPDATE generic_events SET payload = X'4142' WHERE event_key = 'event-1'",
+            [],
+        )
+        .unwrap();
+    let key = json!({ "schemaName": "example.audit", "key": "event-1" });
+    assert_error(
+        &router,
+        LOOKUP,
+        Some(PROJECT_A),
+        key.clone(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "lookup_failed",
+        json!({ "reason": "digest_mismatch" }),
+    )
+    .await;
+
+    // The public forget route ships in 015d. Seed its resulting state directly.
+    service
+        .lock()
+        .unwrap()
+        .forget_generic_event("example.audit", "event-1", 1000)
+        .unwrap();
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::CONFLICT,
+        "key_redacted",
+        json!({ "existing": receipt, "redactedAt": 1000 }),
+    )
+    .await;
+    let (status, redacted) = post(&router, LOOKUP, Some(PROJECT_A), key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        redacted,
+        json!({ "state": "redacted", "receipt": receipt, "redactedAt": 1000 })
+    );
+}
+
+struct FixedFreeSpace(u64);
+
+impl kindling_service::FreeSpaceProbe for FixedFreeSpace {
+    fn free_bytes(&self, _path: &std::path::Path) -> Option<u64> {
+        Some(self.0)
+    }
+}
+
+#[tokio::test]
+async fn wire_quota_low_disk_busy_and_known_commit_failure() {
+    use kindling_service::GenericEventServiceSettings;
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let router = build_router(state.clone(), None);
+    let service = state.service_for(PROJECT_A).unwrap();
+    let mut settings = GenericEventServiceSettings {
+        project_quota_bytes: Some(3),
+        low_disk_floor_bytes: 10,
+        keyed_busy_timeout: Duration::from_millis(10),
+    };
+    {
+        let mut service = service.lock().unwrap();
+        service.set_generic_event_settings(settings.clone());
+        service.set_free_space_probe(Box::new(FixedFreeSpace(5)));
+    }
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::INSUFFICIENT_STORAGE,
+        "quota_exceeded",
+        json!({ "limitBytes": 3, "usedBytes": 0 }),
+    )
+    .await;
+
+    settings.project_quota_bytes = None;
+    service
+        .lock()
+        .unwrap()
+        .set_generic_event_settings(settings.clone());
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::INSUFFICIENT_STORAGE,
+        "low_disk",
+        json!({ "freeBytes": 5, "floorBytes": 10 }),
+    )
+    .await;
+
+    settings.low_disk_floor_bytes = 0;
+    service.lock().unwrap().set_generic_event_settings(settings);
+    let external = kindling_service::KindlingService::open(&kindling_store::project_db_path(
+        home.path(),
+        PROJECT_A,
+    ))
+    .unwrap();
+    let external_conn = external.store().connection();
+    external_conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "store_busy",
+        Value::Null,
+    )
+    .await;
+    external_conn.execute_batch("ROLLBACK").unwrap();
+
+    service
+        .lock()
+        .unwrap()
+        .store()
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_keyed BEFORE INSERT ON generic_events \
+         BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+        )
+        .unwrap();
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "commit_failed",
+        Value::Null,
+    )
+    .await;
+    let (status, found) = post(
+        &router,
+        LOOKUP,
+        Some(PROJECT_A),
+        json!({ "schemaName": "example.audit", "key": "event-1" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found, json!({ "state": "notFound" }));
+}
+
+#[tokio::test]
+async fn health_advertises_keyed_limits_under_the_test_feature_only() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+    let response = router
+        .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["schemaVersion"], kindling_store::wire_version());
+    assert_eq!(body["schemaRevision"], kindling_store::schema_revision());
+    if cfg!(feature = "test-advertise") {
+        assert_eq!(
+            body["features"],
+            json!([{
+                "name": "generic-event", "version": 1,
+                "limits": {
+                    "maxPayloadBytes": 262144, "maxKeyBytes": 256, "maxSchemaNameBytes": 128,
+                    "secretDetectorVersion": 1
+                }
+            }])
+        );
+    } else {
+        assert_eq!(body["features"], json!([]));
+    }
+    body["features"].as_array_mut().unwrap().push(json!({
+        "name": "future-feature", "version": 2, "limits": "future shape",
+    }));
+    let capability: kindling_types::Capability = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        capability.features.last().unwrap().limits,
+        Some(json!("future shape"))
+    );
+}

@@ -20,6 +20,9 @@
 use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
@@ -29,6 +32,7 @@ use hyper::header::HeaderValue;
 use hyper::Request;
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -60,6 +64,66 @@ pub(crate) async fn request(
     request_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, ClientError> {
+    request_inner(cfg, Some(request_timeout), req, None).await
+}
+
+/// Outcome of a keyed transport failure. The send boundary is the first byte
+/// accepted by the socket, rather than the start of the HTTP exchange.
+pub(crate) struct AttemptFailure {
+    pub sent: bool,
+    pub message: &'static str,
+}
+
+#[derive(Default)]
+struct AttemptProgress {
+    sent: AtomicBool,
+    status: AtomicU16,
+}
+
+/// A keyed attempt's deadline covers connecting, sending and reading. Track
+/// progress at the socket so a failed connection and a partial write have
+/// different results.
+pub(crate) async fn request_attempt(
+    cfg: &ClientConfig,
+    attempt_timeout: Duration,
+    req: OutgoingRequest<'_>,
+) -> Result<RawResponse, AttemptFailure> {
+    let progress = AttemptProgress::default();
+    let response = tokio::time::timeout(
+        attempt_timeout,
+        request_inner(cfg, None, req, Some(&progress)),
+    )
+    .await;
+    let message = match response {
+        Ok(Ok(raw)) => return Ok(raw),
+        Ok(Err(ClientError::Unavailable(_))) => "daemon connection unavailable",
+        Ok(Err(ClientError::InvalidRequest(_))) => "HTTP request could not be built",
+        Ok(Err(_)) => "HTTP exchange failed",
+        Err(_) => "attempt timed out",
+    };
+
+    // A recognised terminal status remains decisive when its body is absent
+    // or incomplete. In particular, proxies may send a bare 413.
+    if let Ok(status) = StatusCode::from_u16(progress.status.load(Ordering::Relaxed)) {
+        if status.is_client_error() || status == StatusCode::INSUFFICIENT_STORAGE {
+            return Ok(RawResponse {
+                status,
+                body: Bytes::new(),
+            });
+        }
+    }
+    Err(AttemptFailure {
+        sent: progress.sent.load(Ordering::Relaxed),
+        message,
+    })
+}
+
+async fn request_inner(
+    cfg: &ClientConfig,
+    request_timeout: Option<Duration>,
+    req: OutgoingRequest<'_>,
+    progress: Option<&AttemptProgress>,
+) -> Result<RawResponse, ClientError> {
     // Reject permanently invalid local headers before connect/spawn so a
     // malformed request is never mistaken for an outage (and never spooled).
     validate_outgoing(&req)?;
@@ -75,7 +139,7 @@ pub(crate) async fn request(
             )
             .await?;
             // UDS authenticates by filesystem permissions; no bearer token.
-            send_http(stream, req, None, request_timeout).await
+            send_http(stream, req, None, request_timeout, progress).await
         }
         Transport::Tcp => {
             let stream = ensure_connected_tcp(
@@ -95,7 +159,7 @@ pub(crate) async fn request(
             let token = std::fs::read_to_string(token_path_for(&cfg.port_path))
                 .ok()
                 .map(|s| s.trim().to_string());
-            send_http(stream, req, token.as_deref(), request_timeout).await
+            send_http(stream, req, token.as_deref(), request_timeout, progress).await
         }
     }
 }
@@ -136,21 +200,24 @@ async fn send_http<S>(
     stream: S,
     req: OutgoingRequest<'_>,
     auth_token: Option<&str>,
-    request_timeout: Duration,
+    request_timeout: Option<Duration>,
+    progress: Option<&AttemptProgress>,
 ) -> Result<RawResponse, ClientError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    S: AsyncRead + AsyncWrite + Send + Unpin,
 {
     let (method, path) = (req.method, req.path);
-    // Dropping the exchange on timeout drops its connection guard, which aborts
-    // the connection task and closes the socket.
-    tokio::time::timeout(request_timeout, exchange(stream, req, auth_token))
-        .await
-        .unwrap_or_else(|_| {
-            Err(ClientError::Http(format!(
-                "{method} {path} timed out after {request_timeout:?} waiting for the daemon"
-            )))
-        })
+    let exchange = exchange(stream, req, auth_token, progress);
+    match request_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ClientError::Http(format!(
+                    "{method} {path} timed out after {timeout:?} waiting for the daemon"
+                )))
+            }),
+        None => exchange.await,
+    }
 }
 
 /// The unbounded HTTP/1 exchange behind [`send_http`].
@@ -158,11 +225,12 @@ async fn exchange<S>(
     stream: S,
     req: OutgoingRequest<'_>,
     auth_token: Option<&str>,
+    progress: Option<&AttemptProgress>,
 ) -> Result<RawResponse, ClientError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    S: AsyncRead + AsyncWrite + Send + Unpin,
 {
-    let io = TokioIo::new(stream);
+    let io = TokioIo::new(TrackedIo { stream, progress });
     let OutgoingRequest {
         method,
         path,
@@ -173,12 +241,6 @@ where
     let (mut sender, conn) = http1::handshake::<_, String>(io)
         .await
         .map_err(|e| ClientError::Http(format!("handshake failed: {e}")))?;
-
-    // Drive the connection in the background for the lifetime of this request.
-    // The guard aborts it on every exit path, including a timeout or an error.
-    let _conn_task = AbortOnDrop(tokio::spawn(async move {
-        let _ = conn.await;
-    }));
 
     let mut builder = Request::builder()
         .method(method)
@@ -197,27 +259,89 @@ where
         .body(body)
         .map_err(|e| ClientError::InvalidRequest(format!("building request: {e}")))?;
 
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| ClientError::Http(format!("send_request: {e}")))?;
-    let status = resp.status();
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| ClientError::Http(format!("reading body: {e}")))?
-        .to_bytes();
-
-    Ok(RawResponse { status, body })
+    let response = async move {
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| ClientError::Http(format!("send_request: {e}")))?;
+        let status = resp.status();
+        if let Some(progress) = progress {
+            progress.status.store(status.as_u16(), Ordering::Relaxed);
+        }
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| ClientError::Http(format!("reading body: {e}")))?
+            .to_bytes();
+        Ok(RawResponse { status, body })
+    };
+    tokio::pin!(response);
+    // Drive both futures in this task. Cancellation then drops the connection
+    // before a keyed attempt reads its progress. The connection may finish
+    // while the response body still has buffered bytes.
+    tokio::select! {
+        biased;
+        result = &mut response => result,
+        _ = conn => response.await,
+    }
 }
 
-/// Aborts the wrapped task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct TrackedIo<'a, S> {
+    stream: S,
+    progress: Option<&'a AttemptProgress>,
+}
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+impl<S> TrackedIo<'_, S> {
+    fn track(&self, result: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
+            if let Some(progress) = self.progress {
+                progress.sent.store(true, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TrackedIo<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedIo<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.track(result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.track(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -484,6 +608,37 @@ fn is_absent(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn send_boundary_counts_partial_vectored_write_but_not_failed_or_empty_writes() {
+        use tokio::io::AsyncWriteExt;
+
+        let before = AttemptProgress::default();
+        let (stream, peer) = tokio::io::duplex(1);
+        let mut tracked = TrackedIo {
+            stream,
+            progress: Some(&before),
+        };
+        assert_eq!(tracked.write(b"").await.unwrap(), 0);
+        drop(peer);
+        assert!(tracked.write(b"request").await.is_err());
+        assert!(!before.sent.load(Ordering::Relaxed));
+
+        let after = AttemptProgress::default();
+        let (stream, peer) = tokio::io::duplex(1);
+        let mut tracked = TrackedIo {
+            stream,
+            progress: Some(&after),
+        };
+        let bufs = [
+            io::IoSlice::new(b"POST "),
+            io::IoSlice::new(b"/v1/generic-events"),
+        ];
+        assert_eq!(tracked.write_vectored(&bufs).await.unwrap(), 1);
+        drop(peer);
+        assert!(tracked.write(b"remainder").await.is_err());
+        assert!(after.sent.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn remaining_budget_is_none_once_deadline_passes() {

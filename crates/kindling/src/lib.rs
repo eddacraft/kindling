@@ -231,7 +231,7 @@ pub(crate) fn build_client(explicit_db: Option<&str>) -> Result<kindling_client:
     Ok(kindling_client::Client::with_config(config))
 }
 
-/// A small single-threaded Tokio runtime for the async client/serve paths.
+/// A small single-threaded Tokio runtime for async client calls.
 pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -161,7 +161,7 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 
 - HTTP/1 over UDS (TCP loopback fallback on Windows, with the ephemeral port published to a port file and a per-daemon bearer token required on every route except `/v1/health`).
 - Per-project routing via the `X-Kindling-Project` header; one service instance cached per project. The header is routing only, never authorization.
-- Per-project concurrency (PERF-002): one read-write connection per project serializes every write (WAL single writer); endpoints that only read (`retrieve`, `observations/list`, `capsules/open`, `context/*`) run on a small pool of read-only connections (at most 4 per project, opened lazily after the writer has created and migrated the database), each inside one read transaction so a request sees a single consistent snapshot. A slow search therefore never blocks capture, and a read sees every write committed before it started. All database work runs on tokio's blocking pool, never on the async runtime thread (`kindling serve` uses a current-thread runtime), and a request stays counted as in flight until its database work finishes.
+- Per-project concurrency (PERF-002): one read-write connection per project serializes every write (WAL single writer); endpoints that only read (`retrieve`, `observations/list`, `capsules/open`, `context/*`) run on a small pool of read-only connections (at most 4 per project, opened lazily after the writer has created and migrated the database), each inside one read transaction so a request sees a single consistent snapshot. A slow search therefore never blocks capture, and a read sees every write committed before it started. Database work runs on Tokio's blocking pool. The standalone `kindling serve` runtime uses two to four async workers, and a request stays counted as in flight until its database work finishes.
 - Single-owner OS file lock (`kindling.lock`, released by the OS if the daemon dies) with the PID in `kindling.pid` for display, socket mode `0600`, idle shutdown (default 30 minutes), cancellation-safe activity tracking.
 - Closes abandoned Claude Code hook `session` capsules (idle for more than 24 hours) in the background after it first opens a project, then hourly, without counting that work as activity. Editor, SDK and CLI capsules are never closed this way (see [Capsule Lifecycle](#capsule-lifecycle)).
 - Formats injection-context markdown (`inject.rs`) byte-for-byte compatible with the original Node hooks.
@@ -188,6 +188,17 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 | POST   | `/v1/context/pre-compact`     | pre-compact context                                 |
 
 `POST /v1/context/session-start` takes an optional body `{ maxResults?, scopeIds?, source? }` and returns `{ "additionalContext": string | null }`. `source` is the Claude Code SessionStart `source`. Exactly `"compact"` or `"resume"` appends `## Session Summary` and the latest summary in scope (clamped to 500 UTF-16 units) to the session-start block, which lists each pin once. Any other value, including unknown ones, `null`, a different case or no `source`, returns the session-start block unchanged. `POST /v1/context/pre-compact` (`{ scopeIds? }`) returns the pins and the latest summary for other callers.
+
+#### Keyed generic events
+
+`POST /v1/generic-events` appends a keyed event and returns 201 on insert or
+200 with the original receipt on replay. `POST /v1/generic-events/lookup`
+returns `found`, `redacted` or `notFound` with HTTP 200. Both routes require
+`X-Kindling-Project`. The daemon holds the project write lock and the keyed
+permit through a blocking keyed append, including work that finishes after a
+client deadline. Capability discovery is currently enabled only by the
+server's non-default `test-advertise` feature. See the
+[wire contract](../plans/specs/2026-11-18-generic-event-keyed-append-design.md#envelope-and-endpoints).
 
 ### `kindling-client`
 

@@ -14,13 +14,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use kindling_service::{KindlingService, ServiceError};
+use kindling_service::{KeyedError, KindlingService, ServiceError};
 use kindling_store::{project_db_path, project_id, StoreError, StoreOptions};
 
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+
 use crate::error::ApiError;
+use crate::generic_events::KeyedMetrics;
 
 /// Most read-only connections kept per project. Reads beyond this wait for a
 /// free connection (on the blocking pool, not an async thread). Bounded so a
@@ -39,19 +42,16 @@ const DEFAULT_ABANDONED_HOURS: u64 = 24;
 /// converges over later passes, so one pass stays short.
 const RECOVERY_PASS_LIMIT: u32 = 500;
 
-/// Pause between capsules in a recovery pass, after the writer lock is
-/// released. `std::sync::Mutex` is not fair, and yielding does not hand a
-/// futex mutex to a waiter: the sweep could take the lock straight back and
-/// keep a capture waiting. A short sleep lets a waiting capture in. It adds
-/// at most about 0.5 s to a full 500-capsule pass, which runs in the
-/// background.
-const RECOVERY_CAPSULE_PAUSE: Duration = Duration::from_millis(1);
-
 /// Per-project handles: the single writer and the read-only pool.
 struct Project {
     /// The only read-write connection. `rusqlite::Connection` is
     /// `Send + !Sync`, so it lives behind a mutex, which also serialises writes.
     writer: Arc<Mutex<KindlingService>>,
+    /// FIFO admission keeps waiters off the blocking pool. Kept separate
+    /// from the service mutex to preserve the existing service_for API.
+    admission: Arc<AsyncMutex<()>>,
+    /// At most one keyed request may queue for the writer or use it.
+    keyed_permit: Arc<Semaphore>,
     readers: ReaderPool,
     /// The background recovery pass started when the project was opened, so
     /// tests can wait for it. `None` once taken, or when it ran on a plain
@@ -60,9 +60,14 @@ struct Project {
     first_pass: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-/// One [`Project`] per project, keyed by the project-id hash. The registry
-/// mutex only guards the map (and the one-time open), never per-request DB
-/// work.
+impl Project {
+    fn lock_writer(&self) -> MutexGuard<'_, KindlingService> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One open `Project` per project id. The registry mutex guards the map only;
+/// a separate lock serializes lazy opens off the async runtime.
 type Registry = Arc<Mutex<HashMap<String, Arc<Project>>>>;
 
 #[cfg(test)]
@@ -76,6 +81,8 @@ type RecoveryHook = Arc<dyn Fn() + Send + Sync>;
 pub struct AppState {
     kindling_home: PathBuf,
     services: Registry,
+    project_open: Arc<Mutex<()>>,
+    pub(crate) keyed_metrics: Arc<KeyedMetrics>,
     activity: Arc<Activity>,
     /// Idle time after which an open `session` capsule is closed as abandoned.
     abandoned_after: Duration,
@@ -90,6 +97,12 @@ pub struct AppState {
     /// writer lock.
     #[cfg(test)]
     recovery_hook: Option<RecoveryHook>,
+}
+
+#[derive(Debug)]
+pub(crate) enum KeyedTaskError {
+    OpenProject,
+    WorkerFailed,
 }
 
 impl AppState {
@@ -107,6 +120,8 @@ impl AppState {
         Self {
             kindling_home,
             services: Arc::new(Mutex::new(HashMap::new())),
+            project_open: Arc::new(Mutex::new(())),
+            keyed_metrics: Arc::new(KeyedMetrics::default()),
             activity: Arc::new(Activity::new()),
             abandoned_after,
             recovery_cancelled: Arc::new(AtomicBool::new(false)),
@@ -195,38 +210,51 @@ impl AppState {
         Ok(Arc::clone(&self.project_for(project_root)?.writer))
     }
 
-    /// Resolve (and lazily open) the project. The writer is opened first, so a
-    /// fresh database is created and migrated before any read-only connection
-    /// is attempted (a read-only open of an uninitialised file fails).
+    fn opened_project(&self, key: &str) -> Option<Arc<Project>> {
+        self.services
+            .lock()
+            .expect("registry mutex poisoned")
+            .get(key)
+            .cloned()
+    }
+
+    async fn project_for_request(&self, project_root: String) -> Result<Arc<Project>, ApiError> {
+        if let Some(project) = self.opened_project(&project_id(&project_root)) {
+            return Ok(project);
+        }
+        let state = self.clone();
+        run_blocking(self, move || state.project_for(&project_root)).await
+    }
+
+    /// Open and migrate the writer before any read-only connection opens.
     fn project_for(&self, project_root: &str) -> Result<Arc<Project>, ApiError> {
         let key = project_id(project_root);
-
-        // Fast path: already open.
-        {
-            let map = self.services.lock().expect("registry mutex poisoned");
-            if let Some(project) = map.get(&key) {
-                return Ok(Arc::clone(project));
-            }
+        if let Some(project) = self.opened_project(&key) {
+            return Ok(project);
         }
 
-        // Open outside the registry lock would risk a double-open race; instead
-        // open under the lock. DB open is fast and rare (once per project).
-        let project = {
-            let mut map = self.services.lock().expect("registry mutex poisoned");
-            if let Some(project) = map.get(&key) {
-                return Ok(Arc::clone(project));
-            }
-            let db_path = project_db_path(&self.kindling_home, project_root);
-            let writer = KindlingService::open(&db_path)
-                .map_err(|e| ApiError::Internal(format!("opening project db: {e}")))?;
-            let project = Arc::new(Project {
-                writer: Arc::new(Mutex::new(writer)),
-                readers: ReaderPool::new(db_path, MAX_READERS_PER_PROJECT),
-                first_pass: Mutex::new(None),
-            });
-            map.insert(key, Arc::clone(&project));
-            project
-        };
+        let opening = self
+            .project_open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(project) = self.opened_project(&key) {
+            return Ok(project);
+        }
+        let db_path = project_db_path(&self.kindling_home, project_root);
+        let writer = KindlingService::open(&db_path)
+            .map_err(|e| ApiError::Internal(format!("opening project db: {e}")))?;
+        let project = Arc::new(Project {
+            writer: Arc::new(Mutex::new(writer)),
+            admission: Arc::new(AsyncMutex::new(())),
+            keyed_permit: Arc::new(Semaphore::new(1)),
+            readers: ReaderPool::new(db_path, MAX_READERS_PER_PROJECT),
+            first_pass: Mutex::new(None),
+        });
+        self.services
+            .lock()
+            .expect("registry mutex poisoned")
+            .insert(key, Arc::clone(&project));
+        drop(opening);
 
         // First open: close capsules abandoned while no daemon had this project
         // open, in the background, after the registry lock is released. The
@@ -291,10 +319,9 @@ impl AppState {
     /// Close this project's abandoned hook `session` capsules: at most
     /// [`RECOVERY_PASS_LIMIT`], oldest first. Candidates are listed on a
     /// pooled reader; the writer lock is then taken once per capsule, never
-    /// across the pass, and the pass pauses for [`RECOVERY_CAPSULE_PAUSE`]
-    /// after releasing it so a waiting capture gets the lock. The pass stops
-    /// before the next capsule once recovery is cancelled. Errors are logged,
-    /// never raised.
+    /// across the pass. Waiting captures are admitted in FIFO order. The
+    /// pass stops before the next capsule once recovery is cancelled. Errors
+    /// are logged, never raised.
     fn recover_abandoned(&self, project: &Project) {
         if self.recovery_cancelled() {
             return;
@@ -306,12 +333,14 @@ impl AppState {
         // write transaction.
         let candidates = match project.readers.acquire() {
             Ok(reader) => reader.abandoned_session_capsules_at(now, idle_ms, RECOVERY_PASS_LIMIT),
-            Err(_) => match project.writer.lock() {
-                Ok(writer) => {
-                    writer.abandoned_session_capsules_at(now, idle_ms, RECOVERY_PASS_LIMIT)
-                }
-                Err(_) => return,
-            },
+            Err(_) => {
+                let _admission = project.admission.blocking_lock();
+                project.lock_writer().abandoned_session_capsules_at(
+                    now,
+                    idle_ms,
+                    RECOVERY_PASS_LIMIT,
+                )
+            }
         };
         let candidates = match candidates {
             Ok(candidates) => candidates,
@@ -328,15 +357,17 @@ impl AppState {
             if self.recovery_cancelled() {
                 return;
             }
-            {
-                let Ok(writer) = project.writer.lock() else {
-                    return;
-                };
-                if let Err(err) = writer.recover_abandoned_capsule_at(&capsule_id, now, idle_ms) {
-                    eprintln!("[kindling] could not close abandoned capsule {capsule_id}: {err}");
-                }
+            let _admission = project.admission.blocking_lock();
+            if self.recovery_cancelled() {
+                return;
             }
-            std::thread::sleep(RECOVERY_CAPSULE_PAUSE);
+            if let Err(err) =
+                project
+                    .lock_writer()
+                    .recover_abandoned_capsule_at(&capsule_id, now, idle_ms)
+            {
+                eprintln!("[kindling] could not close abandoned capsule {capsule_id}: {err}");
+            }
         }
     }
 
@@ -347,13 +378,44 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&KindlingService) -> Result<T, ServiceError> + Send + 'static,
     {
-        let state = self.clone();
+        let project = self.project_for_request(project_root).await?;
+        let admission = Arc::clone(&project.admission).lock_owned().await;
         run_blocking(self, move || {
-            let project = state.project_for(&project_root)?;
-            let writer = project.writer.lock().expect("service mutex poisoned");
-            Ok(op(&writer)?)
+            let _admission = admission;
+            Ok(op(&project.lock_writer())?)
         })
         .await
+    }
+
+    /// Run one keyed operation with the writer admission and keyed permit
+    /// held until the blocking task finishes, even after client cancellation.
+    pub(crate) async fn keyed<T, F>(
+        &self,
+        project_root: String,
+        op: F,
+    ) -> Result<Result<T, KeyedError>, KeyedTaskError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut KindlingService) -> Result<T, KeyedError> + Send + 'static,
+    {
+        let project = self
+            .project_for_request(project_root)
+            .await
+            .map_err(|_| KeyedTaskError::OpenProject)?;
+        let permit = Arc::clone(&project.keyed_permit)
+            .acquire_owned()
+            .await
+            .expect("project keyed semaphore is never closed");
+        let admission = Arc::clone(&project.admission).lock_owned().await;
+        let in_flight = RequestGuard::new(Arc::clone(&self.activity));
+        tokio::task::spawn_blocking(move || {
+            let _in_flight = in_flight;
+            let _permit = permit;
+            let _admission = admission;
+            op(&mut project.lock_writer())
+        })
+        .await
+        .map_err(|_| KeyedTaskError::WorkerFailed)
     }
 
     /// Run a read-only `op` on a pooled read-only connection, inside one read
@@ -373,7 +435,7 @@ impl AppState {
             let result = match project.readers.acquire() {
                 Ok(reader) => state.read_in_snapshot(&reader, op),
                 Err(_) => {
-                    let writer = project.writer.lock().expect("service mutex poisoned");
+                    let writer = project.lock_writer();
                     state.read_in_snapshot(&writer, op)
                 }
             };
@@ -425,7 +487,7 @@ fn abandoned_after_from(value: Option<&std::ffi::OsStr>) -> (Duration, Option<St
 }
 
 /// Wall-clock time in epoch milliseconds.
-fn wall_clock_ms() -> i64 {
+pub(crate) fn wall_clock_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -759,6 +821,190 @@ mod tests {
             activity.is_idle_for(Duration::from_millis(0)),
             "cancelling the request future must still call leave"
         );
+    }
+
+    #[test]
+    fn cancelled_keyed_writer_retains_its_permit_and_fair_admission() {
+        use std::future::{poll_fn, Future};
+        use std::pin::Pin;
+        use std::sync::mpsc;
+        use std::task::Poll;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+        use tower::ServiceExt;
+
+        const PROJECT: &str = "/test/keyed-fair-admission";
+        const WAIT: Duration = Duration::from_secs(3);
+        const RELEASE: Duration = Duration::from_secs(5);
+
+        async fn confirm_pending(future: &mut Pin<Box<impl Future>>) {
+            poll_fn(|cx| {
+                assert!(future.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await
+        }
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let home = tempfile::tempdir().unwrap();
+            let state = AppState::new(home.path().to_path_buf());
+            state.service_for(PROJECT).unwrap();
+            state.first_pass_finished(PROJECT).await;
+            let app = crate::build_router(state.clone(), None);
+
+            let (entered, active) = oneshot::channel();
+            let (release_first, paused_first) = mpsc::channel();
+            let shared = state.clone();
+            let cancelled = tokio::spawn(async move {
+                shared
+                    .keyed(PROJECT.to_string(), move |writer| {
+                        entered.send(()).unwrap();
+                        paused_first.recv_timeout(RELEASE).unwrap();
+                        let event = kindling_types::GenericEvent {
+                            envelope_version: 1,
+                            schema_name: "example.audit".into(),
+                            schema_version: 1,
+                            key: "retained-after-timeout".into(),
+                            scope_ids: Default::default(),
+                            payload: vec![1],
+                        };
+                        writer.append_generic_event(&project_id(PROJECT), &event, wall_clock_ms())
+                    })
+                    .await
+            });
+            timeout(WAIT, active).await.unwrap().unwrap();
+            cancelled.abort();
+            assert!(cancelled.await.unwrap_err().is_cancelled());
+            assert_eq!(state.activity().in_flight(), 1);
+
+            let (second_entered, second_active) = oneshot::channel();
+            let (release_second, paused_second) = mpsc::channel();
+            let shared = state.clone();
+            let mut second = Box::pin(async move {
+                shared
+                    .keyed(PROJECT.to_string(), move |_| {
+                        second_entered.send(()).unwrap();
+                        paused_second.recv_timeout(RELEASE).unwrap();
+                        Ok(())
+                    })
+                    .await
+            });
+            confirm_pending(&mut second).await;
+            let shared = state.clone();
+            let mut third =
+                Box::pin(async move { shared.keyed(PROJECT.to_string(), |_| Ok(())).await });
+            confirm_pending(&mut third).await;
+
+            // Poll enough ordinary HTTP appends to exceed the async worker
+            // count before releasing the active keyed operation. Health
+            // must still respond while those writers queue.
+            let mut ordinary = Vec::new();
+            for i in 0..6 {
+                let request = Request::post("/v1/observations")
+                    .header(crate::PROJECT_HEADER, PROJECT)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "kind": "message",
+                            "content": format!("ordinary capture {i}"),
+                            "scopeIds": {},
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                let mut append = Box::pin(app.clone().oneshot(request));
+                confirm_pending(&mut append).await;
+                ordinary.push(append);
+            }
+            let health = Request::get("/v1/health").body(Body::empty()).unwrap();
+            assert_eq!(
+                timeout(WAIT, app.clone().oneshot(health))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+                StatusCode::OK,
+            );
+
+            let second = tokio::spawn(second);
+            let third = tokio::spawn(third);
+            release_first.send(()).unwrap();
+            // The second keyed socket might still be open and ready before
+            // the ordinary ones. It must not take their FIFO writer slots.
+            for pending in ordinary {
+                assert_eq!(
+                    timeout(WAIT, pending)
+                        .await
+                        .expect("ordinary writer was starved")
+                        .unwrap()
+                        .status(),
+                    StatusCode::CREATED,
+                );
+            }
+            timeout(WAIT, second_active).await.unwrap().unwrap();
+            release_second.send(()).unwrap();
+            timeout(WAIT, second)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            timeout(WAIT, third)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            let retained = state
+                .keyed(PROJECT.to_string(), |writer| {
+                    writer.lookup_generic_event("example.audit", "retained-after-timeout")
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                retained,
+                kindling_types::GenericEventLookup::Found { .. }
+            ));
+        });
+    }
+
+    #[tokio::test]
+    async fn keyed_worker_panic_does_not_disable_the_project_writer() {
+        const PROJECT: &str = "/test/keyed-poison";
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf());
+        let aborted = state
+            .keyed::<(), _>(PROJECT.to_string(), |_| {
+                panic!("test-only keyed worker panic");
+            })
+            .await;
+        assert!(matches!(aborted, Err(KeyedTaskError::WorkerFailed)));
+        assert!(state.service_for(PROJECT).unwrap().is_poisoned());
+
+        let request = axum::http::Request::post("/v1/observations")
+            .header(crate::PROJECT_HEADER, PROJECT)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"kind":"message","content":"still working","scopeIds":{}}"#,
+            ))
+            .unwrap();
+        use tower::ServiceExt;
+        let response = crate::build_router(state, None)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::CREATED);
     }
 
     #[test]

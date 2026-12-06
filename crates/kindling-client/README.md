@@ -51,6 +51,19 @@ async fn main() -> Result<(), kindling_client::ClientError> {
 }
 ```
 
+## Keyed generic events
+
+`Client::append_generic_event` and `Client::lookup_generic_event` use
+`GenericEventOptions` to set a deadline per attempt (three seconds by
+default). An ambiguous append triggers one resend of the same envelope and
+key. If the resend cannot confirm a receipt or conflict, the caller receives
+`AppendEventError::Indeterminate` and can retry with the same key. Lookup makes
+one attempt. Keyed appends never use the observation spool.
+
+`Client::generic_event_support` reads the daemon's advertised limits. For
+KINTEG-015c, the server advertises the capability in builds with
+`test-advertise`. Regular builds will advertise it when the full contract ships.
+
 ## Timeouts
 
 Each call is bounded. `ClientConfig::connect_timeout` (default 1 s) covers reaching or auto-spawning the daemon. The request timeout (default 30 s) covers the exchange after that. A daemon that accepts the connection but never answers makes the call fail with `ClientError::Http` instead of hanging, and `SpooledClient` spools the observation. On a latency-sensitive path, set a tighter budget:
