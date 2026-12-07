@@ -1,11 +1,17 @@
 use std::error::Error;
 
+use kindling_bench::cli::utf8_arg;
 use kindling_bench::profile::Profile;
 use kindling_bench::workloads::{self, MeasurementMode};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut args = std::env::args().skip(1);
+    // Every argument here is text, so check them all before parsing any.
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| utf8_arg(&arg).map(String::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut args = args.into_iter();
     let mut profile_name: Option<String> = None;
     let mut profile_json: Option<String> = None;
     let mut pretty = false;

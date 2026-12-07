@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kindling_bench::cli::utf8_arg;
 use kindling_bench::statistics::LatencySummary;
 use kindling_client::{Client, ClientConfig, Spawner, Transport, EXPECTED_SCHEMA_VERSION};
 use kindling_service::KindlingService;
@@ -67,16 +68,18 @@ impl Args {
             interval_ms: 20,
             home_dir: None,
         };
-        let mut it = std::env::args().skip(1);
+        // Path values stay OS strings; flags and numbers must be text.
+        let mut it = std::env::args_os().skip(1);
         while let Some(flag) = it.next() {
+            let flag = utf8_arg(&flag)?.to_owned();
             let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
                 "--kindling-bin" => args.kindling_bin = PathBuf::from(value()?),
-                "--rows" => args.rows = value()?.parse()?,
-                "--common-percent" => args.common_percent = value()?.parse()?,
-                "--readers" => args.readers = value()?.parse()?,
-                "--phase-secs" => args.phase_secs = value()?.parse()?,
-                "--interval-ms" => args.interval_ms = value()?.parse()?,
+                "--rows" => args.rows = utf8_arg(&value()?)?.parse()?,
+                "--common-percent" => args.common_percent = utf8_arg(&value()?)?.parse()?,
+                "--readers" => args.readers = utf8_arg(&value()?)?.parse()?,
+                "--phase-secs" => args.phase_secs = utf8_arg(&value()?)?.parse()?,
+                "--interval-ms" => args.interval_ms = utf8_arg(&value()?)?.parse()?,
                 "--home-dir" => args.home_dir = Some(PathBuf::from(value()?)),
                 "-h" | "--help" => {
                     println!(
