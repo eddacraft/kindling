@@ -96,8 +96,8 @@ pub struct AppState {
     generic_events: GenericEventServerSettings,
     activity: Arc<Activity>,
     /// The id this daemon puts in every response's instance header
-    /// (KINTEG-016).
-    instance_id: Arc<str>,
+    /// (KINTEG-016); `None` if the OS RNG could not mint one.
+    instance_id: Option<Arc<str>>,
     /// Idle time after which an open `session` capsule is closed as abandoned.
     abandoned_after: Duration,
     /// Set when [`crate::serve`] returns. Recovery passes check it between
@@ -168,7 +168,7 @@ impl AppState {
             keyed_metrics: Arc::new(KeyedMetrics::default()),
             generic_events: GenericEventServerSettings::default(),
             activity: Arc::new(Activity::new()),
-            instance_id: Arc::from(crate::mint_instance_id()),
+            instance_id: crate::mint_instance_id().map(Arc::from),
             abandoned_after,
             recovery_cancelled: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -186,17 +186,24 @@ impl AppState {
         self
     }
 
-    /// Name this state's daemon (KINTEG-016). Serve sets a fresh id once it
-    /// holds the PID lock. [`AppState::new`] mints a default, so a router built
-    /// without serve still labels its responses.
-    pub(crate) fn with_instance_id(mut self, instance_id: impl Into<Arc<str>>) -> Self {
-        self.instance_id = instance_id.into();
+    /// Name this state's daemon (KINTEG-016), or leave it unnamed with
+    /// `None`. Serve sets a fresh id once it holds the PID lock.
+    /// [`AppState::new`] mints a default, so a router built without serve
+    /// still labels its responses.
+    pub(crate) fn set_instance_id(mut self, instance_id: Option<Arc<str>>) -> Self {
+        self.instance_id = instance_id;
         self
     }
 
-    /// The id the daemon puts in every response's instance header.
-    pub(crate) fn instance_id(&self) -> &Arc<str> {
-        &self.instance_id
+    /// [`set_instance_id`](Self::set_instance_id) with a fixed id, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_instance_id(self, instance_id: &str) -> Self {
+        self.set_instance_id(Some(Arc::from(instance_id)))
+    }
+
+    /// The id the daemon puts in every response's instance header, if any.
+    pub(crate) fn instance_id(&self) -> Option<&str> {
+        self.instance_id.as_deref()
     }
 
     /// The quota the daemon advertises and enforces.

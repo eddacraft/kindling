@@ -33,7 +33,7 @@ pub fn run(args: ServeArgs) -> CliResult {
     // Name the daemon on stderr once it is ready and again when it exits
     // (KINTEG-016), so a response's `X-Kindling-Instance` can be matched to
     // this process. A daemon that never becomes ready (it lost the lock race)
-    // has no instance and writes neither line.
+    // writes neither line; one whose OS RNG failed has no id and says so.
     let transport = match config.transport {
         Transport::Tcp => "tcp",
         #[cfg(unix)]
@@ -43,20 +43,16 @@ pub fn run(args: ServeArgs) -> CliResult {
     let runtime = serve_runtime()?;
     let (control, handle) = serve_control();
     let reporter = runtime.spawn(async move {
-        if handle.ready().await {
-            if let Some(instance) = handle.instance_id() {
-                eprintln!(
-                    "kindling: daemon ready instance={instance} pid={pid} transport={transport}"
-                );
-            }
+        let ready = handle.ready().await;
+        let instance = handle.instance_id().unwrap_or_else(|| "none".to_string());
+        if ready {
+            eprintln!("kindling: daemon ready instance={instance} pid={pid} transport={transport}");
         }
-        handle
+        ready.then_some(instance)
     });
     let result = runtime.block_on(serve_with_options(config, ServeOptions::default(), control));
-    if let Ok(handle) = runtime.block_on(reporter) {
-        if let Some(instance) = handle.instance_id() {
-            eprintln!("kindling: daemon exit instance={instance} pid={pid} transport={transport}");
-        }
+    if let Ok(Some(instance)) = runtime.block_on(reporter) {
+        eprintln!("kindling: daemon exit instance={instance} pid={pid} transport={transport}");
     }
     result?;
     Ok(())

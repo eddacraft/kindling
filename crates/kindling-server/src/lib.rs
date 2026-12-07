@@ -149,30 +149,21 @@ fn generate_tcp_secret() -> String {
     hex
 }
 
-/// A fresh daemon instance id (KINTEG-016): normally 16 bytes from the OS RNG
-/// as 32 lowercase hex characters. It is independent of the TCP bearer secret,
-/// which health and 401 responses would otherwise expose. If the RNG fails, a
-/// process-unique mix keeps serve running instead of adding a panic path: the
-/// id only has to differ between serve calls, and carries no order.
-pub(crate) fn mint_instance_id() -> String {
+/// A fresh daemon instance id (KINTEG-016): 16 bytes from the OS RNG as 32
+/// lowercase hex characters, independent of the TCP bearer secret, the pid
+/// and the time. `None` if the RNG fails: the daemon then serves without an
+/// id and its responses carry no instance header, which clients read as an
+/// unknown identity. Serving on matters more than the signal, and an id
+/// derived from anything else could repeat across daemons.
+pub(crate) fn mint_instance_id() -> Option<String> {
     let mut bytes = [0u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
-        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos() as u64)
-            .unwrap_or(0);
-        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pid = u64::from(std::process::id()).rotate_left(32);
-        bytes[..8].copy_from_slice(&(nanos ^ pid).to_le_bytes());
-        bytes[8..].copy_from_slice(&call.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
-    }
+    getrandom::fill(&mut bytes).ok()?;
     let mut hex = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(hex, "{b:02x}");
     }
-    hex
+    Some(hex)
 }
 
 /// Constant-time byte comparison so a bearer-token check does not leak the
@@ -212,7 +203,9 @@ fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
 pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
     let activity = Arc::clone(state.activity());
     // A minted id is always hex, so this only fails for a hand-set test value.
-    let instance = axum::http::HeaderValue::from_str(state.instance_id()).ok();
+    let instance = state
+        .instance_id()
+        .and_then(|id| axum::http::HeaderValue::from_str(id).ok());
     Router::new()
         .route("/v1/health", axum::routing::get(handlers::health))
         .merge(generic_events::routes())
@@ -349,9 +342,11 @@ async fn serve_with_state(
     let _pid_guard = acquire_pid_lock(&config.pid_path)?;
     // One id per serve call, minted once this call owns the lock, so a daemon
     // that loses the lock race never has one (KINTEG-016).
-    let instance: Arc<str> = Arc::from(mint_instance_id());
-    let state = state.with_instance_id(Arc::clone(&instance));
-    control.assign_instance(instance);
+    let instance: Option<Arc<str>> = mint_instance_id().map(Arc::from);
+    let state = state.set_instance_id(instance.clone());
+    if let Some(instance) = instance {
+        control.assign_instance(instance);
+    }
 
     // The loopback-TCP transport has no per-user boundary (any local process can
     // connect to 127.0.0.1:<port>), so it requires a per-daemon bearer secret;
@@ -1186,6 +1181,29 @@ mod instance_header_tests {
             send(&router, request("GET", "/v1/health", None, String::new())).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(instance.as_deref(), Some(ID));
+    }
+
+    /// A daemon without an id (its OS RNG failed) sends no header at all,
+    /// rather than an empty or derived one.
+    #[tokio::test]
+    async fn a_daemon_without_an_id_sends_no_instance_header() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf()).set_instance_id(None);
+        let router = build_router(state, None);
+        let (status, instance) =
+            send(&router, request("GET", "/v1/health", None, String::new())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(instance, None);
+    }
+
+    #[test]
+    fn a_minted_id_is_32_lowercase_hex_characters_and_never_repeats() {
+        let first = mint_instance_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_ne!(first, mint_instance_id().unwrap());
     }
 
     /// Larger than the generic-event body limit.
