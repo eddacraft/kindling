@@ -53,6 +53,7 @@ same PR.
 | `schema/schema.sql` or `schema/version.json` | `scripts/sync-vendored-schema.sh`, then the binding steps above (the thin client copies the schema too) | `vendored-schema`, `ts-generated-copy` |
 | Any Rust code                                | `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`                        | `fmt`, `clippy`                        |
 | TS or Markdown                               | `pnpm run format` (oxfmt) and `pnpm run lint` (oxlint)                                                  | `ci.yml / check`                       |
+| `schema/fixtures/generic-event-*-v1.json`    | Nothing: these are frozen `generic-event@1` contracts. Changing one needs `@2` (see invariant 5)        | `test`                                 |
 
 The `windows-tcp` job runs on a native Windows runner. It runs the loopback-TCP
 transport, the demo recipe quoting, the daemon ownership lock (`LockFileEx`) and
@@ -71,6 +72,7 @@ Each crate keeps its unit tests inline and its integration tests in
 | `kindling-store/tests/golden_file.rs`                                           | Fresh-database DDL matches the schema contract.                                     |
 | `kindling-provider/tests/ts_parity.rs`                                          | Ranking matches frozen golden fixtures from the retired TS provider.                |
 | `kindling-service/tests/filter_node_fixtures.rs`                                | Secret masking and truncation match the Node hook filter byte for byte.             |
+| `kindling-service/tests/generic_event_contract.rs`                              | Digest vectors and detector rules match the frozen `schema/fixtures/` files.        |
 | `kindling-types/tests/ts_export.rs`, `registry.rs`                              | Bindings export and the kind registry stays consistent with `ObservationKind::ALL`. |
 | `kindling-server/tests/api.rs`                                                  | The v1 HTTP API over a real socket.                                                 |
 | `kindling-client/tests/spool.rs`, `tcp.rs`                                      | Spool delivery and retention, and the TCP and bearer path.                          |
@@ -100,7 +102,10 @@ Reviewers check these. Breaking one needs an issue and a decision first.
    insertion races. Break ties on stable keys (`id`).
 2. **Masking is server-side.** Secret filtering happens in `kindling-service` on
    append. Never move it into a client or adapter, and never add an append path
-   that skips the service.
+   that skips the service. Generic events are the exception to masking: the
+   service screens them with `GenericEventDetector` and rejects a match
+   (`secret_detected`) rather than storing it altered. The detector runs in the
+   service too, never in a client.
 3. **The daemon is the only writer in multi-tool setups.** New integrations
    should use `kindling-client` or `kindling-runtime`, not open the database
    directly.
@@ -108,7 +113,11 @@ Reviewers check these. Breaking one needs an issue and a decision first.
    promotion, or token budgeting. Expose data and let downstreams decide.
 5. **Wire compatibility.** The v1 API is camelCase JSON. Adding optional fields
    is fine. Renaming or removing fields, or changing semantics, is a breaking
-   change.
+   change. A capability feature (`Capability.features`, such as
+   `generic-event@1`) is frozen once it ships: changing its digest framing,
+   payload encoding, limits downwards, charsets, conflict semantics, states or
+   status codes needs a new feature version (`@2`). New optional fields, new
+   `limits` keys and new feature entries are additive.
 6. **`unsafe_code = "forbid"`** applies to the whole workspace.
 
 ## Recipes
@@ -132,7 +141,11 @@ Open an issue first.
 ### Change the schema
 
 Follow [schema/README.md § How to add a migration](../schema/README.md#how-to-add-a-migration).
-Then update the schema version in `architecture.md`.
+An additive migration raises the revision (`version` in `schema/version.json`)
+and leaves `minReader` and `PRAGMA user_version` alone, so older binaries can
+still open the database. Only a change an older binary cannot read raises
+`minReader`. Then update the revision in `architecture.md`, `data-model.md` and
+`CONTEXT.md`.
 
 ### Add or change a v1 endpoint
 
@@ -143,7 +156,9 @@ Then update the schema version in `architecture.md`.
 3. `kindling-server/src/handlers.rs` holds the handler, and `build_router` in
    `lib.rs` holds the route. Data routes must require `X-Kindling-Project`.
 4. Add a client method in `kindling-client/src/lib.rs`, and the mirror method in
-   `packages/kindling/src/client.ts`.
+   `packages/kindling/src/client.ts`. A route meant only for Rust integrations
+   (the `generic-event@1` routes, for example) has no TS mirror: its types still
+   derive `TS` so the bindings stay complete, but the thin client gets no method.
 5. Add a test in `kindling-server/tests/api.rs` and a client test.
 6. Update the endpoint table in [architecture.md](architecture.md#kindling-server)
    and the thin-client README.

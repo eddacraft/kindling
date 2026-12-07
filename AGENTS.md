@@ -27,6 +27,7 @@ cargo test
 cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test -p kindling-types --features ts-rs   # regenerate + check ts-rs bindings
+cargo test -p kindling-store -p kindling-server --features test-failpoints   # keyed-append crash suite
 
 # --- TypeScript packages (thin client + adapters; local dev, not published) ---
 pnpm install
@@ -86,6 +87,8 @@ The adapters depend only on `@eddacraft/kindling`. Claude Code integration is bu
 2. Current Summary (latest closed-capsule summary in scope)
 3. Provider Hits (ranked FTS results)
 
+**Generic events** (`generic-event@1`) are a separate record from observations: an opaque payload a downstream app stores under a schema name and its own key, with a durable, byte-identical receipt. They are never masked (the `GenericEventDetector` rejects secrets instead), never indexed or retrieved, and their forget is logical. Routes: `POST /v1/generic-events`, `/lookup`, `/forget`; Rust only (`kindling-client`, `kindling-runtime`), with no thin-client method. See `CONTEXT.md` and `docs/integrations.md`.
+
 ### Key Abstractions
 
 **KindlingService** (`kindling-service` crate) orchestrates the in-process engine:
@@ -95,9 +98,9 @@ The adapters depend only on `@eddacraft/kindling`. Claude Code integration is bu
 - `retrieve()` - deterministic search with provenance
 - `pin()`, `unpin()`, `forget()` - priority content + redaction
 
-**Client** (`kindling-client` crate) is the daemon-backed SDK with the same surface over HTTP/1-over-UDS; it auto-spawns the daemon and re-exports the domain types.
+**Client** (`kindling-client` crate) is the daemon-backed SDK with the same surface over HTTP/1-over-UDS, plus the keyed generic-event methods; it auto-spawns the daemon and re-exports the domain types.
 
-**Store** (`kindling-store` crate): SQLite persistence with FTS5 + WAL. The schema is the cross-language contract in `schema/schema.sql` + `schema/version.json`.
+**Store** (`kindling-store` crate): SQLite persistence with FTS5 + WAL. The schema is the cross-language contract in `schema/schema.sql` + `schema/version.json`. Read the schema revision from `MAX(schema_migrations.version)`, not `PRAGMA user_version`, which stays at `minReader` (6) so 0.4 binaries can still open the database.
 
 **PocketFlow integration** (`@eddacraft/kindling-adapter-pocketflow`, in-repo source): `KindlingNode`/`KindlingFlow` extend PocketFlow's Node/Flow, auto-create a `pocketflow_node` capsule per node, and record `node_start`/`node_output`/`node_error`/`node_end` — written through the `@eddacraft/kindling` thin client to the daemon.
 

@@ -80,6 +80,20 @@ pages and WAL, in backups and in earlier export bundles.
 daemon advertises `generic-event@1`; a 0.4 daemon advertises nothing, and the
 call returns `None`.
 
+A receipt means the row survives a crash of any process, and a power loss on a
+local disk that honours cache flushes. On macOS the power-loss part holds only
+while every process writing the project database is kindling 0.5 or later,
+because 0.4 checkpoints with a plain `fsync`, so stop 0.4 hooks and daemons when
+you upgrade. Network filesystems, and other tools that checkpoint the database
+without `checkpoint_fullfsync`, are not covered.
+
+For keyed events, treat `ClientConfig::project_root` as an opaque routing
+string (see [Project root](#project-root)): one logical project must send
+byte-identical bytes every time, because a lookup under a different root
+reaches a different database and returns `notFound`. See
+[Keyed generic events](../../docs/integrations.md#keyed-generic-events-rust)
+for the full guidance.
+
 ## Which daemon answered
 
 Every 0.5 daemon response carries an `X-Kindling-Instance` header naming the

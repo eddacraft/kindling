@@ -174,6 +174,54 @@ at each release; older distribution approaches may now be superseded.
   runtime facade, crash tests and advertising follow in later KINTEG-015d
   slices.
 
+- **`generic-event@1` design record (KINTEG-015, D-011; council
+  plan-9ad9b830, revised after the Phase 4 review).** The
+  [spec](plans/specs/2026-11-18-generic-event-keyed-append-design.md) records
+  22 decisions. These are the ones whose reasoning the code does not show.
+  - **Phase 4 review.** The review changed three areas before any code was
+    written (spec decisions 10, 19 and 20). Recovery became one same-key
+    re-append on which only a receipt or a 409 is terminal. The durability
+    barrier and keyed-suspect state were added, so a COMMIT-step error never
+    yields a receipt. Concurrency got a multi-thread `serve`, an owned permit
+    moved into `spawn_blocking` so a dropped handler cannot release it early,
+    and a stated bound on how long an ordinary append can wait.
+  - **Barrier alternatives rejected.** FULL sync on every commit would have
+    changed the ordinary-append budget, so only keyed transactions pay the
+    fsync (Q-07, amendment 7). Trusting WAL frames recovered at open was
+    rejected because they were never fsynced: a receipt replayed from them
+    could name a row a power loss still erases. An eager barrier at every
+    writable open would make every CLI command pay a synced checkpoint even
+    when it never touches generic events; the lazy barrier is as safe, because
+    the project stays keyed-suspect until it succeeds (open question 8).
+    Letting the write fallback clear suspect after an I/O error was rejected
+    because Linux may mark the failed pages clean, so a later fsync can succeed
+    without the data reaching disk. Only a completed checkpoint counts then.
+  - **Re-append versus lookup.** After an append whose outcome is unknown
+    (bytes sent, then a transport failure, a deadline,
+    `commit_indeterminate` or an unknown 5xx), the client re-sends the
+    identical envelope under the same key once, rather than looking the key
+    up. The re-append settles the question by itself: it returns the original
+    receipt if the first attempt committed, commits now if it did not, and a
+    409 shows a conflicting row. A lookup cannot do that. The reconnect may
+    have auto-spawned a different daemon (a 0.4 binary from `PATH` or one a
+    hook started), whose 404 or `notFound` says nothing about the row, and a
+    miss would still need a second write. So on the recovery attempt only a
+    receipt or a 409 is terminal. Anything else is `Indeterminate`, which is
+    always safe to retry with the same key.
+  - **Detector false-positive analysis.** A rejection loses the write, where
+    masking only alters it, so the v1 profile is tuned to the keys and
+    payloads a consumer sends. It leaves out the substring
+    `credentialAssignment` rule, the shell and URL transforms, and the hook
+    filter's 32-plus alphanumeric heuristic, which rejects every sha256 hex,
+    the commonest key segment. A test asserts the generic path never calls
+    that heuristic. The token rules need a non-identifier byte before the
+    prefix, so `risk_sk-<sha>` and `task-<sha>` keys pass while
+    `run/sk-<40hex>` is rejected. Keys get only the four token-shaped rules.
+    The known false positive is `"token": "<uuid>"` under `credentialField`.
+    anvil renames such fields (for example `idempotencyToken`) and runs the
+    detector fixture in its CI. Detection runs only on a key miss, so a rule
+    change, which bumps `secretDetectorVersion`, never breaks a replay.
+    There is no allow-list in 0.5.0.
 - **`generic-event@1` wire types, detector rule table, digest framing, and additive schema revision 7 (KINTEG-015a, D-011).**
   Added `GenericEvent`, `GenericEventScope`, `GenericEventReceipt`,
   `GenericEventLookup`, `GenericEventForget`, `GenericEventLimits`,

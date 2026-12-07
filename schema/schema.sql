@@ -1,6 +1,6 @@
 -- kindling SQLite Schema Contract
 -- =================================
--- Canonical DDL reflecting the state after all migrations (through 008).
+-- Canonical DDL reflecting the state after all migrations (through 009).
 -- Both the TypeScript store (better-sqlite3) and the Rust crate MUST produce
 -- an identical structure when creating a fresh database.
 --
