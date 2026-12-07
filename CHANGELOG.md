@@ -14,6 +14,16 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+These apply to keyed generic events (`generic-event@1`). Other upgrade actions are listed with their changes below.
+
+- **Restart the daemon after upgrading.** A 0.4 daemon already running on the socket keeps serving ordinary requests, but keyed generic events return `Unsupported` until it is restarted on 0.5.
+- **0.4 cannot see generic events.** A 0.4 binary can still open a database 0.5 has written, but it does not see generic events, and its exports leave them out. A project that holds generic events exports a `"2.0"` bundle, which 0.4 refuses to import.
+- **On macOS, stop 0.4 hooks and daemons.** A 0.4 process writing the same project database checkpoints with a plain `fsync`, so a receipt's power-loss guarantee holds only once every process writing that database is 0.5 or later. Update the Claude Code plugin with the binary, and restart any daemon an older binary started.
+- **Read the schema revision from `schema_migrations`.** `PRAGMA user_version` stays at 6 so 0.4 can still open the database. The revision is `MAX(schema_migrations.version)` (9), also reported as `schemaRevision` in `/v1/health`.
+- **Send a canonical `project_root`.** kindling hashes the project root byte for byte to pick the database. `/repo` and `/repo/`, a symlink and its target, or macOS `/var/…` and `/private/var/…` reach different databases, where a lookup returns `notFound`. See [Keyed generic events](docs/integrations.md#keyed-generic-events-rust).
+
 ### Added
 
 - `kindling wrap -- <command>` runs a command, streams its output, and preserves its exit code. It records the command, exit code and bounded stdout/stderr as a searchable command observation.
@@ -68,6 +78,8 @@ ended with v0.4.0.
 - **Searches not limited to one session are faster on a store with many sessions (#316).** Finding the current summary used to read every closed capsule in scope on each such search: about 60 ms with 100,000 capsules, or 23 ms within one of four repos. It now checks the newest summaries first and takes under 0.1 ms in both cases. A scope whose summaries are all older than the 256 newest costs about 0.3 ms more than before. Session-scoped searches were already fast and are unchanged. Results are unchanged.
 - The PocketFlow adapter's `ConfidenceConfig` no longer advertises `successIncrement` and `failureDecrement`, which never affected the confidence score. Remove them from any `ConfidenceTracker` configuration.
 - **A Claude Code tool event delivered twice is stored once (#345).** A retried hook, or kindling's hooks wired twice, used to store the same tool call two times. PostToolUse and PostToolUseFailure events that carry both `session_id` and `tool_use_id` now get an id derived from that pair, and the daemon keeps the first row stored under it. A re-send with different content does not replace the stored row. Events without either value, user prompts and subagent results keep random ids as before, and existing rows are untouched.
+- **`kindling serve` runs on 2 to 4 worker threads.** The daemon used a single-threaded runtime; it now sizes a multi-threaded one from the available CPUs, clamped to between 2 and 4 threads, so a keyed commit waiting on `fsync` does not hold up other requests. The shared runtime other commands use is unchanged.
+- **The first keyed request after the database opens checks durability first.** After every writable open, the first keyed append or forget, or a lookup that finds a row, runs a synced checkpoint (the durability barrier) before it answers, so no receipt is given for a row a power loss could still erase. If the barrier cannot complete, a request that would answer from an existing row returns `commit_indeterminate` or `lookup_failed` instead; an append of a new key still commits. Commands that never touch generic events never run it. An ordinary append on the same project waits for at most one keyed commit or barrier.
 - The Rust client (`kindling-client`, the Claude Code hooks, and `kindling-runtime` with `external-spawn`) now honours `KINDLING_BIN` when it auto-spawns the daemon, matching the TypeScript client. An empty value is treated as unset; otherwise `kindling` on `PATH` is used as before.
 
 - **Claude Code gets one context block after compaction and on resume, with each pin listed once (#337, #361).** After compaction or on resume, the SessionStart hook used to inject two blocks, the session-start block and the pre-compact block, so every pinned item appeared twice. It now makes one request and injects one block: pinned items, recent activity, then a `## Session Summary` section with the latest session summary when there is one. Startup, `/clear`, fork and any other SessionStart source get exactly the same output as before. The PreCompact hook asks the summariser to keep the current task and next steps. `/v1/context/pre-compact` still returns pins and the latest summary for other callers.
@@ -86,6 +98,10 @@ ended with v0.4.0.
   advisories. Vite is used by Vitest during development (#278).
 
 - Resolved Dependabot alerts in development tooling (`minimatch`, `@azure/msal-node`). None of these ship in kindling, its crates or the VSIX.
+
+- **Generic events are screened, not masked.** A payload, scope value or key that matches a `GenericEventDetector` v1 secret rule is rejected with `secret_detected` (HTTP 422). The answer names the field and the secret classes, never the matched text, and nothing is stored or spooled. The detector is best effort, and `kindling import` does not re-screen generic events. See [Generic events](SECURITY.md#generic-events).
+- **The generic-event trust boundary.** Only the same user can reach the daemon (socket `0600` in a `0700` directory); `X-Kindling-Project` routes a request and does not authenticate it. Payloads are plaintext at rest and in export bundles. A digest is an unkeyed SHA-256 that detects change but does not attest who wrote an event.
+- **Forgetting a generic event is logical.** Forget clears the payload and keeps the key, scope and digest. Older bytes can remain in the WAL, in free pages, in backups and in earlier export bundles.
 
 - **On Windows, `kindling export` and `kindling browse --output` refuse a hard link to the source database (#431).** On Windows these commands compared paths only, so a hard link to the database under another name passed the check, and writing the output truncated the database. They now compare file identity (volume serial number and file index), as they already compared device and inode on Unix, both before opening the output and again on the opened file. A regular output file whose identity can't be read is now refused rather than truncated.
 

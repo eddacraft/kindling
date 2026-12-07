@@ -255,6 +255,7 @@ Key facts (authoritative source is `schema/schema.sql`):
 
 - **Tables:** `observations`, `observation_meta`, `capsules`, `capsule_observations`, `summaries`, `pins`, `observations_fts`, `summaries_fts`, `generic_events`, `generic_event_usage`, `schema_migrations`.
 - **`observation_meta`** (revision 8) is a narrow, trigger-maintained copy of each observation's `rowid`, `id`, `ts`, scope ids and `redacted`. Retrieval's candidate scan joins it instead of the wide `observations` row. It is derived data, not a source of truth.
+- **`generic_events`** (revision 7) holds keyed generic events, unique on `(schema_name, event_key)`: the envelope and schema versions, the scope (`project_id` plus the five scope ids), `digest`, `payload` (`NULL` once forgotten), `committed_at`, `redacted_at` and `detector_version`. It has no foreign key, trigger or FTS coupling to the observation tables. `generic_event_usage` is a one-row, trigger-maintained count of live payload bytes and rows, which the project quota reads.
 - **FTS tokenizer:** `porter unicode61` on both FTS tables. Changing it is a **breaking change** — it invalidates existing indexes and changes search results.
 - **Scope ids are denormalized into columns** (`session_id`, `repo_id`, `agent_id`, `user_id`) on `observations`, `capsules`, and `pins` — added by migration `004_denormalize_scopes`. Retrieval filters on these columns directly; it does **not** use `json_extract` against the legacy `scope_ids` JSON blob. There is no `task_id` column.
 

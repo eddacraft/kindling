@@ -115,6 +115,29 @@ sensitive data, stop testing and report the issue immediately. Do not copy,
 reuse, disclose, or retain sensitive material beyond what is necessary to
 demonstrate the finding.
 
+## Generic events
+
+Keyed generic events (`generic-event@1`, from 0.5.0) carry opaque payloads that
+downstream apps store through the daemon. Their trust boundary:
+
+- **Same user only.** The daemon's socket is mode `0600` in a `0700` directory.
+  The `X-Kindling-Project` header routes a request to a project database; it
+  does not authenticate the caller.
+- **Plaintext.** Payloads are stored unencrypted, and exported unencrypted in
+  `"2.0"` bundles.
+- **The detector is best effort.** `GenericEventDetector` rejects a payload,
+  scope value or key that matches one of its secret rules, rather than masking
+  it. The rejection names the field and the secret classes, never the matched
+  text. Anything its rules don't recognise is stored as sent. Imports are not
+  re-screened, so a bundle can bring in content the detector would refuse.
+- **Keys are public.** Keys appear in clear in receipts, exports, errors and
+  logs, and survive forget.
+- **Digests are not attestation.** A digest is an unkeyed SHA-256: it detects a
+  changed row, not who wrote it. Signing is left to downstream tools.
+- **Forget is logical.** Forget clears the payload and keeps the key, scope and
+  digest. Older bytes can remain in the WAL, in free pages, in backups and in
+  earlier export bundles. Forget never erases data.
+
 ## Automated scanning
 
 kindling is itself a secret-redaction engine. Automated scanners that do not
@@ -143,3 +166,9 @@ A CodeQL model pack at `.github/codeql/extensions/kindling-rust/` marks
 later scans should stop reporting those sanitized flows. If an alert remains
 (especially #13, which never touches a masker), dismiss it with the rationale
 above rather than adding inline suppressions.
+
+The generic-event detector (`kindling_service::filter::rules`) is **not** a
+sanitiser and is deliberately absent from the model pack: it rejects input
+rather than transforming it, and a payload it lets through is stored as sent.
+An alert on a flow of generic-event payload or key bytes to a log or output
+sink is real until shown otherwise; don't dismiss it as redacted.

@@ -157,6 +157,26 @@ async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
   the daemon advertises the requested quota and no floor was requested (a
   floor cannot be compared). Which daemon answered says nothing else about
   its settings.
+- **Dedicated home.** Build the runtime with `RuntimeConfig::with_home`, so a
+  0.4 daemon that a Claude Code hook started on the default socket cannot
+  answer first and leave generic events `Unsupported`.
+- **Project root.** kindling only hashes `project_root` to pick the project
+  database; it never parses it or uses it as a path. Any stable, non-empty,
+  visible-ASCII identifier works, but one logical project must send
+  byte-identical bytes every time. `/repo` and `/repo/`, a symlink and its
+  target, or macOS `/var/…` and `/private/var/…` reach different databases, and
+  a lookup there returns `notFound`. Canonicalise filesystem paths before you
+  send them, and assert `receipt.scope.project_id == runtime.project_id()` in
+  tests, as the example does.
+
+A receipt means the row survives a crash of any process, and a power loss on a
+local disk that honours cache flushes. On macOS the power-loss part holds only
+while every process writing the project database is kindling 0.5 or later,
+because 0.4 checkpoints with a plain `fsync`, so stop 0.4 hooks and daemons when
+you upgrade. Network filesystems, and other tools that checkpoint the database
+without `checkpoint_fullfsync`, are not covered. See
+[Keyed generic events](../../docs/integrations.md#keyed-generic-events-rust)
+for secrets and forget.
 
 ## Shutdown
 

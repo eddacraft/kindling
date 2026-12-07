@@ -146,9 +146,11 @@ into a model's context window is the consumer's job.
 ## Privacy
 
 **Masking**
-: Automatic secret redaction that runs on every append, at the **service
-boundary**, before anything reaches storage. Masking happens in the service, not
-in the client, so no client (Rust, TypeScript, or hand-written HTTP) can skip it.
+: Automatic secret redaction that runs on every observation append, at the
+**service boundary**, before anything reaches storage. Masking happens in the
+service, not in the client, so no client (Rust, TypeScript, or hand-written
+HTTP) can skip it. Generic events are never masked: the **detector** rejects
+them instead.
 _Code:_ `kindling-service/src/filter/`.
 
 **Redaction evidence**
@@ -163,6 +165,64 @@ capsule membership stay, so provenance still resolves. Forget is not delete.
 **Redacted**
 : An observation that has been forgotten. Retrieval and list exclude redacted
 observations unless you pass `includeRedacted`.
+
+## Generic events
+
+**Generic event**
+: An opaque payload that a downstream app stores under a schema name and a key
+of its own choosing, through the `generic-event@1` routes
+(`POST /v1/generic-events`, `/lookup` and `/forget`). kindling does not parse
+the payload, index it, or return it from retrieval, list, context or `browse`.
+It is a separate record from an observation, so don't use one word for both.
+_Code:_ `kindling_types::GenericEvent`, table `generic_events`.
+
+**Keyed append**
+: Appending a generic event under its key. A schema name and key are reserved
+in their project for good, even after forget. Replaying the same key with
+byte-identical content returns the original **receipt**. Different content is a
+conflict. A new key commits with a full fsync before it answers.
+
+**Receipt**
+: What a keyed append, lookup or forget returns: the event id, schema name and
+version, key, scope (with the daemon-derived `projectId`), **digest** and
+`committedAt`. It is byte-identical on every replay. A receipt means the row
+survives a process crash, and also a power loss on a local disk that honours
+cache flush. On macOS that power-loss guarantee holds only while every process
+writing the project database is 0.5 or later.
+_Code:_ `GenericEventReceipt`.
+
+**Digest**
+: `sha256:<hex>` over a framed encoding of the schema name and version, the
+scope and the payload. Only the daemon computes it, and lookup recomputes it.
+It tells a replay from a conflict. It is unkeyed, so it detects change but does
+not attest who wrote the event.
+
+**Detector**
+: The `GenericEventDetector` screen for generic events. Where observations are
+**masked**, a generic event that matches a secret rule is **rejected**
+(`secret_detected`), and the answer names the field and the secret classes,
+never the matched text. Its rules carry a `secretDetectorVersion`. It is best
+effort, and imports are not re-screened.
+
+**Tombstone**
+: A forgotten generic event. Forget clears the payload and records
+`redactedAt`. The key, scope, digest, event id and `committedAt` stay, so the key
+stays reserved. Forget is logical: older bytes can remain in the WAL, in free
+pages, in backups and in older export bundles.
+
+**Keyed-suspect**
+: A project whose recent writes may not have reached stable storage: from each
+writable open until the **barrier** succeeds, and again after a failed commit.
+While a project is keyed-suspect, each keyed append or forget, and each lookup
+that finds a row, runs the barrier first. If it fails, a request that would
+answer from an existing row returns `commit_indeterminate` or `lookup_failed`
+rather than a receipt. Ordinary routes are unaffected.
+
+**Barrier**
+: A synced `wal_checkpoint(FULL)` (falling back to a synced write) that proves
+earlier WAL frames are on disk. It is lazy: it runs on the first keyed request
+that needs it, never at open, so commands that don't touch generic events pay
+nothing.
 
 ## Runtime and processes
 
@@ -208,6 +268,19 @@ with `deduplicated: true`.
 schema version, and a **kind registry** (each observation kind with its required
 fields). Clients use it to detect version skew.
 
+**Capability feature**
+: A named, versioned entry in the handshake's `features` list, such as
+`generic-event` version 1 with its `limits`. A client checks for the feature
+before it uses the routes behind it. A feature version is frozen once it ships:
+a breaking change needs a new version (`@2`), while new optional fields and new
+`limits` keys are additive within `@1`. An unknown entry never fails a health
+parse.
+
+**Daemon instance**
+: A random id for one daemon lifetime, sent on every response as
+`X-Kindling-Instance`. A client that sees it change knows a different daemon
+answered, and checks capabilities and settings again.
+
 ## Integration surface
 
 **Producer**
@@ -248,9 +321,14 @@ and provides slash commands such as `/kindling:memory-search`.
 
 **Schema contract**
 : `schema/schema.sql` and `schema/version.json`. The store implements this
-canonical database layout, and other tools can rely on it. The current version is
-**6**, and `PRAGMA user_version` must match it. The store crate keeps a vendored
-copy, and CI fails if the copy drifts. See [schema/README.md](schema/README.md).
+canonical database layout, and other tools can rely on it. `version.json` holds
+three numbers. The **revision** (`version`, currently 9) is
+`MAX(schema_migrations.version)` and grows with every additive migration.
+**`minReader`** (6) is what `PRAGMA user_version` holds: the oldest binary that
+can still open the database. The **wire version** (`wireVersion`, 6) is what
+`/v1/health` reports as `schemaVersion`. Tools that need the exact revision read
+`schema_migrations`, not `user_version`. The store crate keeps a vendored copy,
+and CI fails if the copy drifts. See [schema/README.md](schema/README.md).
 
 **Bindings**
 : TypeScript types generated from `kindling-types` by `ts-rs` into
@@ -260,7 +338,9 @@ drift.
 **Export bundle**
 : A JSON snapshot of a project, or of one scope in it, with deterministic
 ordering and a `bundleVersion`. `export → import → export` round-trips. Import
-handles conflicts with one of `skip`, `overwrite`, or `error`.
+handles conflicts with one of `skip`, `overwrite`, or `error`. A bundle with no
+generic events is `"1.0"`, byte-identical to 0.4. A bundle with any generic
+event or tombstone is `"2.0"`, which 0.4 refuses to import.
 
 **v1 API**
 : The daemon's HTTP routes under `/v1/`. They use camelCase JSON, and every data
@@ -271,7 +351,7 @@ it first (see CONTRIBUTING).
 
 | Avoid                          | Say instead          | Why                                                                   |
 | ------------------------------ | -------------------- | --------------------------------------------------------------------- |
-| event, log entry, memory item  | observation          | One noun for the atomic unit.                                         |
+| event, log entry, memory item  | observation          | One noun for the atomic unit. "Generic event" is the one exception.   |
 | session (for the record)       | capsule              | A session is the activity. The capsule is the stored record of it.    |
 | delete, purge (observations)   | forget               | Forget keeps the row and its provenance.                              |
 | search (for the ranked API)    | retrieve             | `kindling search` is the CLI verb. The engine operation is retrieval. |

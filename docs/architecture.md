@@ -189,6 +189,9 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 | DELETE | `/v1/pins/:id`                | remove a pin                                        |
 | POST   | `/v1/context/session-start`   | session-start context                               |
 | POST   | `/v1/context/pre-compact`     | pre-compact context                                 |
+| POST   | `/v1/generic-events`          | keyed generic-event append (201 new, 200 replay)    |
+| POST   | `/v1/generic-events/lookup`   | look up a keyed generic event                       |
+| POST   | `/v1/generic-events/forget`   | forget a keyed generic event (idempotent)           |
 
 `POST /v1/context/session-start` takes an optional body `{ maxResults?, scopeIds?, source? }` and returns `{ "additionalContext": string | null }`. `source` is the Claude Code SessionStart `source`. Exactly `"compact"` or `"resume"` appends `## Session Summary` and the latest summary in scope (clamped to 500 UTF-16 units) to the session-start block, which lists each pin once. Any other value, including unknown ones, `null`, a different case or no `source`, returns the session-start block unchanged. `POST /v1/context/pre-compact` (`{ scopeIds? }`) returns the pins and the latest summary for other callers.
 
@@ -424,15 +427,24 @@ Export produces JSON bundles with deterministic ordering:
 
 ```json
 {
-  "version": "0.1.0",
+  "bundleVersion": "1.0",
   "exportedAt": 1234567890,
-  "scopeFilter": { "repoId": "abc" },
-  "observations": [],
-  "capsules": [],
-  "summaries": [],
-  "pins": []
+  "dataset": {
+    "version": "1.0",
+    "exportedAt": 1234567890,
+    "scope": { "repoId": "abc" },
+    "observations": [],
+    "capsules": [],
+    "summaries": [],
+    "pins": []
+  }
 }
 ```
+
+A bundle that holds any generic event or tombstone has `bundleVersion` and
+`dataset.version` `"2.0"` and a `dataset.genericEvents` array. 0.4 refuses to
+import a `"2.0"` bundle. See
+[Export bundle compatibility](data-model.md#export-bundle-compatibility).
 
 Import supports conflict strategies:
 
@@ -456,6 +468,14 @@ The [schema contract](../schema/README.md) defines the database layout in
 The FTS5 tokenizer is `porter unicode61`. See the [data model](data-model.md#database-schema) for the tables and indexes.
 
 Scope IDs are denormalized into columns on the relevant tables (see Scoping). Migrations are applied on database open, additive, and idempotent; the `schema_migrations` table tracks applied versions.
+
+The database runs in WAL mode. Ordinary writes commit with
+`synchronous=NORMAL`. A keyed generic-event commit, and the durability barrier,
+run with `synchronous=FULL` (and `fullfsync` on macOS) and restore the
+connection afterwards. On macOS every writable connection also sets
+`checkpoint_fullfsync`, so checkpoints flush with `F_FULLFSYNC`; a 0.4 process
+writing the same database checkpoints with a plain `fsync`, which voids the
+power-loss guarantee for receipts until every writer is 0.5 or later.
 
 ## Configuration
 
