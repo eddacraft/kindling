@@ -284,6 +284,22 @@ impl KeyedError {
     }
 }
 
+/// Exit code of a process that stopped at a crash-suite failpoint.
+#[cfg(feature = "test-failpoints")]
+#[doc(hidden)]
+pub const FAILPOINT_EXIT_CODE: i32 = 87;
+
+/// End the process here when `KINDLING_FAILPOINT` names this point. Exiting
+/// skips destructors and the reply, as a crash would; a panic or an error
+/// would instead be caught and answered.
+#[cfg(feature = "test-failpoints")]
+fn crash_at(name: &str) {
+    if std::env::var_os("KINDLING_FAILPOINT").is_some_and(|value| value == name) {
+        eprintln!("kindling: stopping at failpoint {name}");
+        std::process::exit(FAILPOINT_EXIT_CODE);
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Failpoint {
@@ -657,12 +673,18 @@ impl KindlingService {
                 }
                 None => {}
             }
+            #[cfg(feature = "test-failpoints")]
+            crash_at("keyed_before_commit");
             insert_generic_event(tx, &candidate)?;
             Ok(Durable::Commit(Ok(KeyedAppend::Inserted(
                 candidate.receipt.clone(),
             ))))
         });
 
+        #[cfg(feature = "test-failpoints")]
+        if matches!(result, Ok(Ok(KeyedAppend::Inserted(_)))) {
+            crash_at("keyed_after_commit");
+        }
         match result {
             Ok(outcome) => outcome,
             Err(DurableWriteError::Busy(_)) => Err(KeyedError::StoreBusy),
