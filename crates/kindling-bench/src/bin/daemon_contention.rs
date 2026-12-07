@@ -134,21 +134,34 @@ impl Drop for DaemonChild {
 }
 
 fn main() -> Result<(), BoxError> {
-    let args = Args::parse()?;
-    if !args.kindling_bin.is_file() {
-        return Err(format!(
-            "kindling binary not found at {} (build it with `cargo build --release -p \
-             eddacraft-kindling --bin kindling` or pass --kindling-bin)",
-            args.kindling_bin.display()
-        )
-        .into());
-    }
+    let mut args = Args::parse()?;
+    args.kindling_bin = resolve_kindling_bin(&args.kindling_bin)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let report = runtime.block_on(run(args))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+/// The daemon binary as a canonical absolute path. A relative `--kindling-bin`
+/// resolves against the current directory, the same as the file check, so the
+/// daemon is launched from the file that was checked: `Command` would look a
+/// bare name such as `kindling` up on `PATH` instead.
+fn resolve_kindling_bin(path: &Path) -> Result<PathBuf, BoxError> {
+    let not_found = |why: String| -> BoxError {
+        format!(
+            "kindling binary not found at {} ({why}); build it with `cargo build --release -p \
+             eddacraft-kindling --bin kindling` or pass --kindling-bin",
+            path.display()
+        )
+        .into()
+    };
+    let resolved = std::fs::canonicalize(path).map_err(|e| not_found(e.to_string()))?;
+    if !resolved.is_file() {
+        return Err(not_found("not a file".into()));
+    }
+    Ok(resolved)
 }
 
 async fn run(args: Args) -> Result<Report, BoxError> {
@@ -525,5 +538,29 @@ mod tests {
         let err = args_with_rows(0).validate().unwrap_err().to_string();
         assert!(err.contains("--rows"), "{err}");
         assert!(args_with_rows(1).validate().is_ok());
+    }
+
+    #[test]
+    fn a_bare_binary_name_resolves_to_the_file_that_was_checked() {
+        // Unit tests run from the crate directory, so `Cargo.toml` is a bare
+        // name for a file there. `Command` would look a bare name up on
+        // `PATH`; the resolved path must name the checked file instead.
+        let resolved = resolve_kindling_bin(Path::new("Cargo.toml")).unwrap();
+        let expected =
+            std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+                .unwrap();
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn a_missing_or_non_file_binary_is_rejected() {
+        for path in ["no-such-dir/kindling", "src"] {
+            let err = resolve_kindling_bin(Path::new(path))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("kindling binary not found at"), "{err}");
+            assert!(err.contains(path), "{err}");
+        }
     }
 }
