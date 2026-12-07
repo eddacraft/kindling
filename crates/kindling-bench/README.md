@@ -13,6 +13,8 @@ The suite covers:
 - one-page and exhaustive keyset-paginated reads;
 - ranked full-text retrieval;
 - unavailable-daemon spool writes and replay;
+- keyed durable generic-event appends beside ordinary appends, with the
+  filesystem and sync mode they ran under (`keyed-durable`);
 - process CPU, RSS, threads, file descriptors, physical I/O counters, database
   growth, and spool growth.
 
@@ -111,3 +113,49 @@ For comparable numbers, use the same release build, hardware, filesystem,
 power profile, dataset profile, and background-load conditions. Run the suite
 more than once and use Criterion's comparison rather than treating a single
 profiler run as a regression threshold.
+
+## Keyed durable writes and the release gate
+
+The `keyed-durable` group measures keyed generic-event appends, each of which
+fsyncs its commit, beside ordinary appends on the same project:
+
+| Metric                                | Shape                                                                                     |
+| ------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `ordinary-append-mixed`               | Closed-loop ordinary appends for the window, with keyed appends at 5/s alongside          |
+| `keyed-append-mixed`                  | The keyed appends made during the mixed window                                            |
+| `keyed-append-replay`                 | Byte-identical replays of committed keys (no fsync)                                       |
+| `keyed-append-durable-{1,5,20,50}ps`  | Unique keys, paced closed loop                                                            |
+| `keyed-append-durable-saturated`      | Unique keys, back to back                                                                 |
+| `keyed-append-durable-open-loop-50ps` | Unique keys sent at fixed times whatever is in flight, timed from the scheduled send time |
+
+The group's `durability` record names the data directory's filesystem, the
+`synchronous` mode on each path, `fullfsync` and `checkpointFullfsync` (macOS),
+and `durabilityMeasured`, which is false for tmpfs, ramfs and any filesystem
+it does not recognise. The window, replay count and saturated count come from
+the profile (`keyedWindowMs`, `keyedReplays`, `keyedSaturatedOperations`).
+
+Durable numbers depend on the disk, so point `--data-dir` at a real local
+disk. Most Linux systems mount `/tmp` as tmpfs. Release prep runs the gate on
+ext4:
+
+```bash
+cargo run -p kindling-bench --release -- --profile standard \
+  --only-group keyed-durable --runs 5 --data-dir /path/on/ext4 --pretty \
+  > kindling-keyed-gate.json
+```
+
+With `--runs N` the output holds every run and a `gate`. The gate takes the
+median across runs of each run's p95 for `ordinary-append-mixed` and
+`keyed-append-replay`, and each must be below 1 ms:
+
+| Outcome          | When                                                  | Exit |
+| ---------------- | ----------------------------------------------------- | ---: |
+| `pass`           | ext4, durability measured, both medians under budget  |    0 |
+| `fail`           | ext4, durability measured, a median at or over budget |    2 |
+| `not-applicable` | Another disk filesystem, such as APFS: reported only  |    0 |
+| `not-measured`   | tmpfs, ramfs or an unrecognised filesystem            |    2 |
+
+A `fail` blocks the release and returns the decision to the maintainer. The
+same command on macOS gives the APFS report; there, keyed writes at 5/s can
+push ordinary p95 past the budget, because `F_FULLFSYNC` takes about 10–30 ms.
+Record both runs in `ENGINEERING-HISTORY.md`, not in this crate.

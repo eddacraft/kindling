@@ -2,18 +2,23 @@
 
 use std::error::Error;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kindling_client::{Client, ClientConfig, Spawner, Transport, EXPECTED_SCHEMA_VERSION};
+use kindling_client::{
+    Client, ClientConfig, GenericEvent, GenericEventOptions, Spawner, Transport,
+    EXPECTED_SCHEMA_VERSION,
+};
 use kindling_runtime::{Runtime, RuntimeConfig, SpawnStrategy};
 use kindling_service::{AppendObservationOptions, KindlingService};
 use kindling_types::{
     ListObservationsRequest, ObservationInput, ObservationKind, RetrieveOptions, ScopeIds,
 };
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
+use crate::filesystem::DurabilityInfo;
 use crate::profile::Profile;
 use crate::resources::{ResourceSampler, ResourceSummary};
 use crate::statistics::LatencySummary;
@@ -51,6 +56,10 @@ pub struct WorkloadGroup {
     pub resources: ResourceSummary,
     pub storage_bytes: u64,
     pub spool_bytes: u64,
+    /// How the group's writes were made durable. Recorded only by groups that
+    /// measure durable writes (`keyed-durable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<DurabilityInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,7 +81,46 @@ pub enum MeasurementMode {
     IsolatedChild,
 }
 
-const GROUP_NAMES: &[&str] = &["cold-start", "direct-service", "daemon", "outage-recovery"];
+/// How a run is measured and where its temporary data lives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    pub mode: MeasurementMode,
+    /// Directory under which each group creates its temporary home; the
+    /// system temp directory when `None`. Durable-write numbers depend on its
+    /// filesystem, so the release gate points it at a real disk.
+    pub data_dir: Option<PathBuf>,
+}
+
+impl RunOptions {
+    #[must_use]
+    pub fn with_mode(mode: MeasurementMode) -> Self {
+        Self {
+            mode,
+            data_dir: None,
+        }
+    }
+}
+
+/// The group the ext4 release gate runs.
+pub const KEYED_DURABLE_GROUP: &str = "keyed-durable";
+
+const GROUP_NAMES: &[&str] = &[
+    "cold-start",
+    "direct-service",
+    "daemon",
+    "outage-recovery",
+    KEYED_DURABLE_GROUP,
+];
+
+/// Keyed rates of the paced closed-loop sweep, per second.
+const KEYED_SWEEP_RATES: [u32; 4] = [1, 5, 20, 50];
+/// Keyed rate alongside the mixed ordinary workload, per second.
+const KEYED_MIXED_RATE: u32 = 5;
+/// Rate of the open-loop keyed variant, per second.
+const KEYED_OPEN_LOOP_RATE: u32 = 50;
+/// Keyed writes made before measuring, so the first measured commit does not
+/// pay the barrier checkpoint that follows an open.
+const KEYED_WARMUP: usize = 5;
 
 pub async fn run(profile: Profile) -> Result<BenchmarkReport, BoxError> {
     run_with_mode(profile, MeasurementMode::InProcess).await
@@ -82,16 +130,24 @@ pub async fn run_with_mode(
     profile: Profile,
     mode: MeasurementMode,
 ) -> Result<BenchmarkReport, BoxError> {
-    let groups = match mode {
+    run_with_options(profile, &RunOptions::with_mode(mode)).await
+}
+
+pub async fn run_with_options(
+    profile: Profile,
+    opts: &RunOptions,
+) -> Result<BenchmarkReport, BoxError> {
+    let groups = match opts.mode {
         MeasurementMode::InProcess => {
             vec![
-                cold_start_group(&profile, MeasurementMode::InProcess).await?,
-                direct_service_group(&profile, MeasurementMode::InProcess)?,
-                daemon_group(&profile, MeasurementMode::InProcess).await?,
-                spool_group(&profile, MeasurementMode::InProcess).await?,
+                cold_start_group(&profile, opts).await?,
+                direct_service_group(&profile, opts)?,
+                daemon_group(&profile, opts).await?,
+                spool_group(&profile, opts).await?,
+                keyed_durable_group(&profile, opts).await?,
             ]
         }
-        MeasurementMode::IsolatedChild => run_groups_isolated(&profile)?,
+        MeasurementMode::IsolatedChild => run_groups_isolated(&profile, opts)?,
     };
     Ok(BenchmarkReport {
         schema_version: 1,
@@ -114,11 +170,21 @@ pub async fn run_group(
     group: &str,
     mode: MeasurementMode,
 ) -> Result<WorkloadGroup, BoxError> {
+    run_group_with(profile, group, &RunOptions::with_mode(mode)).await
+}
+
+/// Run a single named group with explicit options.
+pub async fn run_group_with(
+    profile: Profile,
+    group: &str,
+    opts: &RunOptions,
+) -> Result<WorkloadGroup, BoxError> {
     match group {
-        "cold-start" => cold_start_group(&profile, mode).await,
-        "direct-service" => direct_service_group(&profile, mode),
-        "daemon" => daemon_group(&profile, mode).await,
-        "outage-recovery" => spool_group(&profile, mode).await,
+        "cold-start" => cold_start_group(&profile, opts).await,
+        "direct-service" => direct_service_group(&profile, opts),
+        "daemon" => daemon_group(&profile, opts).await,
+        "outage-recovery" => spool_group(&profile, opts).await,
+        KEYED_DURABLE_GROUP => keyed_durable_group(&profile, opts).await,
         other => Err(format!(
             "unknown group '{other}'; expected one of {}",
             GROUP_NAMES.join(", ")
@@ -127,23 +193,29 @@ pub async fn run_group(
     }
 }
 
-fn run_groups_isolated(profile: &Profile) -> Result<Vec<WorkloadGroup>, BoxError> {
+fn run_groups_isolated(
+    profile: &Profile,
+    opts: &RunOptions,
+) -> Result<Vec<WorkloadGroup>, BoxError> {
     let exe = std::env::current_exe()?;
     // Pass the full profile (not just its name) so a customized profile is
     // honoured by each child instead of being reconstructed as a preset.
     let profile_json = serde_json::to_string(profile)?;
     let mut groups = Vec::with_capacity(GROUP_NAMES.len());
     for group in GROUP_NAMES {
-        let output = Command::new(&exe)
-            .args([
-                "--profile-json",
-                &profile_json,
-                "--only-group",
-                group,
-                "--measurement-scope",
-                "isolated-child",
-            ])
-            .output()?;
+        let mut command = Command::new(&exe);
+        command.args([
+            "--profile-json",
+            &profile_json,
+            "--only-group",
+            group,
+            "--measurement-scope",
+            "isolated-child",
+        ]);
+        if let Some(data_dir) = &opts.data_dir {
+            command.arg("--data-dir").arg(data_dir);
+        }
+        let output = command.output()?;
         if !output.status.success() {
             return Err(format!(
                 "isolated group '{group}' failed (status {}): {}",
@@ -163,6 +235,14 @@ fn run_groups_isolated(profile: &Profile) -> Result<Vec<WorkloadGroup>, BoxError
     Ok(groups)
 }
 
+/// A fresh temporary home under the run's data directory.
+fn temp_home(opts: &RunOptions) -> io::Result<TempDir> {
+    match &opts.data_dir {
+        Some(dir) => tempfile::tempdir_in(dir),
+        None => tempfile::tempdir(),
+    }
+}
+
 fn resource_sampler(mode: MeasurementMode) -> ResourceSampler {
     match mode {
         MeasurementMode::InProcess => ResourceSampler::start(Duration::from_millis(2)),
@@ -172,16 +252,13 @@ fn resource_sampler(mode: MeasurementMode) -> ResourceSampler {
     }
 }
 
-async fn cold_start_group(
-    profile: &Profile,
-    mode: MeasurementMode,
-) -> Result<WorkloadGroup, BoxError> {
-    let sampler = resource_sampler(mode);
+async fn cold_start_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGroup, BoxError> {
+    let sampler = resource_sampler(opts.mode);
     let mut samples = Vec::with_capacity(profile.cold_starts);
     let elapsed = Instant::now();
     let mut storage_bytes = 0u64;
     for _ in 0..profile.cold_starts {
-        let temp = tempfile::tempdir()?;
+        let temp = temp_home(opts)?;
         let started = Instant::now();
         let runtime = Runtime::start(RuntimeConfig::with_home(
             temp.path(),
@@ -201,20 +278,18 @@ async fn cold_start_group(
         resources: sampler.finish()?,
         storage_bytes,
         spool_bytes: 0,
+        durability: None,
     })
 }
 
-fn direct_service_group(
-    profile: &Profile,
-    mode: MeasurementMode,
-) -> Result<WorkloadGroup, BoxError> {
-    let temp = tempfile::tempdir()?;
+fn direct_service_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGroup, BoxError> {
+    let temp = temp_home(opts)?;
     let service = KindlingService::open(&temp.path().join("kindling.db"))?;
     for index in 0..profile.warmup_operations {
         service.append_observation(input(index), AppendObservationOptions::default())?;
     }
 
-    let sampler = resource_sampler(mode);
+    let sampler = resource_sampler(opts.mode);
     let write_start = Instant::now();
     let mut write_samples = Vec::with_capacity(profile.write_operations);
     for index in 0..profile.write_operations {
@@ -263,11 +338,12 @@ fn direct_service_group(
         resources: sampler.finish()?,
         storage_bytes: directory_size(temp.path())?,
         spool_bytes: 0,
+        durability: None,
     })
 }
 
-async fn daemon_group(profile: &Profile, mode: MeasurementMode) -> Result<WorkloadGroup, BoxError> {
-    let temp = tempfile::tempdir()?;
+async fn daemon_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGroup, BoxError> {
+    let temp = temp_home(opts)?;
     let runtime = Runtime::start(RuntimeConfig::with_home(
         temp.path(),
         PROJECT_ROOT,
@@ -281,7 +357,7 @@ async fn daemon_group(profile: &Profile, mode: MeasurementMode) -> Result<Worklo
             .await?;
     }
 
-    let sampler = resource_sampler(mode);
+    let sampler = resource_sampler(opts.mode);
     let write_start = Instant::now();
     let mut write_samples = Vec::with_capacity(profile.write_operations);
     for index in 0..profile.write_operations {
@@ -360,11 +436,12 @@ async fn daemon_group(profile: &Profile, mode: MeasurementMode) -> Result<Worklo
         resources,
         storage_bytes,
         spool_bytes: file_size(&temp.path().join("spool.ndjson")),
+        durability: None,
     })
 }
 
-async fn spool_group(profile: &Profile, mode: MeasurementMode) -> Result<WorkloadGroup, BoxError> {
-    let temp = tempfile::tempdir()?;
+async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGroup, BoxError> {
+    let temp = temp_home(opts)?;
     let spool_path = temp.path().join("spool.ndjson");
     let down_client = Client::with_config(ClientConfig {
         socket_path: temp.path().join("missing.sock"),
@@ -383,7 +460,7 @@ async fn spool_group(profile: &Profile, mode: MeasurementMode) -> Result<Workloa
         spawn_log_path: None,
     });
     let spooled = kindling_client::spool::SpooledClient::new(down_client, spool_path.clone());
-    let sampler = resource_sampler(mode);
+    let sampler = resource_sampler(opts.mode);
     let spool_start = Instant::now();
     let mut spool_samples = Vec::with_capacity(profile.spool_operations);
     for index in 0..profile.spool_operations {
@@ -433,7 +510,244 @@ async fn spool_group(profile: &Profile, mode: MeasurementMode) -> Result<Workloa
         resources,
         storage_bytes,
         spool_bytes,
+        durability: None,
     })
+}
+
+/// Keyed durable appends (each commit fsyncs) beside ordinary appends, on one
+/// project through the bundled daemon: the spec's `keyed-durable` group and
+/// the workloads behind the ext4 release gate.
+async fn keyed_durable_group(
+    profile: &Profile,
+    opts: &RunOptions,
+) -> Result<WorkloadGroup, BoxError> {
+    let temp = temp_home(opts)?;
+    let durability = DurabilityInfo::for_dir(temp.path());
+    let runtime = Runtime::start(RuntimeConfig::with_home(
+        temp.path(),
+        PROJECT_ROOT,
+        SpawnStrategy::Embedded,
+    ))
+    .await?;
+    let client = runtime.client().clone();
+    let mut keys = KeySequence::default();
+    for index in 0..profile.warmup_operations {
+        runtime
+            .spooled_client()
+            .append_observation(input(index), None, None)
+            .await?;
+    }
+    for _ in 0..KEYED_WARMUP {
+        keyed_append(&client, &keys.next_event()).await?;
+    }
+
+    let sampler = resource_sampler(opts.mode);
+    let window = Duration::from_millis(profile.keyed_window_ms);
+    let mut metrics = Vec::new();
+
+    // Closed-loop ordinary writes for the window, with keyed writes at 5/s
+    // on the same project in the background.
+    let keyed_background = tokio::spawn(paced(
+        client.clone(),
+        KEYED_MIXED_RATE,
+        keys.events(paced_count(KEYED_MIXED_RATE, profile.keyed_window_ms)),
+    ));
+    let ordinary_start = Instant::now();
+    let mut ordinary_samples = Vec::new();
+    let mut index = profile.warmup_operations;
+    while ordinary_start.elapsed() < window {
+        let started = Instant::now();
+        runtime
+            .spooled_client()
+            .append_observation(input(index), None, None)
+            .await?;
+        ordinary_samples.push(started.elapsed());
+        index += 1;
+    }
+    let ordinary_elapsed = ordinary_start.elapsed();
+    let (mixed_samples, mixed_elapsed) = keyed_background.await??;
+    metrics.push(metric(
+        "ordinary-append-mixed",
+        ordinary_samples,
+        ordinary_elapsed,
+        None,
+    ));
+    metrics.push(metric(
+        "keyed-append-mixed",
+        mixed_samples,
+        mixed_elapsed,
+        None,
+    ));
+
+    // Byte-identical replays of committed keys: answered from the row, so a
+    // replay never fsyncs.
+    let committed = keys.events(profile.keyed_replays);
+    let mut receipts = Vec::with_capacity(committed.len());
+    for event in &committed {
+        receipts.push(keyed_append(&client, event).await?);
+    }
+    let replay_start = Instant::now();
+    let mut replay_samples = Vec::with_capacity(committed.len());
+    for (event, first) in committed.iter().zip(&receipts) {
+        let started = Instant::now();
+        let replay = keyed_append(&client, event).await?;
+        replay_samples.push(started.elapsed());
+        if replay.event_id != first.event_id {
+            return Err(format!("replay of key {} returned a new event", event.key).into());
+        }
+    }
+    metrics.push(metric(
+        "keyed-append-replay",
+        replay_samples,
+        replay_start.elapsed(),
+        None,
+    ));
+
+    // Unique keys at each paced rate, closed loop.
+    for rate in KEYED_SWEEP_RATES {
+        let events = keys.events(paced_count(rate, profile.keyed_window_ms));
+        let (samples, elapsed) = paced(client.clone(), rate, events).await?;
+        metrics.push(metric(
+            &format!("keyed-append-durable-{rate}ps"),
+            samples,
+            elapsed,
+            None,
+        ));
+    }
+
+    // Unique keys back to back.
+    let saturated = keys.events(profile.keyed_saturated_operations);
+    let saturated_start = Instant::now();
+    let mut saturated_samples = Vec::with_capacity(saturated.len());
+    for event in &saturated {
+        let started = Instant::now();
+        keyed_append(&client, event).await?;
+        saturated_samples.push(started.elapsed());
+    }
+    metrics.push(metric(
+        "keyed-append-durable-saturated",
+        saturated_samples,
+        saturated_start.elapsed(),
+        None,
+    ));
+
+    // Open loop: each send starts at its scheduled time whatever is still in
+    // flight, and its latency counts from that time, so a slow commit shows
+    // up in the writes queued behind it.
+    let events = keys.events(paced_count(KEYED_OPEN_LOOP_RATE, profile.keyed_window_ms));
+    let (samples, elapsed) = open_loop(client.clone(), KEYED_OPEN_LOOP_RATE, events).await?;
+    metrics.push(metric(
+        &format!("keyed-append-durable-open-loop-{KEYED_OPEN_LOOP_RATE}ps"),
+        samples,
+        elapsed,
+        None,
+    ));
+
+    let resources = sampler.finish()?;
+    let storage_bytes = directory_size(temp.path())?;
+    let spool_bytes = file_size(&temp.path().join("spool.ndjson"));
+    runtime.shutdown().await?;
+    Ok(WorkloadGroup {
+        name: KEYED_DURABLE_GROUP.into(),
+        description: "Keyed durable appends (an fsync per commit) beside ordinary appends on one \
+                      project: the ext4 release gate"
+            .into(),
+        metrics,
+        resources,
+        storage_bytes,
+        spool_bytes,
+        durability: Some(durability),
+    })
+}
+
+/// Writes a step at `rate`/s sends over `window_ms`, never fewer than one.
+fn paced_count(rate: u32, window_ms: u64) -> usize {
+    usize::try_from(u64::from(rate) * window_ms / 1000)
+        .unwrap_or(usize::MAX)
+        .max(1)
+}
+
+/// Send `events` at `rate`/s, closed loop: each send waits for its tick and
+/// for the previous send, so a slow commit delays the ones after it.
+async fn paced(
+    client: Client,
+    rate: u32,
+    events: Vec<GenericEvent>,
+) -> Result<(Vec<Duration>, Duration), BoxError> {
+    let period = Duration::from_secs(1) / rate;
+    let start = tokio::time::Instant::now();
+    let mut samples = Vec::with_capacity(events.len());
+    for (tick, event) in (0u32..).zip(&events) {
+        tokio::time::sleep_until(start + period * tick).await;
+        let started = Instant::now();
+        keyed_append(&client, event).await?;
+        samples.push(started.elapsed());
+    }
+    Ok((samples, start.elapsed()))
+}
+
+/// Send `events` at `rate`/s, open loop, measuring each from its scheduled
+/// send time.
+async fn open_loop(
+    client: Client,
+    rate: u32,
+    events: Vec<GenericEvent>,
+) -> Result<(Vec<Duration>, Duration), BoxError> {
+    let period = Duration::from_secs(1) / rate;
+    let start = tokio::time::Instant::now();
+    let mut sends = Vec::with_capacity(events.len());
+    for (tick, event) in (0u32..).zip(events) {
+        let client = client.clone();
+        let scheduled = start + period * tick;
+        sends.push(tokio::spawn(async move {
+            tokio::time::sleep_until(scheduled).await;
+            keyed_append(&client, &event).await?;
+            Ok::<Duration, BoxError>(scheduled.elapsed())
+        }));
+    }
+    let mut samples = Vec::with_capacity(sends.len());
+    for send in sends {
+        samples.push(send.await??);
+    }
+    Ok((samples, start.elapsed()))
+}
+
+async fn keyed_append(
+    client: &Client,
+    event: &GenericEvent,
+) -> Result<kindling_client::GenericEventReceipt, BoxError> {
+    Ok(client
+        .append_generic_event(event, &GenericEventOptions::default())
+        .await?)
+}
+
+/// Unique keys for one group run.
+#[derive(Default)]
+struct KeySequence {
+    next: usize,
+}
+
+impl KeySequence {
+    fn next_event(&mut self) -> GenericEvent {
+        let key = format!("bench-key-{:08}", self.next);
+        self.next += 1;
+        GenericEvent {
+            envelope_version: 1,
+            schema_name: "bench.keyed-durable".into(),
+            schema_version: 1,
+            payload: format!(
+                "{{\"bench\":\"keyed-durable\",\"key\":\"{key}\",\"pad\":\"{}\"}}",
+                "x".repeat(192)
+            )
+            .into_bytes(),
+            key,
+            scope_ids: ScopeIds::default(),
+        }
+    }
+
+    fn events(&mut self, count: usize) -> Vec<GenericEvent> {
+        (0..count).map(|_| self.next_event()).collect()
+    }
 }
 
 fn metric(

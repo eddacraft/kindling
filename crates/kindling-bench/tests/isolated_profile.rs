@@ -21,6 +21,9 @@ fn isolated_run_honours_a_customized_profile() {
         concurrent_writers: 1,
         writes_per_task: 1,
         spool_operations: 1,
+        keyed_window_ms: 100,
+        keyed_replays: 3,
+        keyed_saturated_operations: 2,
     };
     let json = serde_json::to_string(&profile).expect("serialize profile");
 

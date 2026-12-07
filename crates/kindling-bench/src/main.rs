@@ -1,38 +1,61 @@
 use std::error::Error;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kindling_bench::cli::utf8_arg;
+use kindling_bench::gate;
 use kindling_bench::profile::Profile;
-use kindling_bench::workloads::{self, MeasurementMode};
+use kindling_bench::workloads::{self, MeasurementMode, RunOptions, KEYED_DURABLE_GROUP};
+
+/// Exit status when the release gate fails or durability was not measured.
+const GATE_FAILED_EXIT: i32 = 2;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Every argument here is text, so check them all before parsing any.
-    let args = std::env::args_os()
-        .skip(1)
-        .map(|arg| utf8_arg(&arg).map(String::from))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut args = args.into_iter();
+    // Text arguments are checked as they are read; `--data-dir` stays an OS
+    // string so the filesystem decides whether it can use the path.
+    let mut args = std::env::args_os().skip(1);
+    let text = |arg: Option<OsString>, flag: &str| -> Result<String, String> {
+        let arg = arg.ok_or_else(|| format!("{flag} requires a value"))?;
+        utf8_arg(&arg).map(String::from)
+    };
     let mut profile_name: Option<String> = None;
     let mut profile_json: Option<String> = None;
     let mut pretty = false;
     let mut only_group: Option<String> = None;
-    let mut mode = MeasurementMode::InProcess;
+    let mut runs: Option<usize> = None;
+    let mut opts = RunOptions::default();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--profile" => {
-                profile_name = Some(args.next().ok_or("--profile requires a value")?);
-            }
-            "--profile-json" => {
-                profile_json = Some(args.next().ok_or("--profile-json requires a value")?);
-            }
+        match utf8_arg(&arg)? {
+            "--profile" => profile_name = Some(text(args.next(), "--profile")?),
+            "--profile-json" => profile_json = Some(text(args.next(), "--profile-json")?),
             "--pretty" => pretty = true,
-            "--only-group" => {
-                only_group = Some(args.next().ok_or("--only-group requires a value")?);
+            "--only-group" => only_group = Some(text(args.next(), "--only-group")?),
+            "--runs" => {
+                let value = text(args.next(), "--runs")?;
+                runs = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .ok_or_else(|| format!("--runs needs a positive count, got '{value}'"))?,
+                );
             }
-            "--isolated-process" => mode = MeasurementMode::IsolatedChild,
+            "--data-dir" => {
+                let dir = PathBuf::from(args.next().ok_or("--data-dir requires a value")?);
+                if !dir.is_dir() {
+                    return Err(
+                        format!("--data-dir {}: not an existing directory", dir.display()).into(),
+                    );
+                }
+                opts.data_dir = Some(dir);
+            }
+            "--isolated-process" => opts.mode = MeasurementMode::IsolatedChild,
             "--measurement-scope" => {
-                let scope = args.next().ok_or("--measurement-scope requires a value")?;
-                mode = match scope.as_str() {
+                let scope = text(args.next(), "--measurement-scope")?;
+                opts.mode = match scope.as_str() {
                     "in-process" => MeasurementMode::InProcess,
                     "isolated-child" => MeasurementMode::IsolatedChild,
                     other => {
@@ -52,7 +75,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                        --isolated-process     each group runs in a fresh child process\n\
                        --only-group NAME      run one group and emit its JSON (child entry)\n\
                        --profile-json JSON    full Profile as JSON for isolated children (not with --profile)\n\
-                       --measurement-scope S  in-process|isolated-child (label + mode)"
+                       --measurement-scope S  in-process|isolated-child (label + mode)\n\
+                     \n\
+                     Data and the release gate:\n\
+                       --data-dir PATH        create each group's temporary home under PATH\n\
+                       --runs N               with --only-group keyed-durable: run N times and\n\
+                                              evaluate the ext4 gate (exit 2 on fail or tmpfs)"
                 );
                 return Ok(());
             }
@@ -70,22 +98,61 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     };
 
-    if let Some(group) = only_group {
-        // Child entrypoint: one group, labelled with the requested scope.
-        let report = workloads::run_group(profile, &group, mode).await?;
-        if pretty {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("{}", serde_json::to_string(&report)?);
+    if let Some(runs) = runs {
+        if only_group.as_deref() != Some(KEYED_DURABLE_GROUP) {
+            return Err(format!("--runs needs --only-group {KEYED_DURABLE_GROUP}").into());
+        }
+        let mut results = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            results.push(
+                workloads::run_group_with(profile.clone(), KEYED_DURABLE_GROUP, &opts).await?,
+            );
+        }
+        let verdict = gate::evaluate(&results)?;
+        let report = serde_json::json!({
+            "schemaVersion": 1,
+            "generatedAtEpochMs": SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+            "profile": profile,
+            "system": {
+                "os": std::env::consts::OS,
+                "architecture": std::env::consts::ARCH,
+                "logicalCpus": std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get),
+                "releaseBuild": !cfg!(debug_assertions),
+            },
+            "runs": results,
+            "gate": verdict,
+        });
+        print_json(&report, pretty)?;
+        eprintln!(
+            "keyed-durable gate: {:?}: {}",
+            verdict.outcome, verdict.reason
+        );
+        if !verdict.outcome.exit_ok() {
+            std::io::stdout().flush()?;
+            std::process::exit(GATE_FAILED_EXIT);
         }
         return Ok(());
     }
 
-    let report = workloads::run_with_mode(profile, mode).await?;
+    if let Some(group) = only_group {
+        // Child entrypoint: one group, labelled with the requested scope.
+        let report = workloads::run_group_with(profile, &group, &opts).await?;
+        return print_json(&report, pretty);
+    }
+
+    let report = workloads::run_with_options(profile, &opts).await?;
+    print_json(&report, pretty)
+}
+
+fn print_json<T: serde::Serialize>(
+    value: &T,
+    pretty: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if pretty {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", serde_json::to_string_pretty(value)?);
     } else {
-        println!("{}", serde_json::to_string(&report)?);
+        println!("{}", serde_json::to_string(value)?);
     }
     Ok(())
 }
