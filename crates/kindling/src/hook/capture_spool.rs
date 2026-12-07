@@ -382,7 +382,12 @@ mod tests {
                 once.scope_ids.session_id.as_deref().unwrap(),
                 twice.scope_ids.session_id.as_deref().unwrap(),
             );
-            assert!(reveals_nothing(s1, s2), "session: {s1:?} -> {s2:?}");
+            // Name the case, not the values: the seeded generator reproduces
+            // it, and scope values are not printed from a masking test.
+            assert!(
+                reveals_nothing(s1, s2),
+                "session id: a second pass revealed text in generated case {case}"
+            );
             let (p1, p2) = (
                 once.provenance.as_ref().unwrap()["note"]
                     .as_str()
