@@ -38,9 +38,11 @@ status and acceptance detail.
 
 ## What's next
 
-- **KINTEG-015d is Ready; 015e follows it.** No release is cut from `main` until
-  015d merges; any 0.4.x patch comes from `release/0.4`. `generic-event@1` stays
-  unadvertised until 015d and is never supported by 0.4.x.
+- **KINTEG-016 is Ready; 015e follows it.** KINTEG-015d has merged, so `main`
+  advertises `generic-event@1` and carries the unreleased 0.5.0 contract.
+  0.5.0 is cut by 015e, which needs 016 and the `keyed-durable` bench group; any
+  0.4.x patch still comes from `release/0.4`. 0.4.x never supports
+  `generic-event@1`.
 - **Native and release acceptance:** PORT-010/014/015 and C0/C2/C12 still need
   native install, plugin and editor receipts, the demo embed and external-docs
   evidence. Release assets alone do not prove those journeys.
