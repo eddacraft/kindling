@@ -97,7 +97,9 @@ pub use config::{
 pub use context::{PreCompactContextOptions, SessionStartContextOptions};
 
 pub use error::ClientError;
-pub use generic_event::{AppendEventError, GenericEventOptions, LookupEventError};
+pub use generic_event::{
+    AppendEventError, ForgetEventError, GenericEventOptions, LookupEventError,
+};
 #[cfg(feature = "spool")]
 pub use spool::{SpoolConfig, SpoolError, SpoolStatus, SpooledClient};
 

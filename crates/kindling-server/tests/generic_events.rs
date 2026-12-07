@@ -11,6 +11,7 @@ const PROJECT_A: &str = "/test/kindling/keyed-a";
 const PROJECT_B: &str = "/test/kindling/keyed-b";
 const APPEND: &str = "/v1/generic-events";
 const LOOKUP: &str = "/v1/generic-events/lookup";
+const FORGET: &str = "/v1/generic-events/forget";
 
 fn envelope() -> Value {
     json!({
@@ -372,7 +373,7 @@ async fn wire_conflict_tombstone_and_digest_mismatch() {
     )
     .await;
 
-    // The public forget route ships in 015d. Seed its resulting state directly.
+    // Forget through the service to pin redactedAt; the route uses the wall clock.
     service
         .lock()
         .unwrap()
@@ -537,4 +538,152 @@ async fn health_advertises_keyed_limits_under_the_test_feature_only() {
         capability.features.last().unwrap().limits,
         Some(json!("future shape"))
     );
+}
+
+#[tokio::test]
+async fn forget_route_tombstones_once_and_keeps_the_key_reserved() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+    let key = json!({ "schemaName": "example.audit", "key": "event-1" });
+
+    let (status, missing) = post(&router, FORGET, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing, json!({ "state": "notFound" }));
+
+    let (status, receipt) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, first) = post(&router, FORGET, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let redacted_at = first["redactedAt"].as_i64().expect("redactedAt");
+    assert!(redacted_at >= receipt["committedAt"].as_i64().unwrap());
+    assert_eq!(
+        first,
+        json!({ "state": "redacted", "receipt": receipt, "redactedAt": redacted_at })
+    );
+
+    let (status, repeat) = post(&router, FORGET, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        repeat, first,
+        "a repeat forget keeps the original redactedAt"
+    );
+
+    let (status, lookup) = post(&router, LOOKUP, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lookup, first);
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::CONFLICT,
+        "key_redacted",
+        json!({ "existing": receipt, "redactedAt": redacted_at }),
+    )
+    .await;
+
+    let (status, other) = post(&router, FORGET, Some(PROJECT_B), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        other,
+        json!({ "state": "notFound" }),
+        "keys are per project"
+    );
+}
+
+#[tokio::test]
+async fn forget_route_rejects_bad_requests_and_reports_unwritten_tombstones() {
+    use kindling_service::GenericEventServiceSettings;
+    use std::time::Duration;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let router = build_router(state.clone(), None);
+    let key = json!({ "schemaName": "example.audit", "key": "event-1" });
+
+    assert_error(
+        &router,
+        FORGET,
+        None,
+        key.clone(),
+        StatusCode::BAD_REQUEST,
+        "missing_project",
+        Value::Null,
+    )
+    .await;
+    assert_error(
+        &router,
+        FORGET,
+        Some(PROJECT_A),
+        json!({ "schemaName": "example.audit", "key": "bad key" }),
+        StatusCode::BAD_REQUEST,
+        "invalid_envelope",
+        json!({ "field": "key" }),
+    )
+    .await;
+    assert_error(
+        &router,
+        FORGET,
+        Some(PROJECT_A),
+        json!({ "schemaName": "Example", "key": "event-1" }),
+        StatusCode::BAD_REQUEST,
+        "invalid_envelope",
+        json!({ "field": "schemaName" }),
+    )
+    .await;
+
+    let (status, _) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let service = state.service_for(PROJECT_A).unwrap();
+    service
+        .lock()
+        .unwrap()
+        .set_generic_event_settings(GenericEventServiceSettings {
+            keyed_busy_timeout: Duration::from_millis(10),
+            ..Default::default()
+        });
+
+    let external = kindling_service::KindlingService::open(&kindling_store::project_db_path(
+        home.path(),
+        PROJECT_A,
+    ))
+    .unwrap();
+    let external_conn = external.store().connection();
+    external_conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_error(
+        &router,
+        FORGET,
+        Some(PROJECT_A),
+        key.clone(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "store_busy",
+        Value::Null,
+    )
+    .await;
+    external_conn.execute_batch("ROLLBACK").unwrap();
+
+    service
+        .lock()
+        .unwrap()
+        .store()
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_forget BEFORE UPDATE ON generic_events \
+         BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+        )
+        .unwrap();
+    assert_error(
+        &router,
+        FORGET,
+        Some(PROJECT_A),
+        key.clone(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "commit_failed",
+        Value::Null,
+    )
+    .await;
+    let (status, found) = post(&router, LOOKUP, Some(PROJECT_A), key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(found["state"], "found", "no tombstone was written");
 }

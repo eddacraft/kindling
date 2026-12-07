@@ -14,12 +14,14 @@ use axum::{Json, Router};
 use kindling_service::{
     validate_key_request, validate_keyed_append, KeyedAppend, KeyedError, LookupFailure,
 };
-use kindling_types::{GenericEventLookup, GenericEventReceipt, GENERIC_EVENT_MAX_PAYLOAD_BYTES};
+use kindling_types::{
+    GenericEventForget, GenericEventLookup, GenericEventReceipt, GENERIC_EVENT_MAX_PAYLOAD_BYTES,
+};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
 use crate::handlers::project_root;
-use crate::state::{AppState, KeyedTaskError};
+use crate::state::{wall_clock_ms, AppState, KeyedTaskError};
 
 /// Base64 expansion plus room for the rest of the envelope and JSON framing.
 const BODY_LIMIT: usize = 4 * (GENERIC_EVENT_MAX_PAYLOAD_BYTES as usize).div_ceil(3) + 16 * 1024;
@@ -28,6 +30,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/generic-events", post(append))
         .route("/v1/generic-events/lookup", post(lookup))
+        .route("/v1/generic-events/forget", post(forget))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -66,22 +69,10 @@ async fn append(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<GenericEventReceipt>), WireError> {
     let (root, event) = extract_request(&state, &headers, body, validate_keyed_append).await?;
-    let outcome = state.keyed_append(root, event).await.map_err(|failure| {
-        let error = match failure {
-            KeyedTaskError::OpenBusy => KeyedError::StoreBusy,
-            KeyedTaskError::OpenProject | KeyedTaskError::PrepareFailed => {
-                KeyedError::CommitFailed {
-                    message: String::new(),
-                }
-            }
-            // A task may have finished the write before failing to return.
-            KeyedTaskError::WorkerFailed => KeyedError::CommitIndeterminate {
-                message: String::new(),
-            },
-        };
-        state.keyed_metrics.record_error(&error);
-        WireError::from_service(&error)
-    })?;
+    let outcome = state
+        .keyed_append(root, event)
+        .await
+        .map_err(|failure| write_task_error(&state, failure))?;
     let (status, receipt) = match outcome.map_err(|err| WireError::from_service(&err))? {
         KeyedAppend::Inserted(receipt) => (StatusCode::CREATED, receipt),
         KeyedAppend::Replayed(receipt) => (StatusCode::OK, receipt),
@@ -124,6 +115,54 @@ async fn lookup(
     outcome
         .map(Json)
         .map_err(|err| WireError::from_service(&err))
+}
+
+async fn forget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<GenericEventForget>, WireError> {
+    let (root, request) = extract_request(&state, &headers, body, |request: &KeyRequest| {
+        validate_key_request(&request.schema_name, &request.key)
+    })
+    .await?;
+    let metrics = state.keyed_metrics.clone();
+    let outcome = state
+        .keyed(root, move |service, busy_limit| {
+            let outcome = service.forget_generic_event_with_busy_timeout(
+                &request.schema_name,
+                &request.key,
+                wall_clock_ms(),
+                busy_limit,
+            );
+            metrics.record_suspect(service.generic_events_suspect());
+            if let Err(err) = &outcome {
+                metrics.record_error(err);
+            }
+            outcome
+        })
+        .await
+        .map_err(|failure| write_task_error(&state, failure))?;
+    outcome
+        .map(Json)
+        .map_err(|err| WireError::from_service(&err))
+}
+
+/// Map a keyed append or forget task failure to its wire error.
+fn write_task_error(state: &AppState, failure: KeyedTaskError) -> WireError {
+    let error = match failure {
+        KeyedTaskError::OpenBusy => KeyedError::StoreBusy,
+        // The operation never ran, so nothing was written.
+        KeyedTaskError::OpenProject | KeyedTaskError::PrepareFailed => KeyedError::CommitFailed {
+            message: String::new(),
+        },
+        // A task may have finished the write before failing to return.
+        KeyedTaskError::WorkerFailed => KeyedError::CommitIndeterminate {
+            message: String::new(),
+        },
+    };
+    state.keyed_metrics.record_error(&error);
+    WireError::from_service(&error)
 }
 
 async fn extract_request<T: DeserializeOwned + Send + 'static>(

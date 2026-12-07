@@ -799,11 +799,25 @@ impl KindlingService {
         key: &str,
         now: Timestamp,
     ) -> Result<GenericEventForget, KeyedError> {
+        self.forget_generic_event_with_busy_timeout(schema_name, key, now, None)
+    }
+
+    /// Forget with the remaining SQLite wait capped by the caller's budget.
+    #[doc(hidden)]
+    pub fn forget_generic_event_with_busy_timeout(
+        &mut self,
+        schema_name: &str,
+        key: &str,
+        now: Timestamp,
+        busy_limit: Option<Duration>,
+    ) -> Result<GenericEventForget, KeyedError> {
         validate_key_request(schema_name, key)?;
         if self.store.is_readonly() {
             return Err(read_only_write());
         }
-        let budget = KeyedBusyBudget::new(self.keyed.settings.keyed_busy_timeout);
+        let configured_busy = self.keyed.settings.keyed_busy_timeout;
+        let busy = busy_limit.map_or(configured_busy, |limit| limit.min(configured_busy));
+        let budget = KeyedBusyBudget::new(busy);
         self.reopen_if_pending(&budget);
         self.run_barrier(&budget);
         let suspect = self.keyed.suspect;
@@ -1254,6 +1268,32 @@ mod tests {
     }
 
     // ===== forget =====
+
+    #[test]
+    fn forget_caps_its_busy_wait_by_the_callers_limit() {
+        let (_dir, path, mut writer) = file_service();
+        inserted(writer.append_generic_event(PID, &event("k", b"x"), T0));
+        let external = KindlingService::open(&path).unwrap();
+        let external = external.store().connection();
+        external.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let limit = Duration::from_millis(100);
+        let started = Instant::now();
+        let result =
+            writer.forget_generic_event_with_busy_timeout("example.audit", "k", T0, Some(limit));
+        let elapsed = started.elapsed();
+        external.execute_batch("ROLLBACK").unwrap();
+
+        assert_eq!(result, Err(KeyedError::StoreBusy));
+        assert!(
+            elapsed < DEFAULT_KEYED_BUSY_TIMEOUT / 2,
+            "forget ignored the caller's busy limit: {elapsed:?}"
+        );
+        assert!(matches!(
+            writer.forget_generic_event("example.audit", "k", T0 + 1),
+            Ok(GenericEventForget::Redacted { redacted_at, .. }) if redacted_at == T0 + 1
+        ));
+    }
 
     #[test]
     fn forget_tombstones_once_and_a_later_append_is_key_redacted() {
