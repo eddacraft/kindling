@@ -371,7 +371,12 @@ impl SpooledClient {
     pub fn with_config(client: Client, config: SpoolConfig) -> Self {
         let runtime = load_runtime_sidecar(&config.spool_path);
         let pending_count = initial_pending_count(&config.spool_path);
-        let last_retention_check_ms = runtime.last_retention_check_ms.unwrap_or(0);
+        // A persisted time in the future (clock stepped back, edited sidecar)
+        // would suppress the age check until the clock caught up: ignore it.
+        let last_retention_check_ms = runtime
+            .last_retention_check_ms
+            .filter(|&t| t <= now_ms())
+            .unwrap_or(0);
         Self {
             client,
             spool_path: config.spool_path,
@@ -797,7 +802,7 @@ impl SpooledClient {
             delta.malformed_dropped = delta
                 .malformed_dropped
                 .saturating_add(malformed_dropped as u64);
-            rt.last_retention_check_ms = Some(rt.last_retention_check_ms.unwrap_or(now).max(now));
+            rt.last_retention_check_ms = Some(now);
         })
         .await;
         Ok(())

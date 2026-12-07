@@ -1328,9 +1328,13 @@ async fn entry_appended_during_flush_survives_the_commit() {
 
     // Wait until the replay request is in flight, then append from a second
     // writer on the same spool path.
-    tokio::task::spawn_blocking(move || received_rx.recv().expect("replay reached the daemon"))
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        received_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("replay reached the daemon")
+    })
+    .await
+    .unwrap();
     let other = SpooledClient::new(
         down_client(dir.path().join("nope.sock"), PROJECT),
         spool_path.clone(),
@@ -1445,4 +1449,66 @@ async fn retention_check_time_is_persisted_in_the_sidecar() {
         v["lastRetentionCheckMs"].as_i64().is_some(),
         "sidecar must carry lastRetentionCheckMs: {sidecar}"
     );
+}
+
+fn write_retention_sidecar(spool_path: &std::path::Path, last_check_ms: i64) {
+    let mut sidecar = spool_path.as_os_str().to_owned();
+    sidecar.push(".status.json");
+    std::fs::write(
+        sidecar,
+        serde_json::json!({ "replayAttempts": 0, "lastRetentionCheckMs": last_check_ms })
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// A fresh client loads the persisted check time, so it skips an age check
+/// another process ran under a second ago.
+#[tokio::test]
+async fn fresh_client_honours_a_recent_persisted_retention_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_spool_dir, spool_path) = spool_tempdir();
+    let now = now_ms();
+    write_spool(
+        &spool_path,
+        &[spool_entry("ancient", Some(now - 10 * DAY_MS))],
+    );
+    write_retention_sidecar(&spool_path, now);
+
+    let down = SpooledClient::with_config(
+        down_client(dir.path().join("nope.sock"), PROJECT),
+        SpoolConfig::new(spool_path.clone()).with_max_age_ms(7 * DAY_MS),
+    );
+    down.append_observation(message_input("new"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(spool_contents(&spool_path), vec!["ancient", "new"]);
+}
+
+/// A persisted check time in the future (the clock stepped back) must not
+/// switch the age check off.
+#[tokio::test]
+async fn future_persisted_retention_check_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_spool_dir, spool_path) = spool_tempdir();
+    let now = now_ms();
+    write_spool(
+        &spool_path,
+        &[spool_entry("ancient", Some(now - 10 * DAY_MS))],
+    );
+    write_retention_sidecar(&spool_path, now + DAY_MS);
+
+    let down = SpooledClient::with_config(
+        down_client(dir.path().join("nope.sock"), PROJECT),
+        SpoolConfig::new(spool_path.clone()).with_max_age_ms(7 * DAY_MS),
+    );
+    down.append_observation(message_input("new"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(spool_contents(&spool_path), vec!["new"]);
+    let sidecar: Value = serde_json::from_str(
+        &std::fs::read_to_string(_spool_dir.path().join("spool.ndjson.status.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(sidecar["lastRetentionCheckMs"].as_i64().unwrap() <= now_ms());
 }

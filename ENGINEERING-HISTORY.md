@@ -738,8 +738,9 @@ at each release; older distribution approaches may now be superseded.
     sidecar the same way. Before, each client persisted its construction-time
     snapshot plus its own increments, so the last writer erased the other
     client's counts. `lastRetentionCheckMs` is now kept in the sidecar and
-    loaded at construction, so a new process (one per hook) does not re-read
-    the spool for the age check on its first outage append. Old sidecars
+    loaded at construction, so a new process (one per hook) skips an age
+    check another process ran less than a second ago. A persisted time in the
+    future is ignored, so a clock stepped back cannot switch the check off. Old sidecars
     still load; both new fields are `#[serde(default)]`.
   - `append_to_spool` no longer wraps the "unknown" pending-count sentinel
     (`usize::MAX`) to 0 when it adds one.
