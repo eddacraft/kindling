@@ -667,6 +667,28 @@ at each release; older distribution approaches may now be superseded.
   vitest-related alerts (`@vitest/mocker`, `tinypool`) were closed separately
   by the Dependabot vitest 5.1 bump.
 
+- **Windows output-path guard compares file identity (#431).**
+  `crates/kindling/src/commands/output_path.rs` compared `dev`/`ino` on Unix
+  only. On Windows, `same_file_handle` returned `false` and the pre-check
+  relied on `canonicalize`, which doesn't unify hard links, so a distinct
+  hard-link name for the database reached `set_len(0)` in
+  `open_output_verified`. Both checks now use the `same-file` crate (already
+  in the lockfile via walkdir; now a direct dependency of
+  `eddacraft-kindling`): `is_same_file` for the path pre-check (only when
+  the output already exists as a regular file, because reading identity opens
+  the path and opening a FIFO for reading blocks until a writer appears;
+  blind verification caught `export out.fifo` hanging), and
+  `Handle::from_file` on a clone of the opened handle against
+  `Handle::from_path(db)` after open. Those compare `dev`/`ino` on Unix and
+  volume serial plus file index (`GetFileInformationByHandle`) on Windows.
+  `same_file_handle` now returns `Option<bool>`, and a regular file whose
+  identity can't be read is refused instead of truncated. Special files
+  (`/dev/null`, `NUL`) are never truncated and stay allowed. The hard-link
+  unit and CLI tests (`export_security.rs`) are no longer `cfg(unix)`, and
+  the existing `windows-latest` job in `rust.yml` now runs them natively.
+  Symlink tests stay Unix-only, because creating a symlink on Windows needs
+  a privilege the runner can't be assumed to hold.
+
 ### Fixed
 
 - **`kindling wrap` bounds pipe draining after the child exits (#385).**
@@ -686,6 +708,28 @@ at each release; older distribution approaches may now be superseded.
   and the pre-exit output captured) and one that writes within the grace
   period (captured). Unit tests cover the timeout, completion and
   dropped-sender paths.
+
+- **Provenance sanitizing keeps values whose keys collide (#402).**
+  `sanitize_provenance_map` in `crates/kindling-service/src/filter/secrets.rs`
+  inserted each sanitized key straight into the output map, so two distinct
+  keys that sanitize to the same text (two token-shaped keys masked to
+  `[REDACTED]`, or URL keys whose query strings are stripped) left only the
+  later value. A new `ProvenanceKeyNames` gives the first key in input order (provenance maps keep insertion order
+  through serde_json's `preserve_order`) the sanitized name and each later
+  collider the first free `~N` suffix from `~2`. It skips names already
+  written and the sanitized name of every key in the map, so a suffix never
+  displaces a later key. The suffix comes from masked text only, so it leaks
+  nothing, and the rule applies at every nesting level. Rejecting the
+  observation or merging values into an array were rejected: rejection would
+  start failing hook writes that used to succeed, and merging changes the
+  value's type. The search for a free suffix resumes from a per-name cursor
+  rather than restarting at `~2`: a passed-over name is in the output or the
+  reserved set, neither of which shrinks, so it never becomes free again.
+  That keeps the work linear. Restarting per key was quadratic: blind
+  verification measured 94 s for 40k colliding keys in a release build. Service
+  tests cover top-level and nested collisions, URL-strip collisions, a literal
+  `~2` key before and after the colliders, unchanged redaction evidence, and
+  20k colliding keys under a 30 s bound (about 2 s in a debug build).
 
 - **`kindling wrap` stops relaying when the downstream pipe closes (#399).**
   `drain` in `crates/kindling/src/commands/wrap.rs` discarded the

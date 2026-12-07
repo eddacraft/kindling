@@ -6,6 +6,7 @@
 //! `:` or `=` is replaced by everything before the first separator plus
 //! `=[REDACTED]`; any other match is replaced wholesale.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use kindling_types::{Observation, ObservationKind, RedactionEvidence, ScopeIds};
@@ -135,11 +136,13 @@ fn sanitize_provenance_map(
     map: &Map<String, Value>,
     redaction: &mut RedactionEvidence,
 ) -> Map<String, Value> {
+    let clean_keys: Vec<String> = map.keys().map(|k| clean_provenance_key(k)).collect();
+    let mut names = ProvenanceKeyNames::new(&clean_keys);
     let mut out = Map::with_capacity(map.len());
-    for (key, value) in map {
+    for ((key, value), clean_key) in map.iter().zip(clean_keys) {
         let (_, key_ev) = mask_secrets_with_evidence(key);
         merge_evidence(redaction, key_ev);
-        let clean_key = mask_secrets(&sanitize_command_assignments(&sanitize_urls_in_text(key)));
+        let clean_key = names.claim(clean_key, &out);
 
         if key == "command" || key == "cmd" {
             match value {
@@ -186,6 +189,57 @@ fn sanitize_provenance_map(
         out.insert(clean_key, sanitize_provenance_value(value, redaction));
     }
     out
+}
+
+/// The persisted form of a provenance key: URLs, command assignments, and
+/// secrets masked, as for any other provenance text.
+fn clean_provenance_key(key: &str) -> String {
+    mask_secrets(&sanitize_command_assignments(&sanitize_urls_in_text(key)))
+}
+
+/// Gives each sanitized provenance key in one map a distinct name (GH-402).
+///
+/// Distinct original keys can mask to the same text, such as two token-shaped
+/// keys that both become `[REDACTED]`. Inserting both would silently replace
+/// one value with the other. Instead the first key in input order keeps the
+/// sanitized name and each later one gets the first free `~N` suffix (from
+/// `~2`), skipping names already written and names another key sanitizes to.
+/// The suffix is derived from the masked text alone, so it never exposes the
+/// original key.
+struct ProvenanceKeyNames {
+    /// Every key's sanitized form, so a suffix never takes a name a later key
+    /// would otherwise keep.
+    reserved: HashSet<String>,
+    /// The next suffix to try per sanitized name. A candidate passed over is
+    /// in `out` or `reserved`, and neither ever shrinks, so it can never
+    /// become free again; resuming here keeps the work linear in the number
+    /// of keys, however many collide.
+    next_suffix: HashMap<String, usize>,
+}
+
+impl ProvenanceKeyNames {
+    fn new(clean_keys: &[String]) -> Self {
+        Self {
+            reserved: clean_keys.iter().cloned().collect(),
+            next_suffix: HashMap::new(),
+        }
+    }
+
+    /// The name to store `clean_key` under, given the entries already in
+    /// `out`.
+    fn claim(&mut self, clean_key: String, out: &Map<String, Value>) -> String {
+        if !out.contains_key(&clean_key) {
+            return clean_key;
+        }
+        let next = self.next_suffix.entry(clean_key.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{clean_key}~{next}");
+            *next += 1;
+            if !out.contains_key(&candidate) && !self.reserved.contains(&candidate) {
+                return candidate;
+            }
+        }
+    }
 }
 
 fn sanitize_provenance_value(value: &Value, redaction: &mut RedactionEvidence) -> Value {

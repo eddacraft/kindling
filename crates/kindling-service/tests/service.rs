@@ -1317,6 +1317,131 @@ fn append_observation_sanitizes_provenance_and_scope_ids_at_service_boundary() {
     );
 }
 
+/// A synthetic GitHub-token-shaped string, built at runtime so the source holds
+/// no token literal. The service masks it wholesale to `[REDACTED]`.
+fn fake_github_token(fill: char) -> String {
+    format!("ghp_{}", fill.to_string().repeat(36))
+}
+
+#[test]
+fn append_observation_keeps_provenance_values_whose_keys_collide_after_masking() {
+    // GH-402: distinct keys that mask to the same text must not overwrite
+    // each other. The first keeps the masked key; later ones get a
+    // deterministic `~N` suffix that skips names already in the map.
+    let svc = service();
+    let mut input = obs_input("Tool: Bash\n\n$ ls", session_scope("prov-collide"));
+    let mut nested = serde_json::Map::new();
+    nested.insert(fake_github_token('C'), serde_json::json!(1));
+    nested.insert(fake_github_token('D'), serde_json::json!(2));
+    let mut provenance = serde_json::Map::new();
+    provenance.insert(fake_github_token('A'), serde_json::json!("first"));
+    provenance.insert(fake_github_token('B'), serde_json::json!("second"));
+    provenance.insert("[REDACTED]~2".to_string(), serde_json::json!("literal"));
+    provenance.insert("nested".to_string(), serde_json::Value::Object(nested));
+    input.provenance = Some(provenance);
+
+    let outcome = svc
+        .append_observation(input, AppendObservationOptions::default())
+        .expect("append");
+    let stored = svc
+        .get_observation(&outcome.observation.id)
+        .expect("get")
+        .expect("present");
+
+    let keys: Vec<&str> = stored.provenance.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["[REDACTED]", "[REDACTED]~3", "[REDACTED]~2", "nested"]
+    );
+    assert_eq!(stored.provenance["[REDACTED]"], serde_json::json!("first"));
+    assert_eq!(
+        stored.provenance["[REDACTED]~3"],
+        serde_json::json!("second")
+    );
+    assert_eq!(
+        stored.provenance["[REDACTED]~2"],
+        serde_json::json!("literal")
+    );
+    assert_eq!(
+        stored.provenance["nested"],
+        serde_json::json!({ "[REDACTED]": 1, "[REDACTED]~2": 2 })
+    );
+    let rendered = serde_json::to_string(&stored.provenance).unwrap();
+    assert!(!rendered.contains("ghp_"));
+    // Redaction evidence still counts every masked key.
+    assert_eq!(outcome.redaction.count, 4);
+    assert_eq!(outcome.redaction.classes, ["githubToken"]);
+}
+
+#[test]
+fn append_observation_suffixes_keys_that_collide_without_secrets() {
+    // GH-402: keys collide through URL sanitizing too, not only through
+    // secret masking. A literal `~2` key placed before the colliders keeps
+    // its name, and the suffix skips it.
+    let svc = service();
+    let mut input = obs_input("Tool: Bash\n\n$ ls", session_scope("prov-collide-url"));
+    input.provenance = serde_json::json!({
+        "https://example.com/x~2": "literal",
+        "https://example.com/x?a=1": "first",
+        "https://example.com/x?a=2": "second"
+    })
+    .as_object()
+    .cloned();
+
+    let outcome = svc
+        .append_observation(input, AppendObservationOptions::default())
+        .expect("append");
+    let stored = svc
+        .get_observation(&outcome.observation.id)
+        .expect("get")
+        .expect("present");
+    assert_eq!(
+        serde_json::Value::Object(stored.provenance.clone()),
+        serde_json::json!({
+            "https://example.com/x~2": "literal",
+            "https://example.com/x": "first",
+            "https://example.com/x~3": "second"
+        })
+    );
+}
+
+#[test]
+fn append_observation_keeps_every_value_when_many_keys_collide() {
+    // GH-402 regression guard: suffix assignment must stay linear in the
+    // number of colliding keys. A search restarting at `~2` per key took
+    // minutes for tens of thousands of keys; linear work takes well under a
+    // second, so the bound below leaves a wide margin on slow machines.
+    const KEYS: usize = 20_000;
+    let svc = service();
+    let mut input = obs_input("Tool: Bash\n\n$ ls", session_scope("prov-collide-many"));
+    let mut provenance = serde_json::Map::new();
+    for i in 0..KEYS {
+        provenance.insert(format!("ghp_{i:036}"), serde_json::json!(i));
+    }
+    input.provenance = Some(provenance);
+
+    let started = std::time::Instant::now();
+    let outcome = svc
+        .append_observation(input, AppendObservationOptions::default())
+        .expect("append");
+    let elapsed = started.elapsed();
+
+    let stored = svc
+        .get_observation(&outcome.observation.id)
+        .expect("get")
+        .expect("present");
+    assert_eq!(stored.provenance.len(), KEYS);
+    assert_eq!(stored.provenance["[REDACTED]"], serde_json::json!(0));
+    assert_eq!(
+        stored.provenance[&format!("[REDACTED]~{KEYS}")],
+        serde_json::json!(KEYS - 1)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "sanitizing {KEYS} colliding keys took {elapsed:?}"
+    );
+}
+
 #[test]
 fn append_observation_omits_assignment_only_command_in_provenance() {
     let svc = service();

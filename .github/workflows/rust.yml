@@ -207,7 +207,9 @@ jobs:
   # end. The full client suite is NOT run here: tests/client.rs is cfg(unix)
   # (it binds a Unix domain socket), so only the TCP test applies on Windows.
   # The daemon ownership-lock tests run here too, because Windows locks files
-  # with LockFileEx rather than flock.
+  # with LockFileEx rather than flock. So do the export/browse output-path
+  # guard tests, because Windows file identity (volume serial and file index)
+  # is what tells a hard link to the database from a distinct file (#431).
   windows-tcp:
     name: windows tcp transport
     runs-on: windows-latest
@@ -221,6 +223,11 @@ jobs:
         run: cargo test -p eddacraft-kindling --lib commands::demo
       - name: daemon ownership lock (LockFileEx)
         run: cargo test -p kindling-server --lib pid::tests
+      # Separate steps: pwsh fails a step only on its last command's exit code.
+      - name: 'output-path guard unit tests (file identity, #431)'
+        run: cargo test -p eddacraft-kindling --lib commands::output_path
+      - name: export/browse refuse a hard link to the database (#431)
+        run: cargo test -p eddacraft-kindling --test export_security
 
   # Exercises the thin TS client (@eddacraft/kindling) AND the live TS adapters
   # (opencode, pocketflow, vscode) against a REAL daemon. Their integration tests skip
