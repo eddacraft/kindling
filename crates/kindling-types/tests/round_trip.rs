@@ -394,6 +394,21 @@ fn retrieve_options_round_trip() {
 }
 
 #[test]
+fn provider_search_result_round_trip() {
+    let r: ProviderSearchResult = round_trip("provider_search_result.json");
+    assert_eq!(r.score, 0.87);
+    assert_eq!(r.match_context.as_deref(), Some("auth middleware"));
+    match r.entity {
+        RetrievedEntity::Observation(o) => {
+            assert_eq!(o.id, "01J8XS7OBSERVATION0000000001");
+            assert_eq!(o.kind, ObservationKind::ToolCall);
+            assert_eq!(o.content, "rg --files src/");
+        }
+        RetrievedEntity::Summary(_) => panic!("expected observation in provider result"),
+    }
+}
+
+#[test]
 fn redaction_evidence_round_trip() {
     let e: RedactionEvidence = round_trip("redaction_evidence.json");
     assert_eq!(e.count, 2);
