@@ -4,6 +4,8 @@
 //! - A revision-7 database is backfilled on its first writable open, without
 //!   changing `user_version`; a read-only open does not migrate.
 //! - Migration 008 is idempotent under racing opens.
+//! - After either upgrade path (first open, racing opens) the recreated
+//!   triggers follow updates and deletes of backfilled rows, not only inserts.
 //! - The table stays identical to the matching `observations` columns through
 //!   inserts, redaction, deletion, and writes from binaries that predate it.
 
@@ -103,12 +105,8 @@ fn revision_7_db(path: &Path, observations: usize) {
     }
 }
 
-#[test]
-fn fresh_database_has_observation_meta_and_row_8() {
-    let store = SqliteKindlingStore::open_in_memory().unwrap();
-    let conn = store.connection();
-    assert!(has_table(conn, "observation_meta"));
-    assert!(has_migration(conn, 8));
+/// All three `observation_meta` triggers exist.
+fn assert_meta_triggers(conn: &Connection) {
     for trigger in [
         "observation_meta_insert",
         "observation_meta_update",
@@ -123,6 +121,38 @@ fn fresh_database_has_observation_meta_and_row_8() {
             .unwrap();
         assert!(exists, "missing trigger {trigger}");
     }
+}
+
+/// Update and delete existing rows every way the triggers must follow:
+/// redaction (as `forget` does it), a scope and timestamp change, a rowid
+/// change, and a delete.
+fn update_and_delete(conn: &Connection, [redacted, rescoped, moved, deleted]: [&str; 4]) {
+    conn.execute(
+        "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = ?1",
+        [redacted],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE observations SET repo_id = 'r9', ts = 5 WHERE id = ?1",
+        [rescoped],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE observations SET rowid = 1000 WHERE id = ?1",
+        [moved],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM observations WHERE id = ?1", [deleted])
+        .unwrap();
+}
+
+#[test]
+fn fresh_database_has_observation_meta_and_row_8() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    let conn = store.connection();
+    assert!(has_table(conn, "observation_meta"));
+    assert!(has_migration(conn, 8));
+    assert_meta_triggers(conn);
 }
 
 #[test]
@@ -152,8 +182,12 @@ fn revision_7_database_is_backfilled_on_writable_open() {
         "an additive revision keeps user_version"
     );
 
-    // Later writes keep it in sync.
+    // The triggers the migration recreated keep it in sync: inserts, and
+    // updates and deletes of backfilled rows.
+    assert_meta_triggers(&rw);
     insert(&rw, "obs-new", 9_999, Some("r2"));
+    assert_meta_matches(&rw);
+    update_and_delete(&rw, ["obs-3", "obs-4", "obs-5", "obs-6"]);
     assert_meta_matches(&rw);
     drop(rw);
 
@@ -195,6 +229,13 @@ fn migration_008_is_idempotent_under_racing_opens() {
         )
         .unwrap();
     assert_eq!(rev8_rows, 1);
+    drop(conn);
+
+    // The racing winner's triggers follow updates and deletes too.
+    let rw = open_database(&path, &StoreOptions { readonly: false }).unwrap();
+    assert_meta_triggers(&rw);
+    update_and_delete(&rw, ["obs-3", "obs-4", "obs-5", "obs-6"]);
+    assert_meta_matches(&rw);
 }
 
 #[test]
@@ -206,26 +247,7 @@ fn observation_meta_tracks_insert_redact_and_delete() {
     }
     assert_meta_matches(conn);
 
-    // Redaction, as `forget` does it.
-    conn.execute(
-        "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = 'obs-3'",
-        [],
-    )
-    .unwrap();
-    // Scope and timestamp changes.
-    conn.execute(
-        "UPDATE observations SET repo_id = 'r9', ts = 5 WHERE id = 'obs-4'",
-        [],
-    )
-    .unwrap();
-    // A rowid change.
-    conn.execute(
-        "UPDATE observations SET rowid = 1000 WHERE id = 'obs-5'",
-        [],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM observations WHERE id = 'obs-6'", [])
-        .unwrap();
+    update_and_delete(conn, ["obs-3", "obs-4", "obs-5", "obs-6"]);
     assert_meta_matches(conn);
 }
 
