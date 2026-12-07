@@ -91,6 +91,7 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **Two processes opening a new project database at the same moment no longer fail (#476).** When one finished creating the database while the other was checking it, the second could stop with `SchemaTooOld { found: 0 }`, as if the database came from the retired TypeScript engine. This could happen on a project's first use, for example when the Claude Code hooks and the daemon opened it together, and a hook then lost that event. Both openers now succeed.
 - **The durable-emit spool no longer gets stuck on a damaged line, loses entries, or creates files others can read (#346).** This affects `SpooledClient` (the `kindling-client` `spool` feature) and so `kindling-runtime`'s spooled emit.
   - A line that can't be read (left by a crash in the middle of a write, for example) is now skipped wherever it is in the spool. Before, a bad line anywhere but the last made `pending_count`, `append_observation`, `flush`, `spool_status` and `kindling spool status` fail until the file was fixed by hand. The healthy entries around it still replay, and the next rewrite of the spool drops the bad line; it is counted, not kept. **Behaviour change:** those calls no longer return `SpoolError::Serde` for a damaged spool.
   - A new entry written after a crash that cut the last line short now starts on a line of its own. Before, it was joined to the broken line and lost with it.

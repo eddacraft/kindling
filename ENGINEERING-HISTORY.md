@@ -983,6 +983,21 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Schema check reads one snapshot (#476).** `ensure_schema`
+  (`kindling-store/src/db.rs`) read `PRAGMA user_version` and the
+  `observations` table check as two autocommit statements. A peer's
+  bootstrap (`BEGIN IMMEDIATE`, the schema DDL and `user_version = 6` in one
+  transaction) could commit between them, so the opener saw version 0 and the
+  tables, the pre-005 TypeScript signature, and returned `SchemaTooOld`. It
+  now reads both in one `SELECT` (`pragma_user_version` and `sqlite_master`),
+  so they share a snapshot. The race failed
+  `fresh_bootstrap_is_atomic_under_concurrent_opens` about once in 300 runs
+  locally and once in CI (#475). The new
+  `a_peer_bootstrap_during_the_schema_check_is_seen_whole` test reproduces it
+  deterministically: an authorizer hook commits a peer's bootstrap when the
+  opener first prepares a read of `sqlite_master`, which is after the old
+  version read and before any read of the combined statement. The concurrent
+  test then passed 600 runs in a row.
 - **Spool file robustness in `kindling-client` (#346, slice 346a).** The
   first of three slices for #346 (council decision 2026-12-07); the
   cross-process lock, drain budget, poison-head handling and hook wiring

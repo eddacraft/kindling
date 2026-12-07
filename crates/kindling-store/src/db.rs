@@ -497,12 +497,15 @@ fn ensure_schema(
 ) -> StoreResult<()> {
     let contract = schema_version();
     refresh_open_timeout(conn, budget)?;
-    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    refresh_open_timeout(conn, budget)?;
-    let has_tables: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations')",
+    // One statement reads both from one snapshot. A peer's bootstrap commits
+    // the tables and `user_version` together; two separate reads could see
+    // `user_version = 0` and then the tables, which looks like a pre-005
+    // database (#476).
+    let (user_version, has_tables): (i64, bool) = conn.query_row(
+        "SELECT (SELECT user_version FROM pragma_user_version), \
+         EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
 
     if !has_tables {
@@ -735,5 +738,47 @@ mod tests {
         for h in handles {
             h.join().expect("concurrent fresh open must succeed");
         }
+    }
+
+    /// #476: a peer's bootstrap that commits in the middle of this opener's
+    /// schema check must not look like a pre-005 database. The authorizer runs
+    /// while a statement is prepared, before it reads anything, so the peer
+    /// commits exactly when this opener first prepares a read of the schema
+    /// table: after any earlier `PRAGMA user_version` read, before the table
+    /// check.
+    #[test]
+    fn a_peer_bootstrap_during_the_schema_check_is_seen_whole() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer-bootstrap.db");
+        let mut conn = Connection::open_with_flags(&path, open_flags(false)).unwrap();
+        configure(&conn, false, None).unwrap();
+
+        let peer_path = path.clone();
+        let mut fired = false;
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            let schema_read = matches!(
+                ctx.action,
+                AuthAction::Read { table_name, .. }
+                    if table_name == "sqlite_master" || table_name == "sqlite_schema"
+            );
+            if schema_read && !fired {
+                fired = true;
+                open_database(&peer_path, &StoreOptions { readonly: false })
+                    .expect("the peer bootstraps the fresh database");
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+
+        ensure_schema(&conn, false, None)
+            .expect("an opener racing a peer's bootstrap opens the peer's database");
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 6);
     }
 }
