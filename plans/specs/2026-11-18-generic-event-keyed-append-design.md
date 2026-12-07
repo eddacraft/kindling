@@ -347,21 +347,23 @@ impl Runtime {
   pub fields and is not `#[non_exhaustive]`).
 - **Feature checks:** client methods do not pre-check (bare 404/405 →
   `Unsupported`). The runtime checks before the first write and after any
-  reconnect and pre-validates limits; a re-check during recovery → `Indeterminate`.
+  reconnect and pre-validates limits. It never checks between a write's two
+  attempts: recovery's own outcomes, including `Indeterminate`, are unchanged.
   The client has no reconnect signal today; KINTEG-016 adds one, a per-daemon
   `X-Kindling-Instance` response header with no `Capability` change (maintainer
   decision in the #451 review;
-  [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check)).
+  [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check);
+  see Daemon instance below).
   A cached limit or unsupported answer never rejects an operation on its own:
   the runtime revalidates first.
 - **Settings on attach:** `GenericEventSettings` applies only to a daemon the
   runtime starts. On attach, the runtime compares the advertised
   `projectQuotaBytes` with the requested one and reports `settings_applied:
   false` in the return value, without logging. The floor cannot be compared.
-  `settings_applied` is true only when this runtime's own embedded daemon has
-  signalled that it holds the PID lock and is still running, or when the
-  advertised quota equals the requested one and no non-default floor was
-  requested. It is never derived from the spawner having fired, because an
+  `settings_applied` is true only when the support answer came from this
+  runtime's own embedded daemon instance (it holds the PID lock; see Daemon
+  instance below), or when the advertised quota equals the requested one and no
+  non-default floor was requested. It is never derived from the spawner having fired, because an
   embedded daemon can lose the PID-lock race to a hook-started one, or idle out
   and be replaced. It is recomputed on every support check. Settings are
   daemon-wide: every project served by that daemon gets them.
@@ -376,6 +378,43 @@ impl Runtime {
   at its single writable project open; an in-place reopen keeps them. The
   capability's `projectQuotaBytes` comes from the same settings, so the
   advertised quota is the enforced one.
+- **Daemon instance (KINTEG-016; maintainer decision in #451, design council
+  plan-56f99c9d):** the runtime learns that a different daemon answers from a
+  response header, not from health or `Capability`.
+  - Server: each serve call (one daemon lifetime) mints a random id after it
+    holds the PID lock: 16 bytes from the OS RNG as 32 lowercase hex
+    characters, never derived from the TCP bearer secret, the pid or the time.
+    An embedded daemon restarted in the same process gets a new id. The
+    outermost router layer adds `X-Kindling-Instance` to every response,
+    including errors, 401, the draining 503, 404, 405 and 413. Responses hyper
+    writes itself for malformed requests, and connections closed without a
+    response, carry none. `ServeHandle::instance_id()` gives the owner the id
+    once the daemon is ready. The daemon logs the id to stderr at ready and at
+    exit. Health and `Capability` are unchanged.
+  - Client: one tracker shared by every clone records each response's
+    instance when its headers arrive, and raises a generation counter whenever
+    the instance differs from the previous one and whenever the header is
+    missing (an unknown identity never equals another). A transport failure
+    with no response records nothing. The header must be one value of 1 to 64
+    token characters; anything else is unknown. Additive API:
+    `DaemonInstance` (opaque, no ordering), `#[non_exhaustive]
+    DaemonObservation { instance, generation }`, `Client::daemon_observation()`
+    and `Client::generic_event_support_observed()`, which returns the
+    observation of that same health response.
+  - Runtime: cached limits carry the generation of the answer they came from
+    and are valid only while the generation is unchanged. A keyed write with
+    valid cached limits that allow it makes no extra call. Otherwise one
+    support check runs before the write; it never loops. A late response from
+    an old daemon moves the generation, so it can invalidate the cache but never
+    make a wrong entry valid. A replacement is revealed by its first response,
+    usually the write's own, whose result is returned unchanged; the re-check
+    happens before the next keyed operation. Identity never changes recovery,
+    replay or a receipt.
+  - Documented limits: a replacement between two daemons that both omit the
+    header cannot be detected; while a daemon omits the header (in practice a
+    0.4 daemon), each keyed write costs one health call; a hook-started daemon
+    can outlive the embedded one and keep `settings_applied` false (later
+    lifecycle work, not 0.5.0).
 - **Service methods:** keyed `KindlingService` methods are `pub` +
   `#[doc(hidden)]`, not semver-covered, not an embedded API.
 

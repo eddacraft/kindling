@@ -300,8 +300,9 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - The forget tests in `cargo test -p kindling-server` and
     `cargo test -p kindling-client`.
   - `python3 scripts/check-release-docs.py`
-- **Dependencies:** KINTEG-015c (merged, #432); KINTEG-016 for the runtime's
-  re-check after reconnect (see [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check))
+- **Dependencies:** KINTEG-015c (merged, #432). The runtime's re-check after a
+  reconnect is KINTEG-016, which follows slice 2b (see
+  [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check))
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
 - **Status:** Ready
@@ -323,30 +324,30 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   and features (`crates/kindling-types/src/capability.rs:48`).
 - **Why it matters:** Correctness of a write does not depend on it. A 0.4
   daemon answers the keyed routes with a bare 404 (`Unsupported`), and any 0.5
-  daemon applies its own quota and floor, so a receipt is always real. What
-  goes stale is what the runtime reports: `settings_applied` and the cached
-  limits. A stale `maxPayloadBytes` is safe, because it never decreases within
-  `@1`.
+  daemon applies its own quota and floor, so a receipt is always real. Since
+  KINTEG-015d slice 2b, `generic_event_support()` asks the daemon on every call
+  and a cached limit never rejects a write on its own. What can still go wrong
+  without a signal: the write path keeps using limits learned from a daemon
+  that has gone, and the own-daemon ground of `settings_applied` is not tied to
+  the daemon that answered (one daemon's answer can be paired with a separate
+  check on another).
 - **Options:**
   1. **Client-only spawn counter.** `Client` counts the times its spawner
      fired. No wire change, but it misses a daemon replaced from outside.
-  2. **Daemon instance id (chosen, with the change below).** Each `serve` process makes a random
-     id at start. Every response carries it in an additive
-     `X-Kindling-Instance` header, and health carries it as
-     `instanceId`. `Client` records the last id it saw. The runtime re-checks
-     support before a keyed write when that id differs from the one it last
-     checked, or when a header is missing (a 0.4 daemon). The header is the
-     additive part. A new `Capability` field breaks struct literals, because
-     `Capability` has pub fields and is not `#[non_exhaustive]`; 0.5.0 is a 0.x
-     minor, so this is allowed but must be stated.
+  2. **Daemon instance id (chosen).** Each serve call mints a random id, and
+     every response carries it in an additive `X-Kindling-Instance` header.
+     The runtime re-checks support when the observed identity changes. (As
+     first proposed it also put `instanceId` in health and on `Capability`,
+     had the client record "the last id it saw", and read a missing header as
+     a 0.4 daemon; the Decision and design below replace all three.)
   3. **Health call before every keyed write.** No new surface, but it adds a
      round trip to every write, and it still races a replacement between the
      check and the write.
 - **Residual:** Any option leaves a window in which the daemon is replaced
   between the check and the write. Because writes stay correct (see above), the
   runtime reports the change on its next support check instead of blocking.
-  A failed re-check during recovery returns `Indeterminate`, as the spec
-  already says.
+  The runtime never checks between a write's two attempts; recovery's outcomes
+  are unchanged.
 - **Decision (maintainer, #451 review, 2026-12-07):** option 2, without the
   `Capability` change. The `X-Kindling-Instance` response header is the only
   signal; `Capability` gets no `instanceId` field, so there is no Rust API break
@@ -373,25 +374,53 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
     outcomes are distinct concerns; none is inferred from another alone.
   - Stays in 0.5.0 scope, without growing into broader daemon lifecycle
     management.
-- **Expected Outcome:** A design council works out the implementation and
-  validation of option 2 within these constraints (not the choice of option),
-  and the result is recorded in the spec. `Client` exposes the signal. `Runtime`
-  re-checks support and `settings_applied` when it changes. Tests cover an own spawn, a replacement
-  from outside (0.5 to 0.5 with a different quota), a replacement by a 0.4-like
-  daemon without the header, and a daemon that stays the same (no extra health
-  call).
-- **Validation:** `cargo test -p kindling-client`, `cargo test -p
-  kindling-server` (header present on every route, including errors and 404),
-  `cargo test -p kindling-runtime --all-features`,
-  `cargo test -p kindling-types --features ts-rs` with no bindings drift (no
-  `Capability` change),
-  `cargo clippy --all-targets --all-features -- -D warnings`,
-  `python3 scripts/check-release-docs.py`.
-- **Dependencies:** none upstream. KINTEG-015d's runtime facade depends on it.
+- **Design:** council plan-56f99c9d (PASS), recorded in the spec's
+  [Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)
+  "Daemon instance" bullet: an id per serve call, the header on every response
+  from the outermost layer, a generation-counting tracker shared by client
+  clones (a missing header always counts as a change), support answers tied to
+  the response that carried them, cached limits valid only for their
+  generation, and the own-daemon ground of `settings_applied` tied to the
+  answering instance. This removes the runtime's unattributed own-daemon check.
+- **Expected Outcome:** `Client` exposes the observation and an observed
+  support check; `ServeHandle` exposes the instance id; `Runtime` re-checks
+  support before the next keyed operation after the identity changes, makes no
+  extra call in steady state, and computes `settings_applied` from the
+  answering instance. Recovery, replay and receipts are unchanged. Every
+  runtime test asserts health and send counts and fails on the slice 2b code:
+  tests that assert only results pass without this item, because `@1` limits
+  are constants and support is already fetched on every call.
+- **Validation:**
+  - `cargo test -p kindling-server`: the header on every response class (200,
+    400, 401 over TCP, the 404 fallback, 405, 413, the draining 503, 5xx); a new
+    id per serve call, including two in one process; the id unrelated to the
+    TCP secret; no `instanceId` in the health body; `ServeHandle::instance_id()`
+    `None` before ready and `Some` after.
+  - `cargo test -p kindling-client`: the generation is unchanged across
+    same-id responses and rises on a new id and on every missing header; clones
+    share one tracker; no record on a transport failure without a response; a
+    record from the status-only fallback and from a failed body read; the
+    bounded parse; the observed support check returns its own response's
+    observation while a clone records concurrently; recovery sends exactly two
+    requests across an identity change.
+  - `cargo test -p kindling-runtime --all-features`: 50 writes to a stable
+    daemon make no health call after the first; exactly one re-check after an
+    in-process embedded restart and after an external 0.5 replacement with a
+    different quota (`settings_applied` recomputed from the answering
+    instance); a 0.4-like replacement gives a local `Unsupported` after one
+    check and nothing is sent; a headerless daemon with the feature costs one
+    check per write; a late old-daemon response leaves the cache invalid; an
+    own-daemon answer is attributed by instance; no replay across an identity
+    change.
+  - `cargo test -p kindling-types --features ts-rs` with no bindings drift (no
+    `Capability` change), `cargo clippy --all-targets --all-features -- -D
+    warnings` and `python3 scripts/check-release-docs.py`.
+- **Dependencies:** KINTEG-015d slice 2b (the runtime facade it changes). One
+  PR after that merges, with no stacking.
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium. Option 2 adds a response header to the wire
   (CONTRIBUTING "Discuss first"); the maintainer approved it in the #451 review.
-- **Status:** Draft
+- **Status:** Ready
 
 ### KINTEG-015e: Release prep and 0.5.0 publication
 
@@ -423,7 +452,8 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - `DRY_RUN=1 scripts/publish.sh`
   - `python3 scripts/check-release-docs.py`
   - Then `scripts/publish.sh`, followed by the post-publish scratch install.
-- **Dependencies:** KINTEG-015d
+- **Dependencies:** KINTEG-015d; KINTEG-016 (in 0.5.0 scope, per the #451
+  review)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
 - **Status:** Draft
