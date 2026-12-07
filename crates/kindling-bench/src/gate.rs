@@ -1,0 +1,179 @@
+//! The ext4 release gate for the `keyed-durable` group (spec "Performance
+//! contract and bench (T3, G-2)", KINTEG-015e).
+//!
+//! The gate takes several runs of the group, the median p95 of each gated
+//! metric across them, and compares it with the budget. It is evaluated only
+//! on ext4 with durability measured; another disk filesystem (APFS) is
+//! reported only, and a memory filesystem can never pass.
+
+use serde::{Deserialize, Serialize};
+
+use crate::workloads::WorkloadGroup;
+
+/// The metrics the gate checks, in report order.
+pub const GATED_METRICS: [&str; 2] = ["ordinary-append-mixed", "keyed-append-replay"];
+
+/// Each gated metric's median p95 must be strictly below this (1 ms).
+pub const P95_BUDGET_US: f64 = 1_000.0;
+
+/// The filesystem the gate is evaluated on.
+pub const GATE_FILESYSTEM: &str = "ext4";
+
+/// The gate's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateOutcome {
+    /// ext4, durability measured, every gated median under budget.
+    Pass,
+    /// ext4, durability measured, a gated median at or over budget. Blocks
+    /// the release and returns the decision to the maintainer.
+    Fail,
+    /// Another disk filesystem: the numbers are reported, not gated.
+    NotApplicable,
+    /// A memory or unknown filesystem: no real fsync, so it cannot pass.
+    NotMeasured,
+}
+
+impl GateOutcome {
+    /// Whether the command should exit successfully.
+    #[must_use]
+    pub fn exit_ok(self) -> bool {
+        matches!(self, Self::Pass | Self::NotApplicable)
+    }
+}
+
+/// One gated metric's median and whether it met the budget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateCheck {
+    pub metric: String,
+    pub median_p95_us: f64,
+    /// Each run's p95, in run order.
+    pub run_p95_us: Vec<f64>,
+    pub passed: bool,
+}
+
+/// The gate's verdict with the evidence behind it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gate {
+    pub outcome: GateOutcome,
+    pub filesystem: String,
+    pub durability_measured: bool,
+    pub runs: usize,
+    pub budget_p95_us: f64,
+    pub checks: Vec<GateCheck>,
+    pub reason: String,
+}
+
+/// The median of `values`; the mean of the middle two for an even count.
+///
+/// # Panics
+/// On an empty slice.
+#[must_use]
+pub fn median(values: &[f64]) -> f64 {
+    assert!(!values.is_empty(), "median of no values");
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    }
+}
+
+/// Evaluate the gate over `runs` of the `keyed-durable` group.
+///
+/// # Errors
+/// When there are no runs, a run has no durability record or lacks a gated
+/// metric, or the runs were made on different filesystems.
+pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
+    let first = runs.first().ok_or("the gate needs at least one run")?;
+    let durability = first
+        .durability
+        .as_ref()
+        .ok_or_else(|| format!("run 1 of '{}' has no durability record", first.name))?;
+    for (index, run) in runs.iter().enumerate() {
+        let filesystem = run
+            .durability
+            .as_ref()
+            .map(|record| record.filesystem.as_str())
+            .ok_or_else(|| format!("run {} has no durability record", index + 1))?;
+        if filesystem != durability.filesystem {
+            return Err(format!(
+                "run {} is on filesystem '{filesystem}', run 1 on '{}'",
+                index + 1,
+                durability.filesystem
+            ));
+        }
+    }
+
+    let mut checks = Vec::with_capacity(GATED_METRICS.len());
+    for metric in GATED_METRICS {
+        let run_p95_us = runs
+            .iter()
+            .enumerate()
+            .map(|(index, run)| {
+                run.metrics
+                    .iter()
+                    .find(|m| m.name == metric)
+                    .map(|m| m.latency.p95_us)
+                    .ok_or_else(|| format!("run {} has no '{metric}' metric", index + 1))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let median_p95_us = median(&run_p95_us);
+        checks.push(GateCheck {
+            metric: metric.to_string(),
+            median_p95_us,
+            run_p95_us,
+            passed: median_p95_us < P95_BUDGET_US,
+        });
+    }
+
+    let (outcome, reason) = if !durability.durability_measured {
+        (
+            GateOutcome::NotMeasured,
+            format!(
+                "'{}' is not a disk filesystem, so no write reached stable storage",
+                durability.filesystem
+            ),
+        )
+    } else if durability.filesystem != GATE_FILESYSTEM {
+        (
+            GateOutcome::NotApplicable,
+            format!(
+                "the gate applies to {GATE_FILESYSTEM}; '{}' is reported only",
+                durability.filesystem
+            ),
+        )
+    } else if checks.iter().all(|check| check.passed) {
+        (
+            GateOutcome::Pass,
+            format!("every gated median p95 is under {P95_BUDGET_US} us"),
+        )
+    } else {
+        let over: Vec<&str> = checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.metric.as_str())
+            .collect();
+        (
+            GateOutcome::Fail,
+            format!(
+                "median p95 at or over {P95_BUDGET_US} us for {}; the release is blocked",
+                over.join(", ")
+            ),
+        )
+    };
+
+    Ok(Gate {
+        outcome,
+        filesystem: durability.filesystem.clone(),
+        durability_measured: durability.durability_measured,
+        runs: runs.len(),
+        budget_p95_us: P95_BUDGET_US,
+        checks,
+        reason,
+    })
+}

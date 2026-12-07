@@ -15,6 +15,40 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **`keyed-durable` bench group and the ext4 release gate (KINTEG-015e; spec
+  "Performance contract and bench (T3, G-2)").** `kindling-bench` gains the
+  group in its default and isolated runs. It runs through the bundled daemon
+  on one project:
+  - `ordinary-append-mixed` (closed-loop spooled ordinary appends for the
+    window, with keyed appends at 5/s alongside, reported as
+    `keyed-append-mixed`);
+  - `keyed-append-replay` (byte-identical replays of committed keys; the
+    group fails if a replay returns a new event);
+  - `keyed-append-durable-{1,5,20,50}ps` (paced closed loop, unique keys);
+  - `keyed-append-durable-saturated` (back to back);
+  - `keyed-append-durable-open-loop-50ps` (each send starts at its scheduled
+    time and is timed from it, so queueing behind a slow commit counts).
+
+  The group records its data directory's filesystem, the `synchronous` mode
+  per path, `fullfsync` and `checkpoint_fullfsync` (macOS), and
+  `durabilityMeasured`. The crate forbids `unsafe`, so the filesystem comes
+  from `/proc/self/mountinfo` on Linux and `mount` on macOS (deepest
+  containing mount point) rather than `statfs`; tmpfs, ramfs, overlays and
+  unrecognised types are not measured. `--data-dir PATH` puts every group's
+  temporary home under PATH. `--only-group keyed-durable --runs N` evaluates
+  the gate. It takes the median across runs of each run's p95 for
+  `ordinary-append-mixed` and `keyed-append-replay` and requires each to be
+  under 1 ms. The outcome is `pass`/`fail` on ext4 with durability measured,
+  `not-applicable` on another disk filesystem (APFS is reported only), and
+  `not-measured` otherwise. `fail` and `not-measured` exit 2, so tmpfs cannot
+  pass. The gate decision lives in the bench (maintainer decision,
+  2026-12-07). Workload sizes come from three new `Profile` fields
+  (`keyedWindowMs`, `keyedReplays`, `keyedSaturatedOperations`).
+  `default-run = "kindling-bench"` makes the documented
+  `cargo run -p kindling-bench` commands work again; they had stopped
+  resolving once the crate had three binaries. Release numbers are recorded at
+  release prep.
+
 - **Daemon instance signal (KINTEG-016; maintainer decision in #451, design
   council plan-56f99c9d).** Server: `serve_with_state` mints the id once it
   holds the PID lock, 16 bytes from `getrandom` as 32 lowercase hex

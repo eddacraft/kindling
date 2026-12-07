@@ -1,0 +1,209 @@
+//! The keyed-durable release gate: filesystem detection, durability
+//! classification and the median-of-runs verdict (KINTEG-015e).
+use std::path::Path;
+
+use kindling_bench::filesystem::{
+    durability_measured, fs_from_bsd_mount, fs_from_mountinfo, DurabilityInfo,
+};
+use kindling_bench::gate::{evaluate, median, GateOutcome, P95_BUDGET_US};
+use kindling_bench::resources::ResourceSummary;
+use kindling_bench::statistics::LatencySummary;
+use kindling_bench::workloads::{WorkloadGroup, WorkloadMetric};
+
+const MOUNTINFO: &str = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+25 22 0:21 / /tmp rw,nosuid,nodev shared:5 - tmpfs tmpfs rw,size=1g
+26 22 0:22 / /dev/shm rw,nosuid,nodev shared:6 - tmpfs tmpfs rw
+30 22 8:17 /herdr /srv/media01 rw,relatime shared:9 - ext4 /dev/sdb1 rw
+31 22 8:18 / /srv/with\\040space rw - xfs /dev/sdb2 rw
+32 30 0:40 / /srv/media01/ram rw - ramfs ramfs rw
+";
+
+#[test]
+fn mountinfo_picks_the_longest_matching_mount_point() {
+    let fs = |p: &str| fs_from_mountinfo(MOUNTINFO, Path::new(p));
+    assert_eq!(fs("/srv/media01/kindling/bench").as_deref(), Some("ext4"));
+    assert_eq!(fs("/srv/media01/ram/x").as_deref(), Some("ramfs"));
+    assert_eq!(fs("/tmp/bench").as_deref(), Some("tmpfs"));
+    assert_eq!(fs("/home/agents").as_deref(), Some("ext4"));
+    assert_eq!(fs("/srv/with space/a").as_deref(), Some("xfs"));
+}
+
+#[test]
+fn mountinfo_matches_whole_path_components_only() {
+    // "/tmpfoo" is under "/", not under "/tmp".
+    assert_eq!(
+        fs_from_mountinfo(MOUNTINFO, Path::new("/tmpfoo")).as_deref(),
+        Some("ext4")
+    );
+}
+
+#[test]
+fn mountinfo_without_a_matching_line_is_unknown() {
+    assert_eq!(fs_from_mountinfo("garbage\n", Path::new("/x")), None);
+}
+
+const BSD_MOUNT: &str = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
+/dev/disk4s1 on /Volumes/Scratch Disk (hfs, local, nodev, nosuid, journaled)
+";
+
+#[test]
+fn bsd_mount_output_gives_the_filesystem_type() {
+    let fs = |p: &str| fs_from_bsd_mount(BSD_MOUNT, Path::new(p));
+    assert_eq!(fs("/System/Volumes/Data/Users/me").as_deref(), Some("apfs"));
+    assert_eq!(fs("/Volumes/Scratch Disk/bench").as_deref(), Some("hfs"));
+    assert_eq!(fs("/usr").as_deref(), Some("apfs"));
+    assert_eq!(fs("/dev/null").as_deref(), Some("devfs"));
+}
+
+#[test]
+fn only_disk_filesystems_measure_durability() {
+    for fs in ["ext4", "xfs", "btrfs", "zfs", "apfs", "hfs"] {
+        assert!(durability_measured(fs), "{fs}");
+    }
+    for fs in ["tmpfs", "ramfs", "devfs", "overlay", "unknown", ""] {
+        assert!(!durability_measured(fs), "{fs}");
+    }
+}
+
+#[test]
+fn median_of_odd_and_even_counts() {
+    assert_eq!(median(&[5.0, 1.0, 3.0]), 3.0);
+    assert_eq!(median(&[4.0, 1.0, 3.0, 2.0]), 2.5);
+    assert_eq!(median(&[7.0]), 7.0);
+}
+
+fn latency(p95_us: f64) -> LatencySummary {
+    LatencySummary {
+        samples: 10,
+        min_us: 1.0,
+        mean_us: p95_us / 2.0,
+        p50_us: p95_us / 2.0,
+        p95_us,
+        p99_us: p95_us,
+        max_us: p95_us,
+        operations_per_second: 1.0,
+    }
+}
+
+fn resources() -> ResourceSummary {
+    serde_json::from_value(serde_json::json!({
+        "platform": "test",
+        "available": false,
+        "measurementScope": "in-process",
+    }))
+    .unwrap()
+}
+
+fn run(filesystem: &str, ordinary_p95: f64, replay_p95: f64) -> WorkloadGroup {
+    let metric = |name: &str, p95: f64| WorkloadMetric {
+        name: name.into(),
+        operation_count: 10,
+        rows_processed: None,
+        latency: latency(p95),
+    };
+    WorkloadGroup {
+        name: "keyed-durable".into(),
+        description: String::new(),
+        metrics: vec![
+            metric("ordinary-append-mixed", ordinary_p95),
+            metric("keyed-append-replay", replay_p95),
+            metric("keyed-append-durable-5ps", 9_000.0),
+        ],
+        resources: resources(),
+        storage_bytes: 0,
+        spool_bytes: 0,
+        durability: Some(DurabilityInfo::for_filesystem(filesystem)),
+    }
+}
+
+#[test]
+fn ext4_passes_when_both_medians_are_under_budget() {
+    let runs = [
+        run("ext4", 400.0, 300.0),
+        run("ext4", 2_000.0, 300.0), // one slow run does not move the median
+        run("ext4", 500.0, 250.0),
+        run("ext4", 450.0, 5_000.0),
+        run("ext4", 420.0, 260.0),
+    ];
+    let gate = evaluate(&runs).unwrap();
+    assert_eq!(gate.outcome, GateOutcome::Pass, "{gate:?}");
+    assert_eq!(gate.filesystem, "ext4");
+    assert_eq!(gate.budget_p95_us, P95_BUDGET_US);
+    let medians: Vec<(&str, f64)> = gate
+        .checks
+        .iter()
+        .map(|c| (c.metric.as_str(), c.median_p95_us))
+        .collect();
+    assert_eq!(
+        medians,
+        [
+            ("ordinary-append-mixed", 450.0),
+            ("keyed-append-replay", 300.0)
+        ]
+    );
+    assert!(gate.checks.iter().all(|c| c.passed));
+}
+
+#[test]
+fn ext4_fails_when_either_median_reaches_the_budget() {
+    let runs = [
+        run("ext4", 400.0, 1_000.0),
+        run("ext4", 400.0, 1_200.0),
+        run("ext4", 400.0, 900.0),
+    ];
+    let gate = evaluate(&runs).unwrap();
+    assert_eq!(gate.outcome, GateOutcome::Fail, "{gate:?}");
+    assert!(gate.checks[0].passed);
+    assert!(!gate.checks[1].passed, "p95 must be strictly below 1 ms");
+    assert!(!gate.outcome.exit_ok());
+}
+
+#[test]
+fn another_disk_filesystem_is_reported_only() {
+    let gate = evaluate(&[run("apfs", 9_000.0, 9_000.0)]).unwrap();
+    assert_eq!(gate.outcome, GateOutcome::NotApplicable, "{gate:?}");
+    assert!(gate.outcome.exit_ok());
+    assert_eq!(gate.checks.len(), 2, "medians are still reported");
+}
+
+#[test]
+fn tmpfs_cannot_pass() {
+    let gate = evaluate(&[run("tmpfs", 10.0, 10.0)]).unwrap();
+    assert_eq!(gate.outcome, GateOutcome::NotMeasured, "{gate:?}");
+    assert!(!gate.outcome.exit_ok());
+}
+
+#[test]
+fn runs_on_different_filesystems_are_refused() {
+    let err = evaluate(&[run("ext4", 1.0, 1.0), run("tmpfs", 1.0, 1.0)]).unwrap_err();
+    assert!(err.contains("filesystem"), "{err}");
+}
+
+#[test]
+fn a_run_missing_a_gated_metric_or_record_is_refused() {
+    assert!(evaluate(&[]).is_err());
+    let mut missing = run("ext4", 1.0, 1.0);
+    missing.metrics.retain(|m| m.name != "keyed-append-replay");
+    assert!(evaluate(&[missing])
+        .unwrap_err()
+        .contains("keyed-append-replay"));
+    let mut unrecorded = run("ext4", 1.0, 1.0);
+    unrecorded.durability = None;
+    assert!(evaluate(&[unrecorded]).is_err());
+}
+
+#[test]
+fn outcomes_serialize_in_kebab_case() {
+    assert_eq!(
+        serde_json::to_string(&GateOutcome::NotApplicable).unwrap(),
+        "\"not-applicable\""
+    );
+    assert_eq!(
+        serde_json::to_string(&GateOutcome::NotMeasured).unwrap(),
+        "\"not-measured\""
+    );
+}

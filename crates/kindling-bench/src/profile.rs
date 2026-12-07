@@ -15,6 +15,14 @@ pub struct Profile {
     pub concurrent_writers: usize,
     pub writes_per_task: usize,
     pub spool_operations: usize,
+    /// `keyed-durable`: how long the mixed workload and each paced keyed rate
+    /// step run, in milliseconds. A step at `r`/s sends
+    /// `max(1, r * keyed_window_ms / 1000)` writes.
+    pub keyed_window_ms: u64,
+    /// `keyed-durable`: byte-identical replays measured.
+    pub keyed_replays: usize,
+    /// `keyed-durable`: back-to-back unique keyed writes measured.
+    pub keyed_saturated_operations: usize,
 }
 
 impl Profile {
@@ -32,6 +40,9 @@ impl Profile {
                 concurrent_writers: 4,
                 writes_per_task: 50,
                 spool_operations: 100,
+                keyed_window_ms: 400,
+                keyed_replays: 50,
+                keyed_saturated_operations: 20,
             }),
             "standard" => Some(Self {
                 name: "standard".to_string(),
@@ -44,6 +55,9 @@ impl Profile {
                 concurrent_writers: 8,
                 writes_per_task: 500,
                 spool_operations: 1_000,
+                keyed_window_ms: 10_000,
+                keyed_replays: 2_000,
+                keyed_saturated_operations: 500,
             }),
             "stress" => Some(Self {
                 name: "stress".to_string(),
@@ -56,6 +70,9 @@ impl Profile {
                 concurrent_writers: 16,
                 writes_per_task: 2_000,
                 spool_operations: 100_000,
+                keyed_window_ms: 30_000,
+                keyed_replays: 20_000,
+                keyed_saturated_operations: 5_000,
             }),
             _ => None,
         }
