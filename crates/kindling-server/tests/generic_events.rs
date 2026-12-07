@@ -687,3 +687,81 @@ async fn forget_route_rejects_bad_requests_and_reports_unwritten_tombstones() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(found["state"], "found", "no tombstone was written");
 }
+
+async fn health_features(router: &Router) -> Value {
+    let response = router
+        .clone()
+        .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice::<Value>(&bytes).unwrap()["features"].clone()
+}
+
+#[tokio::test]
+async fn daemon_settings_set_the_enforced_quota_and_floor() {
+    use kindling_server::GenericEventServerSettings;
+
+    // A disabled floor never rejects, even with almost no free space.
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = GenericEventServerSettings::default();
+    settings.low_disk_floor_bytes = Some(0);
+    let state = AppState::new(home.path().to_path_buf()).with_generic_event_settings(settings);
+    let router = build_router(state.clone(), None);
+    state
+        .service_for(PROJECT_A)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .set_free_space_probe(Box::new(FixedFreeSpace(1)));
+    let (status, _) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The quota the daemon advertises is the one it enforces.
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = GenericEventServerSettings::default();
+    settings.project_quota_bytes = Some(3);
+    let state = AppState::new(home.path().to_path_buf()).with_generic_event_settings(settings);
+    let router = build_router(state, None);
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::INSUFFICIENT_STORAGE,
+        "quota_exceeded",
+        json!({ "limitBytes": 3, "usedBytes": 0 }),
+    )
+    .await;
+    if cfg!(feature = "test-advertise") {
+        let features = health_features(&router).await;
+        assert_eq!(features[0]["limits"]["projectQuotaBytes"], 3);
+    }
+}
+
+#[tokio::test]
+async fn default_daemon_settings_keep_the_64_mib_floor_and_no_quota() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let router = build_router(state.clone(), None);
+    state
+        .service_for(PROJECT_A)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .set_free_space_probe(Box::new(FixedFreeSpace(64 * 1024 * 1024 - 1)));
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::INSUFFICIENT_STORAGE,
+        "low_disk",
+        json!({ "freeBytes": 64 * 1024 * 1024 - 1, "floorBytes": 64 * 1024 * 1024 }),
+    )
+    .await;
+    if cfg!(feature = "test-advertise") {
+        let features = health_features(&router).await;
+        assert!(features[0]["limits"].get("projectQuotaBytes").is_none());
+    }
+}

@@ -64,15 +64,20 @@ mod error;
 mod generic_events;
 mod handlers;
 pub mod inject;
+mod options;
 mod pid;
 mod state;
 
 pub use config::{ServerConfig, Transport, DEFAULT_IDLE_TIMEOUT};
 pub use error::{ApiError, ServerError};
 pub use handlers::{PROJECT_HEADER, SESSION_HEADER};
+pub use options::{
+    serve_control, GenericEventServerSettings, ServeControl, ServeHandle, ServeOptions,
+};
 pub use pid::{acquire_pid_lock, lock_path_for, PidGuard};
 pub use state::AppState;
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -244,12 +249,38 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
 /// Resolves `Ok(())` on a clean idle shutdown, so callers (and tests) can wrap
 /// it in a `tokio::time::timeout`.
 pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
-    let state = AppState::new(config.kindling_home.clone());
-    serve_with_state(config, state).await
+    serve_with_options(config, ServeOptions::default(), ServeControl::default()).await
 }
 
+/// [`serve`] with serve-time options and a per-call [`ServeControl`].
+///
+/// The control's [`ServeHandle`] learns when the daemon holds its ownership
+/// lock and listener, and can stop it. On every exit after the listener is
+/// bound, including idle shutdown, serve stops accepting connections and waits
+/// for in-flight requests and keyed database work to finish before it
+/// releases the lock and the socket or port file. Connections still open
+/// [`CONNECTION_DRAIN`] after a shutdown request are left to close on their
+/// own; in-flight work is still waited for.
+pub async fn serve_with_options(
+    config: ServerConfig,
+    options: ServeOptions,
+    control: ServeControl,
+) -> Result<(), ServerError> {
+    let state = AppState::new(config.kindling_home.clone())
+        .with_generic_event_settings(options.generic_events);
+    serve_with_state(config, state, control).await
+}
+
+/// How long a shutdown request waits for open connections to close before
+/// serve stops waiting for them.
+pub const CONNECTION_DRAIN: Duration = Duration::from_secs(5);
+
 /// [`serve`] over a prepared [`AppState`] (tests install hooks on it).
-async fn serve_with_state(config: ServerConfig, state: AppState) -> Result<(), ServerError> {
+async fn serve_with_state(
+    config: ServerConfig,
+    state: AppState,
+    control: ServeControl,
+) -> Result<(), ServerError> {
     let _pid_guard = acquire_pid_lock(&config.pid_path)?;
 
     // The loopback-TCP transport has no per-user boundary (any local process can
@@ -266,19 +297,62 @@ async fn serve_with_state(config: ServerConfig, state: AppState) -> Result<(), S
         task: spawn_recovery_task(state.clone(), RECOVERY_PERIOD),
     };
 
-    match config.transport {
+    let served = match config.transport {
         #[cfg(unix)]
         Transport::Uds => {
             // Socket cleanup happens inside `serve_on_uds`, and only for the
             // inode that was bound. The PID guard removes the PID file on drop.
-            serve_on_uds(&config, app, state.activity().clone()).await?;
+            serve_on_uds(&config, app, state.activity().clone(), &control).await
         }
         Transport::Tcp => {
             let secret = tcp_secret.expect("TCP transport always has an auth secret");
-            serve_on_tcp(&config, app, state.activity().clone(), &secret).await?;
+            serve_on_tcp(&config, app, state.activity().clone(), &secret, &control).await
+        }
+    };
+    served
+}
+
+/// Run `server` until it stops on its own (idle or error), or until
+/// [`CONNECTION_DRAIN`] after a shutdown request. Then wait for every
+/// in-flight request and keyed database task to finish.
+///
+/// Keyed work keeps running on the blocking pool after its client leaves. The
+/// caller releases the socket or port file, and then the PID lock, only after
+/// this returns, so no new daemon opens the database while an old commit is
+/// still running.
+async fn run_until_drained<F>(
+    server: F,
+    activity: &state::Activity,
+    control: &ServeControl,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let shutdown = control.shutdown_requested();
+    let result = tokio::select! {
+        result = server => result,
+        () = async {
+            shutdown.await;
+            tokio::time::sleep(CONNECTION_DRAIN).await;
+        } => Ok(()),
+    };
+    activity.drained().await;
+    result
+}
+
+/// Graceful-shutdown trigger: idle, or a shutdown request.
+fn stop_signal(
+    activity: Arc<state::Activity>,
+    idle_timeout: Duration,
+    control: &ServeControl,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let shutdown = control.shutdown_requested();
+    async move {
+        tokio::select! {
+            () = wait_until_idle(activity, idle_timeout) => {}
+            () = shutdown => {}
         }
     }
-    Ok(())
 }
 
 /// Idle-shutdown future: resolves once the daemon has been idle for
@@ -302,6 +376,7 @@ async fn serve_on_uds(
     config: &ServerConfig,
     app: Router,
     activity: Arc<state::Activity>,
+    control: &ServeControl,
 ) -> Result<(), ServerError> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
@@ -328,10 +403,12 @@ async fn serve_on_uds(
     std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
 
     let bound = unix_socket_identity(&config.socket_path).ok().flatten();
+    control.mark_ready();
     let idle_timeout = config.idle_timeout;
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(wait_until_idle(activity, idle_timeout))
-        .await;
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(stop_signal(activity.clone(), idle_timeout, control))
+        .into_future();
+    let serve_result = run_until_drained(server, &activity, control).await;
 
     // Unlink only the socket we bound. If the path was replaced after bind
     // (a regular file, or a different socket), leave the replacement alone.
@@ -352,6 +429,7 @@ async fn serve_on_tcp(
     app: Router,
     activity: Arc<state::Activity>,
     secret: &str,
+    control: &ServeControl,
 ) -> Result<(), ServerError> {
     use tokio::net::TcpListener;
 
@@ -370,11 +448,13 @@ async fn serve_on_tcp(
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     std::fs::write(&config.port_path, port.to_string())?;
+    control.mark_ready();
 
     let idle_timeout = config.idle_timeout;
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(wait_until_idle(activity, idle_timeout))
-        .await;
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(stop_signal(activity.clone(), idle_timeout, control))
+        .into_future();
+    let serve_result = run_until_drained(server, &activity, control).await;
 
     // Best-effort cleanup of both side-channel files; mirrors the UDS socket
     // cleanup.
@@ -785,7 +865,11 @@ mod tests {
         let state = AppState::new(home.path().to_path_buf()).with_recovery_hook(gate.hook());
         let config = test_config(home.path(), Duration::from_secs(3600));
         let socket = config.socket_path.clone();
-        let server = tokio::spawn(serve_with_state(config, state.clone()));
+        let server = tokio::spawn(serve_with_state(
+            config,
+            state.clone(),
+            ServeControl::default(),
+        ));
         wait_for_socket(&socket).await;
 
         // The request that opens the project returns while the pass is held.
@@ -833,7 +917,11 @@ mod tests {
         let state = AppState::new(home.path().to_path_buf()).with_recovery_hook(gate.hook());
         let config = test_config(home.path(), Duration::from_millis(200));
         let socket = config.socket_path.clone();
-        let server = tokio::spawn(serve_with_state(config, state.clone()));
+        let server = tokio::spawn(serve_with_state(
+            config,
+            state.clone(),
+            ServeControl::default(),
+        ));
         wait_for_socket(&socket).await;
 
         let status = request_within(

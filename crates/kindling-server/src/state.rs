@@ -18,16 +18,17 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use kindling_service::{
-    GenericEventPreparer, KeyedAppend, KeyedError, KindlingService, ServiceError,
-    DEFAULT_KEYED_BUSY_TIMEOUT,
+    GenericEventPreparer, GenericEventServiceSettings, KeyedAppend, KeyedError, KindlingService,
+    ServiceError, DEFAULT_KEYED_BUSY_TIMEOUT, DEFAULT_LOW_DISK_FLOOR_BYTES,
 };
 use kindling_store::{project_db_path, project_id, SqliteKindlingStore, StoreError, StoreOptions};
 use kindling_types::GenericEvent;
 
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
 use crate::error::ApiError;
 use crate::generic_events::KeyedMetrics;
+use crate::options::GenericEventServerSettings;
 
 /// Most read-only connections kept per project. Reads beyond this wait for a
 /// free connection (on the blocking pool, not an async thread). Bounded so a
@@ -91,6 +92,8 @@ pub struct AppState {
     project_open: Arc<Mutex<()>>,
     request_open: Arc<AsyncMutex<()>>,
     pub(crate) keyed_metrics: Arc<KeyedMetrics>,
+    /// Keyed limits applied to every writable project open.
+    generic_events: GenericEventServerSettings,
     activity: Arc<Activity>,
     /// Idle time after which an open `session` capsule is closed as abandoned.
     abandoned_after: Duration,
@@ -160,6 +163,7 @@ impl AppState {
             project_open: Arc::new(Mutex::new(())),
             request_open: Arc::new(AsyncMutex::new(())),
             keyed_metrics: Arc::new(KeyedMetrics::default()),
+            generic_events: GenericEventServerSettings::default(),
             activity: Arc::new(Activity::new()),
             abandoned_after,
             recovery_cancelled: Arc::new(AtomicBool::new(false)),
@@ -167,6 +171,31 @@ impl AppState {
             read_hook: None,
             #[cfg(test)]
             recovery_hook: None,
+        }
+    }
+
+    /// Apply keyed generic-event limits to every project this state opens for
+    /// writing. Set it before the first request: a project that is already
+    /// open keeps the limits it was opened with.
+    pub fn with_generic_event_settings(mut self, settings: GenericEventServerSettings) -> Self {
+        self.generic_events = settings;
+        self
+    }
+
+    /// The quota the daemon advertises and enforces.
+    #[cfg_attr(not(feature = "test-advertise"), allow(dead_code))]
+    pub(crate) fn generic_event_quota(&self) -> Option<u64> {
+        self.generic_events.project_quota_bytes
+    }
+
+    fn service_settings(&self) -> GenericEventServiceSettings {
+        GenericEventServiceSettings {
+            project_quota_bytes: self.generic_events.project_quota_bytes,
+            low_disk_floor_bytes: self
+                .generic_events
+                .low_disk_floor_bytes
+                .unwrap_or(DEFAULT_LOW_DISK_FLOOR_BYTES),
+            keyed_busy_timeout: DEFAULT_KEYED_BUSY_TIMEOUT,
         }
     }
 
@@ -329,7 +358,8 @@ impl AppState {
             None => SqliteKindlingStore::open(&db_path),
         }
         .map_err(ProjectOpenError::Store)?;
-        let writer = KindlingService::new(store);
+        let mut writer = KindlingService::new(store);
+        writer.set_generic_event_settings(self.service_settings());
         let preparer = writer.generic_event_preparer();
         let project = Arc::new(Project {
             writer: Arc::new(Mutex::new(writer)),
@@ -786,6 +816,8 @@ impl Drop for ReaderLease<'_> {
 #[derive(Debug)]
 pub struct Activity {
     in_flight: AtomicU64,
+    /// Woken whenever the in-flight count drops to zero.
+    drained: Notify,
     /// Millis since `start` of the last request boundary (start or finish).
     last_active_ms: AtomicU64,
     start: Instant,
@@ -816,6 +848,7 @@ impl Activity {
     fn new() -> Self {
         Self {
             in_flight: AtomicU64::new(0),
+            drained: Notify::new(),
             last_active_ms: AtomicU64::new(0),
             start: Instant::now(),
         }
@@ -848,7 +881,24 @@ impl Activity {
         if let Some(observe) = interleaved {
             observe(self);
         }
-        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+
+    /// Resolve once no request or keyed task is in flight.
+    pub(crate) async fn drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            // Register before checking, so a leave between the check and the
+            // await still wakes this waiter.
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Last-activity stamp, in ms since the tracker started.

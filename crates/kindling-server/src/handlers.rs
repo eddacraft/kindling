@@ -68,7 +68,8 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
     )
     .with_schema_revision(kindling_store::schema_revision());
     #[cfg(feature = "test-advertise")]
-    let capability = capability.with_features(vec![crate::generic_events::capability_feature()]);
+    let capability =
+        capability.with_features(vec![crate::generic_events::capability_feature(&state)]);
     let mut body = serde_json::to_value(capability).expect("capability serializes");
     if let Some(obj) = body.as_object_mut() {
         obj.insert("projects".to_string(), json!(state.known_project_ids()));
