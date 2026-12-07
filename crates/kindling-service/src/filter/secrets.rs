@@ -6,6 +6,7 @@
 //! `:` or `=` is replaced by everything before the first separator plus
 //! `=[REDACTED]`; any other match is replaced wholesale.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use kindling_types::{Observation, ObservationKind, RedactionEvidence, ScopeIds};
@@ -135,11 +136,14 @@ fn sanitize_provenance_map(
     map: &Map<String, Value>,
     redaction: &mut RedactionEvidence,
 ) -> Map<String, Value> {
+    // Every key's sanitized form, so a collision suffix never takes a name a
+    // later key would otherwise keep (GH-402).
+    let reserved: HashSet<String> = map.keys().map(|k| clean_provenance_key(k)).collect();
     let mut out = Map::with_capacity(map.len());
     for (key, value) in map {
         let (_, key_ev) = mask_secrets_with_evidence(key);
         merge_evidence(redaction, key_ev);
-        let clean_key = mask_secrets(&sanitize_command_assignments(&sanitize_urls_in_text(key)));
+        let clean_key = unique_provenance_key(clean_provenance_key(key), &out, &reserved);
 
         if key == "command" || key == "cmd" {
             match value {
@@ -186,6 +190,35 @@ fn sanitize_provenance_map(
         out.insert(clean_key, sanitize_provenance_value(value, redaction));
     }
     out
+}
+
+/// The persisted form of a provenance key: URLs, command assignments, and
+/// secrets masked, as for any other provenance text.
+fn clean_provenance_key(key: &str) -> String {
+    mask_secrets(&sanitize_command_assignments(&sanitize_urls_in_text(key)))
+}
+
+/// Resolve a sanitized key that is already in `out` (GH-402).
+///
+/// Distinct original keys can mask to the same text, such as two token-shaped
+/// keys that both become `[REDACTED]`. Inserting both would silently replace
+/// one value with the other. Instead the first key in input order keeps the
+/// sanitized name and each later one gets the first free `~N` suffix (from
+/// `~2`), skipping names already written and names another key sanitizes to.
+/// The suffix is derived from the masked text alone, so it never exposes the
+/// original key.
+fn unique_provenance_key(
+    clean_key: String,
+    out: &Map<String, Value>,
+    reserved: &HashSet<String>,
+) -> String {
+    if !out.contains_key(&clean_key) {
+        return clean_key;
+    }
+    (2usize..)
+        .map(|n| format!("{clean_key}~{n}"))
+        .find(|candidate| !out.contains_key(candidate) && !reserved.contains(candidate))
+        .expect("an unbounded suffix range always yields a free key")
 }
 
 fn sanitize_provenance_value(value: &Value, redaction: &mut RedactionEvidence) -> Value {

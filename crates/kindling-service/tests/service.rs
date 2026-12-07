@@ -1317,6 +1317,59 @@ fn append_observation_sanitizes_provenance_and_scope_ids_at_service_boundary() {
     );
 }
 
+/// A synthetic GitHub-token-shaped string, built at runtime so the source holds
+/// no token literal. The service masks it wholesale to `[REDACTED]`.
+fn fake_github_token(fill: char) -> String {
+    format!("ghp_{}", fill.to_string().repeat(36))
+}
+
+#[test]
+fn append_observation_keeps_provenance_values_whose_keys_collide_after_masking() {
+    // GH-402: distinct keys that mask to the same text must not overwrite
+    // each other. The first keeps the masked key; later ones get a
+    // deterministic `~N` suffix that skips names already in the map.
+    let svc = service();
+    let mut input = obs_input("Tool: Bash\n\n$ ls", session_scope("prov-collide"));
+    let mut nested = serde_json::Map::new();
+    nested.insert(fake_github_token('C'), serde_json::json!(1));
+    nested.insert(fake_github_token('D'), serde_json::json!(2));
+    let mut provenance = serde_json::Map::new();
+    provenance.insert(fake_github_token('A'), serde_json::json!("first"));
+    provenance.insert(fake_github_token('B'), serde_json::json!("second"));
+    provenance.insert("[REDACTED]~2".to_string(), serde_json::json!("literal"));
+    provenance.insert("nested".to_string(), serde_json::Value::Object(nested));
+    input.provenance = Some(provenance);
+
+    let outcome = svc
+        .append_observation(input, AppendObservationOptions::default())
+        .expect("append");
+    let stored = svc
+        .get_observation(&outcome.observation.id)
+        .expect("get")
+        .expect("present");
+
+    let keys: Vec<&str> = stored.provenance.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["[REDACTED]", "[REDACTED]~3", "[REDACTED]~2", "nested"]
+    );
+    assert_eq!(stored.provenance["[REDACTED]"], serde_json::json!("first"));
+    assert_eq!(
+        stored.provenance["[REDACTED]~3"],
+        serde_json::json!("second")
+    );
+    assert_eq!(
+        stored.provenance["[REDACTED]~2"],
+        serde_json::json!("literal")
+    );
+    assert_eq!(
+        stored.provenance["nested"],
+        serde_json::json!({ "[REDACTED]": 1, "[REDACTED]~2": 2 })
+    );
+    let rendered = serde_json::to_string(&stored.provenance).unwrap();
+    assert!(!rendered.contains("ghp_"));
+}
+
 #[test]
 fn append_observation_omits_assignment_only_command_in_provenance() {
     let svc = service();

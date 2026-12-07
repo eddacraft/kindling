@@ -669,6 +669,22 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Provenance sanitizing keeps values whose keys collide (#402).**
+  `sanitize_provenance_map` in `crates/kindling-service/src/filter/secrets.rs`
+  inserted each sanitized key straight into the output map, so two distinct
+  keys that sanitize to the same text (two token-shaped keys masked to
+  `[REDACTED]`) left only the later value. A new `unique_provenance_key`
+  gives the first key in input order (provenance maps keep insertion order
+  through serde_json's `preserve_order`) the sanitized name and each later
+  collider the first free `~N` suffix from `~2`. It skips names already
+  written and the sanitized name of every key in the map, so a suffix never
+  displaces a later key. The suffix comes from masked text only, so it leaks
+  nothing, and the rule applies at every nesting level. Rejecting the
+  observation or merging values into an array were rejected: rejection would
+  start failing hook writes that used to succeed, and merging changes the
+  value's type. A service test covers top-level and nested collisions and a
+  literal key that occupies `~2`.
+
 - **`kindling wrap` stops relaying when the downstream pipe closes (#399).**
   `drain` in `crates/kindling/src/commands/wrap.rs` discarded the
   `write_all` and `flush` results, so after the parent's stdout or stderr
