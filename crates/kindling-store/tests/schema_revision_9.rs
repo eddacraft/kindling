@@ -8,6 +8,9 @@
 //!   without changing `user_version`; a read-only open does not migrate.
 //! - Migration 009 is idempotent under racing opens, and skips the re-index
 //!   when no row is redacted.
+//! - Every path to revision 9 (fresh, repaired, re-index skipped, racing)
+//!   ends with the guarded triggers, proven by their SQL and by a repeat
+//!   forget and delete.
 
 use std::path::Path;
 use std::sync::{Arc, Barrier};
@@ -244,11 +247,10 @@ fn damaged_revision_8_db(path: &Path) {
     assert!(damaged.is_err(), "fixture should start out damaged");
 }
 
-#[test]
-fn fresh_database_has_guarded_triggers_and_row_9() {
-    let store = SqliteKindlingStore::open_in_memory().unwrap();
-    let conn = store.connection();
-    assert!(has_migration(conn, 9));
+/// The update and delete triggers are the guarded ones: each sends FTS5 a
+/// `'delete'` only for an indexed row, and none of the revision 8 triggers'
+/// unconditional `'delete'` is left.
+fn assert_guarded_triggers(conn: &Connection) {
     for trigger in ["observations_fts_update", "observations_fts_delete"] {
         let sql: String = conn
             .query_row(
@@ -261,7 +263,32 @@ fn fresh_database_has_guarded_triggers_and_row_9() {
             sql.contains("WHERE OLD.redacted = 0"),
             "{trigger} must guard its 'delete': {sql}"
         );
+        assert!(
+            !sql.contains("VALUES('delete'"),
+            "{trigger} still sends an unguarded 'delete': {sql}"
+        );
     }
+}
+
+/// The triggers in place behave like the guarded ones: forgetting `id` twice,
+/// then deleting it, leaves the index intact. Under the revision 8 triggers
+/// both the repeat forget and the delete corrupt it.
+fn assert_guard_holds(conn: &Connection, id: &str) {
+    redact(conn, id);
+    redact(conn, id);
+    assert_fts_consistent(conn);
+    conn.execute("DELETE FROM observations WHERE id = ?1", [id])
+        .unwrap();
+    assert_fts_consistent(conn);
+    assert_no_redacted_indexed(conn);
+}
+
+#[test]
+fn fresh_database_has_guarded_triggers_and_row_9() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    let conn = store.connection();
+    assert!(has_migration(conn, 9));
+    assert_guarded_triggers(conn);
 }
 
 #[test]
@@ -279,6 +306,7 @@ fn damaged_revision_8_database_is_repaired_on_writable_open() {
     let conn = open_database(&path, &StoreOptions { readonly: false }).unwrap();
     assert!(has_migration(&conn, 9));
     assert_eq!(user_version(&conn), uv_before, "009 is additive");
+    assert_guarded_triggers(&conn);
     assert_fts_consistent(&conn);
     assert_no_redacted_indexed(&conn);
     assert_eq!(ranked_ok(&conn, "alpha"), 4);
@@ -331,6 +359,9 @@ fn migration_009_skips_reindex_without_redacted_rows() {
         "a store with no redacted rows must not be re-indexed"
     );
     assert_fts_consistent(&conn);
+    // Skipping the re-index must not skip the trigger swap.
+    assert_guarded_triggers(&conn);
+    assert_guard_holds(&conn, "o2");
 }
 
 fn fts_segments(conn: &Connection) -> Vec<(i64, Vec<u8>)> {
@@ -370,6 +401,9 @@ fn migration_009_skips_reindex_when_redacted_rows_left_index_intact() {
     );
     assert_fts_consistent(&conn);
     assert_no_redacted_indexed(&conn);
+    // Skipping the re-index must not skip the trigger swap.
+    assert_guarded_triggers(&conn);
+    assert_guard_holds(&conn, "o1");
 }
 
 #[test]
@@ -409,4 +443,6 @@ fn migration_009_is_idempotent_under_racing_opens() {
     drop(conn);
     let conn = open_database(&path, &StoreOptions { readonly: false }).unwrap();
     assert_fts_consistent(&conn);
+    assert_guarded_triggers(&conn);
+    assert_guard_holds(&conn, "o2");
 }
