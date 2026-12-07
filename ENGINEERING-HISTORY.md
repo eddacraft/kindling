@@ -673,8 +673,8 @@ at each release; older distribution approaches may now be superseded.
   `sanitize_provenance_map` in `crates/kindling-service/src/filter/secrets.rs`
   inserted each sanitized key straight into the output map, so two distinct
   keys that sanitize to the same text (two token-shaped keys masked to
-  `[REDACTED]`) left only the later value. A new `unique_provenance_key`
-  gives the first key in input order (provenance maps keep insertion order
+  `[REDACTED]`, or URL keys whose query strings are stripped) left only the
+  later value. A new `ProvenanceKeyNames` gives the first key in input order (provenance maps keep insertion order
   through serde_json's `preserve_order`) the sanitized name and each later
   collider the first free `~N` suffix from `~2`. It skips names already
   written and the sanitized name of every key in the map, so a suffix never
@@ -682,8 +682,14 @@ at each release; older distribution approaches may now be superseded.
   nothing, and the rule applies at every nesting level. Rejecting the
   observation or merging values into an array were rejected: rejection would
   start failing hook writes that used to succeed, and merging changes the
-  value's type. A service test covers top-level and nested collisions and a
-  literal key that occupies `~2`.
+  value's type. The search for a free suffix resumes from a per-name cursor
+  rather than restarting at `~2`: a passed-over name is in the output or the
+  reserved set, neither of which shrinks, so it never becomes free again.
+  That keeps the work linear. Restarting per key was quadratic: blind
+  verification measured 94 s for 40k colliding keys in a release build. Service
+  tests cover top-level and nested collisions, URL-strip collisions, a literal
+  `~2` key before and after the colliders, unchanged redaction evidence, and
+  20k colliding keys under a 30 s bound (about 2 s in a debug build).
 
 - **`kindling wrap` stops relaying when the downstream pipe closes (#399).**
   `drain` in `crates/kindling/src/commands/wrap.rs` discarded the
