@@ -529,6 +529,54 @@ async fn invalid_project_header_on_replay_propagates() {
     );
 }
 
+/// A backlog entry the real daemon rejects (its capsule does not exist) does
+/// not fail the next append, with the default config (no process lock): it
+/// moves to `<spool>.dead.ndjson`, and the entry behind it and the new
+/// observation are delivered (#346).
+#[tokio::test]
+async fn rejected_backlog_entry_is_dead_lettered_not_propagated() {
+    let daemon = TestDaemon::start().await;
+    let (dir, spool_path) = spool_tempdir();
+    let mut orphan = spool_entry("orphan capsule entry", Some(now_ms()));
+    orphan.capsule_id = Some("no-such-capsule".to_string());
+    write_spool(
+        &spool_path,
+        &[orphan, spool_entry("behind the orphan", Some(now_ms()))],
+    );
+    let spooled = SpooledClient::new(daemon.client(PROJECT), spool_path.clone());
+
+    let mut outcomes = Vec::new();
+    for i in 0..3 {
+        let outcome = spooled
+            .append_observation(message_input(&format!("after orphan {i}")), None, None)
+            .await
+            .expect("a rejected backlog entry never fails the append");
+        let delivered = matches!(outcome, AppendOutcome::Delivered(_));
+        outcomes.push(delivered);
+        if delivered {
+            break;
+        }
+    }
+    assert_eq!(
+        outcomes.last(),
+        Some(&true),
+        "delivered by the third append"
+    );
+
+    assert!(spool_ids(&spool_path).is_empty(), "backlog drained");
+    let dead = dir.path().join("spool.ndjson.dead.ndjson");
+    assert_eq!(
+        spool_ids(&dead),
+        vec!["id-orphan capsule entry".to_string()]
+    );
+    assert_eq!(spooled.loss_counters().await.dead_lettered, 1);
+    let landed = landed_contents(spooled.client(), "orphan").await;
+    assert!(
+        landed.contains(&"behind the orphan".to_string()),
+        "landed: {landed:?}"
+    );
+}
+
 /// 6. Torn trailing line: a hand-written spool whose last line is truncated
 /// JSON replays the good entries and does not fail on the torn tail.
 #[tokio::test]

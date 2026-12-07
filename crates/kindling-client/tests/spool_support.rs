@@ -62,7 +62,9 @@ impl Drop for TestDaemon {
 }
 
 /// Dropping the fixture must stop its daemon, not detach the task until the
-/// test runtime shuts down.
+/// test runtime shuts down. Unix only: the fixture serves over a Unix socket
+/// and waits for its file, which the Windows TCP transport never creates.
+#[cfg(unix)]
 #[tokio::test]
 async fn dropping_the_fixture_stops_its_daemon() {
     let daemon = TestDaemon::start().await;
