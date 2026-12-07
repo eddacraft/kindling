@@ -15,6 +15,28 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Daemon settings entry point and drained shutdown (KINTEG-015d slice 2a,
+  council plan-551b78ef).** `ServerConfig` keeps its public, exhaustive fields;
+  serve-time settings live in the `#[non_exhaustive]` `ServeOptions` and
+  `GenericEventServerSettings`. `AppState` applies them once, at the project's
+  single writable open (`KindlingService::set_generic_event_settings`), and the
+  capability feature advertises the configured quota. A per-call, non-`Clone`
+  `ServeControl` carries a level-triggered shutdown `watch` (sticky, so a request
+  sent before serve starts still stops it) and a readiness `watch` set after the
+  PID lock and listener are held, so it is not part of the reusable options.
+  On every exit after bind, serve stops accepting, waits up to
+  `CONNECTION_DRAIN` (5 s) for connections after a shutdown request, then waits
+  for the activity tracker's in-flight count to reach zero (a `Notify` fired by
+  the last leaving guard) before it unlinks the socket or port file and drops
+  the PID guard. A connection still open past the bound keeps its hyper task
+  and router, so serve first sets a closed bit in the same atomic word as the
+  in-flight count: the activity middleware admits a request only while the bit
+  is clear (one `fetch_update`), and answers `503` after it, so nothing new
+  starts after the drain check. Work already admitted can still start keyed
+  tasks until it leaves. Keyed tasks on the blocking pool outlive an aborted handler;
+  releasing the lock first would let a new daemon open the database while an
+  old commit runs. The runtime facade (bounded `Runtime::shutdown`,
+  `settings_applied`) is slice 2b.
 - **Keyed generic-event daemon append and lookup (KINTEG-015c, D-011).** The
   daemon routes keyed requests to the project database and maps service errors
   to typed wire codes without echoing payloads. The standalone daemon uses

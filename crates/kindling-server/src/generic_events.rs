@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Router<AppState> {
 }
 
 #[cfg(feature = "test-advertise")]
-pub(crate) fn capability_feature() -> kindling_types::CapabilityFeature {
+pub(crate) fn capability_feature(state: &AppState) -> kindling_types::CapabilityFeature {
     use kindling_service::filter::GENERIC_EVENT_DETECTOR_VERSION;
     use kindling_types::{
         CapabilityFeature, GenericEventLimits, GENERIC_EVENT_FEATURE_NAME,
@@ -50,7 +50,7 @@ pub(crate) fn capability_feature() -> kindling_types::CapabilityFeature {
             max_payload_bytes: GENERIC_EVENT_MAX_PAYLOAD_BYTES,
             max_key_bytes: GENERIC_EVENT_MAX_KEY_BYTES,
             max_schema_name_bytes: GENERIC_EVENT_MAX_SCHEMA_NAME_BYTES,
-            project_quota_bytes: None,
+            project_quota_bytes: state.generic_event_quota(),
             secret_detector_version: GENERIC_EVENT_DETECTOR_VERSION,
         })),
     }
