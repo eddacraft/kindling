@@ -204,8 +204,8 @@ Keyed project opening, durability barriers and database operations draw from
 one SQLite busy-wait budget, and forget shares the append path's permit and
 writer admission. The daemon keeps the keyed permit and
 writer admission until the database operation finishes, even after a client
-deadline. Capability discovery is currently enabled only by the
-server's non-default `test-advertise` feature. See the
+deadline. `GET /v1/health` advertises `generic-event@1` with its limits and
+the configured project quota. See the
 [wire contract](../plans/specs/2026-11-18-generic-event-keyed-append-design.md#envelope-and-endpoints).
 
 ### `kindling-client`

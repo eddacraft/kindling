@@ -76,9 +76,9 @@ that key returns `ConflictKind::Redacted`. A repeat forget returns the original
 safe. Forget is logical: residual bytes can remain in the database's free
 pages and WAL, in backups and in earlier export bundles.
 
-`Client::generic_event_support` reads the daemon's advertised limits. Until
-the full contract ships, the server advertises the capability only in builds
-with `test-advertise`.
+`Client::generic_event_support` reads the daemon's advertised limits. A 0.5
+daemon advertises `generic-event@1`; a 0.4 daemon advertises nothing, and the
+call returns `None`.
 
 ## Timeouts
 

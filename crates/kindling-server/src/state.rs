@@ -183,7 +183,6 @@ impl AppState {
     }
 
     /// The quota the daemon advertises and enforces.
-    #[cfg_attr(not(feature = "test-advertise"), allow(dead_code))]
     pub(crate) fn generic_event_quota(&self) -> Option<u64> {
         self.generic_events.project_quota_bytes
     }

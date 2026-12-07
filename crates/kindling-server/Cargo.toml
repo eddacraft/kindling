@@ -14,8 +14,6 @@ authors.workspace = true
 rust-version.workspace = true
 
 [features]
-# Temporary capability gate for KINTEG-015c integration tests.
-test-advertise = []
 # Crash-suite failpoints, defined on kindling-service (KINTEG-015d). Test builds
 # only; never enable in a release.
 test-failpoints = ["kindling-service/test-failpoints"]

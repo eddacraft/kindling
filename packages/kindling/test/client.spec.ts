@@ -80,6 +80,12 @@ describe.skipIf(!HAS_BINARY)('Kindling thin client — warm round-trip', () => {
     for (const entry of health.kindRegistry) {
       expect(entry.requiredFields.length).toBeGreaterThan(0);
     }
+    // The binary is built with no cargo features, so this is what a release
+    // daemon advertises.
+    const genericEvent = health.features.filter((f) => f.name === 'generic-event');
+    expect(genericEvent).toHaveLength(1);
+    expect(genericEvent[0].version).toBe(1);
+    expect(genericEvent[0].limits).toMatchObject({ maxPayloadBytes: 262144 });
 
     // openCapsule
     const capsule = await client.openCapsule({
