@@ -38,7 +38,10 @@ at each release; older distribution approaches may now be superseded.
   carries its observation, so `generic_event_support_observed()` returns its
   own response's observation even while a clone records. Runtime: the cache
   holds `{limits, generation}` and is valid only while the generation is
-  current; an answer older than the cached one never replaces it; the start
+  current; an answer older than the cached one never replaces it, and a
+  support check during which another identity was recorded (its answer moved
+  the generation by more than one) is not cached, since it may come from a
+  daemon that was replaced while it was in flight; the start
   probe now calls `generic_event_support_observed()` and seeds the cache.
   `settings_applied`'s own-daemon ground compares the answering instance with
   the embedded slot's `ServeHandle::instance_id()`; `holds_running_daemon` is

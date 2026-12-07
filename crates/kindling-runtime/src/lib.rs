@@ -668,15 +668,22 @@ impl Runtime {
 
     /// One support check: the daemon's `generic-event@1` answer and the
     /// observation of the response that carried it, cached for that
-    /// response's generation.
+    /// response's generation unless another daemon answered while it was in
+    /// flight.
     async fn ask_support(
         &self,
     ) -> Result<(Option<GenericEventLimits>, DaemonObservation), ClientError> {
         #[cfg(test)]
         self.support_checks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let before = self.client.daemon_observation().generation;
         let (limits, observation) = self.client.generic_event_support_observed().await?;
-        self.cache_answer(limits.as_ref(), &observation);
+        // The check's own response moves the generation by at most one. More
+        // means another identity was recorded while it was in flight, so this
+        // answer may come from a daemon that has since been replaced: the
+        // observations conflict, so invalidate rather than cache it.
+        let settled = observation.generation <= before.wrapping_add(1);
+        self.cache_answer(limits.as_ref().filter(|_| settled), &observation);
         Ok((limits, observation))
     }
 
@@ -693,7 +700,8 @@ impl Runtime {
 
     /// Cache one support answer for the generation it was recorded at. An
     /// answer older than the cached one is ignored: a delayed response never
-    /// replaces a newer daemon's answer.
+    /// replaces a newer daemon's answer. `None` (unsupported, or an answer
+    /// that conflicts with another observation) clears the cache.
     fn cache_answer(&self, limits: Option<&GenericEventLimits>, observation: &DaemonObservation) {
         if let Ok(mut guard) = self.generic_event_limits.lock() {
             if guard

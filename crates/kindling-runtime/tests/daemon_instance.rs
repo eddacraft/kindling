@@ -243,7 +243,8 @@ struct Script {
     /// Answers for the next generic-event sends: (status, body, instance).
     /// When empty, a daemon with features commits and one without answers 404.
     sends: VecDeque<(u16, String, Option<String>)>,
-    delay_next_health: Option<Duration>,
+    /// Hold the next health answer until the test releases it.
+    hold_next_health: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 struct Scripted {
@@ -279,6 +280,25 @@ fn receipt() -> String {
 }
 
 impl Scripted {
+    /// Hold the next health answer, picking its instance when the request
+    /// arrives, until the returned sender sends or is dropped.
+    fn hold_next_health(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        self.script.lock().unwrap().hold_next_health = Some(held);
+        release
+    }
+
+    /// Wait until the daemon has counted `health` health calls.
+    async fn wait_for_health(&self, health: usize) {
+        for _ in 0..1000 {
+            if self.counts.get().0 >= health {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the daemon never saw {health} health calls");
+    }
+
     fn start(home: &Path, instance: Option<&str>, features: Value) -> Self {
         let listener = UnixListener::bind(home.join("kindling.sock")).unwrap();
         let script = Arc::new(Mutex::new(Script {
@@ -312,11 +332,13 @@ fn answer(stream: UnixStream, script: &Mutex<Script>, counts: &Counts) {
     let Some(request) = Request::read(&mut reader) else {
         return;
     };
-    counts.count(&request);
     // The instance is the one answering when the request arrives, so a
-    // delayed answer comes from the daemon that was replaced meanwhile.
-    let (status, body, instance, delay) = {
+    // held answer comes from the daemon that was replaced meanwhile. It is
+    // counted once its instance is picked, so a test that sees the count can
+    // replace the daemon without racing that choice.
+    let (status, body, instance, hold) = {
         let mut script = script.lock().unwrap();
+        counts.count(&request);
         if request.is_health() {
             let body = json!({
                 "version": "0.5.0",
@@ -327,8 +349,8 @@ fn answer(stream: UnixStream, script: &Mutex<Script>, counts: &Counts) {
                 "features": script.features,
             })
             .to_string();
-            let delay = script.delay_next_health.take();
-            (200, body, script.instance.clone(), delay)
+            let hold = script.hold_next_health.take();
+            (200, body, script.instance.clone(), hold)
         } else if request.is_generic_send() {
             let has_feature = script.features.as_array().is_some_and(|f| !f.is_empty());
             let (status, body, instance) = script.sends.pop_front().unwrap_or_else(|| {
@@ -343,8 +365,8 @@ fn answer(stream: UnixStream, script: &Mutex<Script>, counts: &Counts) {
             (404, String::new(), script.instance.clone(), None)
         }
     };
-    if let Some(delay) = delay {
-        std::thread::sleep(delay);
+    if let Some(held) = hold {
+        let _ = held.recv();
     }
     let mut response = format!(
         "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
@@ -504,17 +526,12 @@ async fn a_late_response_from_the_old_daemon_leaves_the_cache_invalid() {
     assert_eq!(daemon.counts.get(), (1, 0));
 
     // A slow read is accepted by "a", which is then replaced by "b".
-    daemon.script.lock().unwrap().delay_next_health = Some(Duration::from_millis(400));
+    let release = daemon.hold_next_health();
     let late = tokio::spawn({
         let client = runtime.client().clone();
         async move { client.health().await }
     });
-    for _ in 0..200 {
-        if daemon.counts.get().0 == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    daemon.wait_for_health(2).await;
     assert_eq!(daemon.counts.get(), (2, 0), "the slow read reached \"a\"");
     daemon.replace(Some("b"), feature());
 
@@ -528,6 +545,7 @@ async fn a_late_response_from_the_old_daemon_leaves_the_cache_invalid() {
     assert_eq!(daemon.counts.get(), (3, 3));
 
     // The late answer from "a" arrives.
+    release.send(()).unwrap();
     late.await.unwrap().unwrap();
     assert_eq!(
         runtime
@@ -547,6 +565,47 @@ async fn a_late_response_from_the_old_daemon_leaves_the_cache_invalid() {
         "the late answer forced a re-check"
     );
     runtime.shutdown().await.unwrap();
+}
+
+/// A support check answered late by the old daemon, after its replacement
+/// has been seen, is never cached: another daemon answered while it was in
+/// flight, so the next keyed write checks again instead of trusting it. Here
+/// the replacement is 0.4-like, so that check finds no feature and nothing
+/// is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_support_answer_from_the_old_daemon_is_never_cached() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Scripted::start(home.path(), Some("a"), feature());
+    let runtime = Arc::new(Runtime::start(attach(home.path())).await.unwrap());
+    assert_eq!(daemon.counts.get(), (1, 0));
+
+    // A support check is accepted by "a" and held.
+    let release = daemon.hold_next_health();
+    let check = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.generic_event_support().await }
+    });
+    daemon.wait_for_health(2).await;
+
+    // "a" is replaced by a 0.4-like daemon, and a read reveals it.
+    daemon.replace(None, json!([]));
+    runtime.client().health().await.unwrap();
+    assert_eq!(daemon.counts.get(), (3, 0));
+
+    // "a"'s answer arrives last, at the newest generation.
+    release.send(()).unwrap();
+    assert!(matches!(
+        check.await.unwrap().unwrap(),
+        GenericEventSupport::Supported { .. }
+    ));
+
+    let append = runtime.append_generic_event(&event("k1"), &opts()).await;
+    assert!(
+        matches!(append, Err(AppendEventError::Unsupported { .. })),
+        "{append:?}"
+    );
+    assert_eq!(daemon.counts.get(), (4, 0), "re-checked; nothing sent");
+    Arc::into_inner(runtime).unwrap().shutdown().await.unwrap();
 }
 
 /// An identity change between a write's two attempts changes nothing about

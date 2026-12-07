@@ -368,8 +368,15 @@ async fn the_observed_support_check_reports_its_own_response_while_a_clone_recor
     let support = tokio::spawn(async move { client.generic_event_support_observed().await });
 
     head_sent_rx.await.unwrap();
-    // Give the client time to read the head before the clone's request.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Wait until the client has read the head (the tracker holds A) before
+    // the clone's request.
+    for _ in 0..1000 {
+        if instance(&clone.daemon_observation()).as_deref() == Some(A) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(instance(&clone.daemon_observation()).as_deref(), Some(A));
     clone.health().await.unwrap();
     clone_done_tx.send(()).unwrap();
 
