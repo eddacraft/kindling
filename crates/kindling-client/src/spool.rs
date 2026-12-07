@@ -62,10 +62,42 @@
 //!
 //! # Concurrency
 //!
-//! A spool file is **single-producer**: one [`SpooledClient`] per spool path,
-//! mirroring the daemon's single-writer rule. All read/append/rewrite file ops
-//! are serialized by an in-process [`tokio::sync::Mutex`]. There is no
-//! cross-process lock in v1.
+//! A spool file is meant to have **one producer**: one [`SpooledClient`] per
+//! spool path, mirroring the daemon's single-writer rule. All read/append/rewrite
+//! file ops are serialized by an in-process [`tokio::sync::Mutex`]. There is no
+//! cross-process lock yet.
+//!
+//! Without that lock the file ops are still written so a second writer on the
+//! same path loses nothing it appended:
+//!
+//! - An append is a single `write_all` of the whole line in append mode. If a
+//!   crash left a torn last line with no newline, the append starts with one, so
+//!   a new entry never merges with the fragment.
+//! - [`SpooledClient::flush`] commits by id: after replaying, it re-reads the
+//!   spool and removes only the entries it delivered. Anything appended while it
+//!   was replaying is kept, in order.
+//! - The `.status.json` counters are re-read and merged with this client's
+//!   increments before every write, so two clients do not overwrite each other's
+//!   counts.
+//!
+//! Two clients can still replay the same entry twice when they flush at once;
+//! the daemon deduplicates it by id.
+//!
+//! # Corruption
+//!
+//! A line that does not parse as a [`SpoolEntry`] (a torn write, a truncated
+//! file, hand edits) is **skipped** wherever it is, not just at the end. It never
+//! makes [`SpooledClient::pending_count`], `append_observation`, `flush` or the
+//! status calls fail, and the healthy entries around it still replay. The next
+//! rewrite of the spool (a flush, or a retention trim) drops skipped lines, since
+//! they cannot be replayed; the count is kept in the `.status.json` sidecar as
+//! `malformedDropped`.
+//!
+//! # Files and permissions
+//!
+//! The spool's parent directory is created on first use (mode `0700` on unix).
+//! The spool, its `.status.json` sidecar and their temp files are created with
+//! mode `0600` on unix. A temp file is removed if its write or rename fails.
 //!
 //! # Retention
 //!
@@ -90,6 +122,7 @@
 //! the cap remain amortized rather than rewriting the spool for every row; the
 //! file can exceed the configured target by at most the newest appended entry.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -135,6 +168,44 @@ struct SpoolRuntime {
     replay_attempts: u64,
     #[serde(default)]
     dropped_count: u64,
+    /// Cumulative malformed lines dropped when the spool was rewritten.
+    #[serde(default)]
+    malformed_dropped: u64,
+    /// Epoch milliseconds of the last age-retention check, so a fresh process
+    /// does not re-read the spool on its first outage append.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_retention_check_ms: Option<i64>,
+}
+
+/// Counter increments this client has made but not yet written to the sidecar.
+#[derive(Debug, Default, Clone, Copy)]
+struct RuntimeDelta {
+    replay_attempts: u64,
+    dropped_count: u64,
+    malformed_dropped: u64,
+}
+
+impl RuntimeDelta {
+    /// `base` plus these increments.
+    fn applied_to(self, base: &SpoolRuntime) -> SpoolRuntime {
+        let mut merged = base.clone();
+        merged.replay_attempts = merged.replay_attempts.saturating_add(self.replay_attempts);
+        merged.dropped_count = merged.dropped_count.saturating_add(self.dropped_count);
+        merged.malformed_dropped = merged
+            .malformed_dropped
+            .saturating_add(self.malformed_dropped);
+        merged
+    }
+}
+
+/// In-process view of the sidecar: the last state read from or written to
+/// disk, plus the increments not yet written.
+#[derive(Debug, Default)]
+struct RuntimeState {
+    /// Last sidecar state this client read or wrote (no unwritten increments).
+    base: SpoolRuntime,
+    /// Increments not yet persisted (kept when a sidecar write fails).
+    delta: RuntimeDelta,
 }
 
 /// Configuration for a [`SpooledClient`].
@@ -276,8 +347,8 @@ pub struct SpooledClient {
     /// Serializes read/append/rewrite of the spool file. The mutex guards the
     /// *file*, not the client (the client is internally `Send + Sync`).
     file_lock: Mutex<()>,
-    /// Live flush/error/replay counters for this client instance.
-    runtime: Mutex<SpoolRuntime>,
+    /// Sidecar state as last read or written, plus unwritten increments.
+    runtime: Mutex<RuntimeState>,
     /// Live count under the single-producer contract. A sentinel preserves
     /// construction's infallible API when the existing spool cannot be read.
     pending_count: AtomicUsize,
@@ -293,35 +364,27 @@ impl SpooledClient {
     /// `spool_path`. Use [`with_config`](Self::with_config) to opt into a
     /// retention cap.
     pub fn new(client: Client, spool_path: PathBuf) -> Self {
-        let runtime = load_runtime_sidecar(&spool_path);
-        let pending_count = initial_pending_count(&spool_path);
-        Self {
-            client,
-            spool_path,
-            max_bytes: None,
-            max_age_ms: None,
-            file_lock: Mutex::new(()),
-            runtime: Mutex::new(runtime),
-            pending_count: AtomicUsize::new(pending_count),
-            retry_after_ms: AtomicI64::new(0),
-            last_retention_check_ms: AtomicI64::new(0),
-        }
+        Self::with_config(client, SpoolConfig::new(spool_path))
     }
 
     /// Build from a [`SpoolConfig`], carrying its retention caps.
     pub fn with_config(client: Client, config: SpoolConfig) -> Self {
         let runtime = load_runtime_sidecar(&config.spool_path);
         let pending_count = initial_pending_count(&config.spool_path);
+        let last_retention_check_ms = runtime.last_retention_check_ms.unwrap_or(0);
         Self {
             client,
             spool_path: config.spool_path,
             max_bytes: config.max_bytes,
             max_age_ms: config.max_age_ms,
             file_lock: Mutex::new(()),
-            runtime: Mutex::new(runtime),
+            runtime: Mutex::new(RuntimeState {
+                base: runtime,
+                delta: RuntimeDelta::default(),
+            }),
             pending_count: AtomicUsize::new(pending_count),
             retry_after_ms: AtomicI64::new(0),
-            last_retention_check_ms: AtomicI64::new(0),
+            last_retention_check_ms: AtomicI64::new(last_retention_check_ms),
         }
     }
 
@@ -405,19 +468,20 @@ impl SpooledClient {
     /// is propagated, but the *un-replayed remainder (including the rejected
     /// entry) is preserved* — data is never silently dropped.
     ///
-    /// The spool file is rewritten with exactly the un-replayed remainder via a
+    /// After replaying, the spool is re-read and only the entries this flush
+    /// delivered are removed (matched by observation id). Anything another writer
+    /// appended meanwhile is kept, in order. The result is written via
     /// temp-file-then-rename, so a crash mid-flush cannot corrupt the spool.
+    /// Malformed lines are skipped during replay and dropped by the rewrite.
     ///
     /// If a retention cap is configured (see [`SpoolConfig`]), the retained
     /// remainder is **trimmed** (oldest first) before the rewrite — see the
-    /// crate-level *Retention* docs. This is the only place trimming happens, so
-    /// it can never race a concurrent drain.
+    /// crate-level *Retention* docs.
     pub async fn flush(&self) -> Result<FlushReport, SpoolError> {
         let _guard = self.file_lock.lock().await;
 
-        let entries = read_spool(&self.spool_path)?;
-        let total = entries.len();
-        if total == 0 {
+        let snapshot = read_spool(&self.spool_path)?;
+        if snapshot.entries.is_empty() && snapshot.malformed == 0 {
             self.pending_count.store(0, Ordering::Release);
             return Ok(FlushReport {
                 replayed: 0,
@@ -428,8 +492,10 @@ impl SpooledClient {
         let mut replayed = 0usize;
         let mut replay_attempts = 0u64;
         let mut propagate: Option<ClientError> = None;
+        // Entries delivered by this flush, keyed for the commit below.
+        let mut delivered: HashMap<String, usize> = HashMap::new();
 
-        for (idx, entry) in entries.iter().enumerate() {
+        for entry in &snapshot.entries {
             replay_attempts = replay_attempts.saturating_add(1);
             match self
                 .client
@@ -440,32 +506,55 @@ impl SpooledClient {
                 )
                 .await
             {
-                Ok(_) => replayed += 1,
+                Ok(_) => {
+                    replayed += 1;
+                    *delivered.entry(entry_key(entry)).or_insert(0) += 1;
+                }
                 Err(err) if is_connectivity_error(&err) => {
                     self.record_connectivity_error(&err).await;
                     break;
                 }
                 Err(err) => {
                     // Non-connectivity rejection: stop, keep this entry + the
-                    // remainder, and propagate after rewriting the spool. We do
-                    // NOT advance `replayed` for this entry, so it stays buffered.
-                    let _ = idx;
+                    // remainder, and propagate after rewriting the spool. The
+                    // entry is not marked delivered, so it stays buffered.
                     propagate = Some(err);
                     break;
                 }
             }
         }
-        self.bump_replay_attempts(replay_attempts).await;
+        if replay_attempts > 0 {
+            self.update_runtime(|_, delta| {
+                delta.replay_attempts = delta.replay_attempts.saturating_add(replay_attempts);
+            })
+            .await;
+        }
 
-        // Apply the retention cap to the *retained* remainder (the un-replayed
-        // tail), then rewrite. Trimming only the oldest leading prefix keeps the
-        // survivors a contiguous, in-order tail — drain always replays
-        // front-to-back, so an entry is never dropped while a strictly newer one
-        // is kept ahead of it. This is intentional, bounded retention loss under
-        // a sustained outage (the oldest un-drained entries are shed once they
-        // exceed the cap) — distinct from the "never silently drop on a
-        // reachable daemon" guarantee above.
-        let mut remainder: Vec<SpoolEntry> = entries[replayed..].to_vec();
+        // Commit by id against a fresh read: remove only what this flush
+        // delivered, keeping anything appended since the snapshot verbatim and
+        // in order.
+        let current = read_spool(&self.spool_path)?;
+        let malformed = current.malformed;
+        let mut remainder: Vec<SpoolEntry> = current
+            .entries
+            .into_iter()
+            .filter(|entry| match delivered.get_mut(&entry_key(entry)) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+
+        // Apply the retention cap to the retained remainder, then rewrite.
+        // Trimming only the oldest leading prefix keeps the survivors a
+        // contiguous, in-order tail — drain always replays front-to-back, so an
+        // entry is never dropped while a strictly newer one is kept ahead of it.
+        // This is intentional, bounded retention loss under a sustained outage
+        // (the oldest un-drained entries are shed once they exceed the cap) —
+        // distinct from the "never silently drop on a reachable daemon"
+        // guarantee above.
         let dropped = if self.max_bytes.is_some() || self.max_age_ms.is_some() {
             let before = remainder.len();
             remainder = trim_entries(remainder, self.max_bytes, self.max_age_ms, now_ms());
@@ -476,8 +565,12 @@ impl SpooledClient {
         rewrite_spool(&self.spool_path, &remainder)?;
         self.pending_count.store(remainder.len(), Ordering::Release);
 
-        if dropped > 0 {
-            self.bump_dropped(dropped as u64).await;
+        if dropped > 0 || malformed > 0 {
+            self.update_runtime(|_, delta| {
+                delta.dropped_count = delta.dropped_count.saturating_add(dropped as u64);
+                delta.malformed_dropped = delta.malformed_dropped.saturating_add(malformed as u64);
+            })
+            .await;
         }
 
         if let Some(err) = propagate {
@@ -497,16 +590,34 @@ impl SpooledClient {
         })
     }
 
-    async fn bump_replay_attempts(&self, attempts: u64) {
-        let mut rt = self.runtime.lock().await;
-        rt.replay_attempts = rt.replay_attempts.saturating_add(attempts);
-        persist_runtime_sidecar(&self.spool_path, &rt);
+    /// Read-modify-write the `.status.json` sidecar.
+    ///
+    /// `change` sets fields on the state freshly read from disk and adds
+    /// counter increments to this client's unwritten delta. The sidecar is then
+    /// written as fresh state + delta, so increments from another client on the
+    /// same path are kept rather than overwritten by a stale snapshot. If the
+    /// write fails, the delta is kept for the next write.
+    async fn update_runtime(&self, change: impl FnOnce(&mut SpoolRuntime, &mut RuntimeDelta)) {
+        let mut state = self.runtime.lock().await;
+        let mut fresh =
+            try_load_runtime_sidecar(&self.spool_path).unwrap_or_else(|| state.base.clone());
+        change(&mut fresh, &mut state.delta);
+        let merged = state.delta.applied_to(&fresh);
+        if persist_runtime_sidecar(&self.spool_path, &merged) {
+            state.base = merged;
+            state.delta = RuntimeDelta::default();
+        } else {
+            state.base = fresh;
+        }
     }
 
-    async fn bump_dropped(&self, n: u64) {
-        let mut rt = self.runtime.lock().await;
-        rt.dropped_count = rt.dropped_count.saturating_add(n);
-        persist_runtime_sidecar(&self.spool_path, &rt);
+    /// The sidecar as on disk now, plus this client's unwritten increments.
+    async fn current_runtime(&self) -> SpoolRuntime {
+        let mut state = self.runtime.lock().await;
+        if let Some(fresh) = try_load_runtime_sidecar(&self.spool_path) {
+            state.base = fresh;
+        }
+        state.delta.applied_to(&state.base)
     }
 
     async fn record_connectivity_error(&self, err: &ClientError) {
@@ -514,51 +625,58 @@ impl SpooledClient {
             now_ms().saturating_add(CONNECTIVITY_RETRY_BACKOFF_MS),
             Ordering::Release,
         );
-        let mut rt = self.runtime.lock().await;
-        rt.last_error = Some(err.to_string());
-        persist_runtime_sidecar(&self.spool_path, &rt);
+        let message = err.to_string();
+        self.update_runtime(|rt, _| rt.last_error = Some(message))
+            .await;
     }
 
     async fn record_successful_flush(&self) {
         self.retry_after_ms.store(0, Ordering::Release);
-        let mut rt = self.runtime.lock().await;
-        rt.last_flush_time_ms = Some(now_ms());
-        rt.last_error = None;
-        persist_runtime_sidecar(&self.spool_path, &rt);
+        self.update_runtime(|rt, _| {
+            rt.last_flush_time_ms = Some(now_ms());
+            rt.last_error = None;
+        })
+        .await;
     }
 
-    /// Count of pending (un-replayed) spool entries.
+    /// Count of pending (un-replayed) spool entries. Malformed lines are not
+    /// counted and never make this fail.
     pub fn pending_count(&self) -> Result<usize, SpoolError> {
         let cached = self.pending_count.load(Ordering::Acquire);
         if cached != PENDING_COUNT_UNKNOWN {
             return Ok(cached);
         }
 
-        let count = read_spool(&self.spool_path)?.len();
+        let count = read_spool(&self.spool_path)?.entries.len();
         self.pending_count.store(count, Ordering::Release);
         Ok(count)
     }
 
     /// Observability snapshot for this client (pending count + live counters).
+    ///
+    /// Counters are read from the sidecar on disk and merged with this client's
+    /// unwritten increments, so they include other clients' work on the same
+    /// spool path.
     pub async fn spool_status(&self) -> Result<SpoolStatus, SpoolError> {
-        let runtime = self.runtime.lock().await;
+        let runtime = self.current_runtime().await;
         Ok(SpoolStatus {
             pending_count: self.pending_count()?,
             spool_path: self.spool_path.clone(),
             last_flush_time_ms: runtime.last_flush_time_ms,
-            last_error: runtime.last_error.clone(),
+            last_error: runtime.last_error,
             replay_attempts: runtime.replay_attempts,
             dropped_count: runtime.dropped_count,
         })
     }
 
     /// Passive status from an on-disk spool file and its optional `.status.json`
-    /// sidecar (best-effort: a corrupt sidecar is ignored).
+    /// sidecar (best-effort: a corrupt sidecar is ignored, and malformed spool
+    /// lines are not counted).
     pub fn spool_status_from_path(
         spool_path: impl Into<PathBuf>,
     ) -> Result<SpoolStatus, SpoolError> {
         let spool_path = spool_path.into();
-        let pending_count = read_spool(&spool_path)?.len();
+        let pending_count = read_spool(&spool_path)?.entries.len();
         let runtime = load_runtime_sidecar(&spool_path);
         Ok(SpoolStatus {
             pending_count,
@@ -570,21 +688,44 @@ impl SpooledClient {
         })
     }
 
-    /// Append one entry to the spool file (create + append), serialized by the
-    /// file lock.
+    /// Append one entry to the spool file, serialized by the file lock.
+    ///
+    /// Creates the parent directory (0700) and the file (0600) if missing. The
+    /// line is written with a single `write_all` in append mode; if the file
+    /// does not end in a newline (a torn write), one is written first so the new
+    /// entry starts on its own line.
     async fn append_to_spool(&self, entry: &SpoolEntry) -> Result<(), SpoolError> {
-        use std::io::Write;
+        use std::io::{Read, Seek, SeekFrom, Write};
 
         let _guard = self.file_lock.lock().await;
         let line = serde_json::to_string(entry)?;
-        let mut file = std::fs::OpenOptions::new()
+        ensure_parent_dir(&self.spool_path)?;
+        let mut file = private_file_options()
             .create(true)
             .append(true)
+            .read(true)
             .open(&self.spool_path)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
+
+        let mut buf = Vec::with_capacity(line.len() + 2);
+        if file.metadata()?.len() > 0 {
+            let mut last = [0u8; 1];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                buf.push(b'\n');
+            }
+        }
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        file.write_all(&buf)?;
         file.flush()?;
-        self.pending_count.fetch_add(1, Ordering::AcqRel);
+        // Leave the "unknown" sentinel alone (a re-read resolves it); wrapping
+        // it to 0 would hide the backlog. Appends and flushes update a known
+        // count only under the file lock, so a load + store cannot race.
+        let pending = self.pending_count.load(Ordering::Acquire);
+        if pending != PENDING_COUNT_UNKNOWN {
+            self.pending_count.store(pending + 1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -632,7 +773,7 @@ impl SpooledClient {
         }
 
         let _guard = self.file_lock.lock().await;
-        let entries = read_spool(&self.spool_path)?;
+        let SpoolRead { entries, malformed } = read_spool(&self.spool_path)?;
         let current_bytes: u64 = entries.iter().map(entry_size).sum();
         let byte_target = self.max_bytes.map(|max_bytes| {
             if current_bytes > max_bytes {
@@ -644,19 +785,28 @@ impl SpooledClient {
         let before = entries.len();
         let remainder = trim_entries(entries, byte_target, self.max_age_ms, now);
         let dropped = before - remainder.len();
+        // A rewrite also drops any malformed lines; count them only then.
+        let malformed_dropped = if dropped > 0 { malformed } else { 0 };
         if dropped > 0 {
             rewrite_spool(&self.spool_path, &remainder)?;
             self.pending_count.store(remainder.len(), Ordering::Release);
-            self.bump_dropped(dropped as u64).await;
         }
         self.last_retention_check_ms.store(now, Ordering::Release);
+        self.update_runtime(|rt, delta| {
+            delta.dropped_count = delta.dropped_count.saturating_add(dropped as u64);
+            delta.malformed_dropped = delta
+                .malformed_dropped
+                .saturating_add(malformed_dropped as u64);
+            rt.last_retention_check_ms = Some(rt.last_retention_check_ms.unwrap_or(now).max(now));
+        })
+        .await;
         Ok(())
     }
 }
 
 fn initial_pending_count(spool_path: &Path) -> usize {
     read_spool(spool_path)
-        .map(|entries| entries.len())
+        .map(|read| read.entries.len())
         .unwrap_or(PENDING_COUNT_UNKNOWN)
 }
 
@@ -675,27 +825,83 @@ fn status_sidecar_path(spool_path: &Path) -> PathBuf {
     }
 }
 
-/// Load sidecar metadata. Best-effort: any I/O or parse failure yields defaults.
-fn load_runtime_sidecar(spool_path: &Path) -> SpoolRuntime {
-    let path = status_sidecar_path(spool_path);
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return SpoolRuntime::default(),
-    };
-    serde_json::from_str(&contents).unwrap_or_default()
+/// Load sidecar metadata, or `None` if it is missing, unreadable or corrupt.
+fn try_load_runtime_sidecar(spool_path: &Path) -> Option<SpoolRuntime> {
+    let contents = std::fs::read_to_string(status_sidecar_path(spool_path)).ok()?;
+    serde_json::from_str(&contents).ok()
 }
 
-/// Persist sidecar metadata. Best-effort: errors are ignored so observability
-/// never masks spool delivery or flush progress.
-fn persist_runtime_sidecar(spool_path: &Path, runtime: &SpoolRuntime) {
-    let _ = (|| -> Result<(), SpoolError> {
-        let path = status_sidecar_path(spool_path);
+/// Load sidecar metadata. Best-effort: any I/O or parse failure yields defaults.
+fn load_runtime_sidecar(spool_path: &Path) -> SpoolRuntime {
+    try_load_runtime_sidecar(spool_path).unwrap_or_default()
+}
+
+/// Persist sidecar metadata, returning whether it was written. Best-effort:
+/// callers never fail on an error, so observability never masks spool delivery
+/// or flush progress.
+fn persist_runtime_sidecar(spool_path: &Path, runtime: &SpoolRuntime) -> bool {
+    (|| -> Result<(), SpoolError> {
         let line = serde_json::to_string(runtime)?;
-        let tmp = temp_sibling(&path);
-        std::fs::write(&tmp, format!("{line}\n"))?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
+        ensure_parent_dir(spool_path)?;
+        replace_file(
+            &status_sidecar_path(spool_path),
+            format!("{line}\n").as_bytes(),
+        )
+    })()
+    .is_ok()
+}
+
+/// Create `path`'s parent directory if missing, private to the user (0700 on
+/// unix) at every level it creates.
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// `OpenOptions` that create files readable only by the user (0600 on unix).
+fn private_file_options() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// Atomically replace `path` with `bytes` via a private temp sibling + rename.
+/// The temp file is removed if the write or rename fails.
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), SpoolError> {
+    use std::io::Write;
+
+    let tmp = temp_sibling(path);
+    let result = (|| -> std::io::Result<()> {
+        let mut file = private_file_options()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
     })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(SpoolError::Io)
 }
 
 fn now_ms() -> i64 {
@@ -769,70 +975,74 @@ fn trim_entries(
     entries
 }
 
+/// The parseable entries of a spool file, plus how many lines were skipped.
+struct SpoolRead {
+    entries: Vec<SpoolEntry>,
+    /// Non-empty lines that did not parse as a [`SpoolEntry`].
+    malformed: usize,
+}
+
 /// Read all parseable spool entries in order.
 ///
-/// A missing file is an empty spool. A torn trailing line (crash mid-write) is
-/// tolerated: only the *last* line is allowed to fail to parse, in which case it
-/// is skipped and the preceding good entries are returned. A malformed line that
-/// is *not* the last is a corruption we surface as an error (it would otherwise
-/// silently drop a buffered observation).
-fn read_spool(path: &Path) -> Result<Vec<SpoolEntry>, SpoolError> {
-    let contents = match std::fs::read_to_string(path) {
+/// A missing file is an empty spool. A line that does not parse (a torn write,
+/// truncation, invalid UTF-8, hand edits) is skipped and counted, wherever it
+/// is in the file, so one bad line never blocks the healthy entries around it.
+/// Only an I/O error reading the file is returned as an error.
+fn read_spool(path: &Path) -> Result<SpoolRead, SpoolError> {
+    let contents = match std::fs::read(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SpoolRead {
+                entries: Vec::new(),
+                malformed: 0,
+            })
+        }
         Err(e) => return Err(SpoolError::Io(e)),
     };
 
-    // Split on '\n'. Trailing newline yields a final empty segment we ignore.
-    let lines: Vec<&str> = contents.split('\n').collect();
     let mut entries = Vec::new();
-    let last_idx = lines.len().saturating_sub(1);
-
-    for (idx, raw) in lines.iter().enumerate() {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() {
+    let mut malformed = 0usize;
+    for raw in contents.split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_str::<SpoolEntry>(line) {
+        match serde_json::from_slice::<SpoolEntry>(line) {
             Ok(entry) => entries.push(entry),
-            Err(e) => {
-                // Tolerate a torn trailing line only.
-                if idx == last_idx {
-                    break;
-                }
-                return Err(SpoolError::Serde(e));
-            }
+            Err(_) => malformed += 1,
         }
     }
-    Ok(entries)
+    Ok(SpoolRead { entries, malformed })
 }
 
-/// Rewrite the spool file with exactly `entries`, atomically via temp + rename.
+/// Rewrite the spool file with exactly `entries`, atomically via a private temp
+/// file + rename (the temp file is removed on failure).
 ///
 /// Writing an empty remainder truncates the spool to empty (file removed if it
 /// exists, leaving a clean state).
 fn rewrite_spool(path: &Path, entries: &[SpoolEntry]) -> Result<(), SpoolError> {
-    use std::io::Write;
-
     if entries.is_empty() {
-        match std::fs::remove_file(path) {
+        return match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(SpoolError::Io(e)),
-        }
-    } else {
-        let tmp = temp_sibling(path);
-        {
-            let mut file = std::fs::File::create(&tmp)?;
-            for entry in entries {
-                let line = serde_json::to_string(entry)?;
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
-            }
-            file.flush()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        };
+    }
+    let mut buf = Vec::new();
+    for entry in entries {
+        serde_json::to_writer(&mut buf, entry)?;
+        buf.push(b'\n');
+    }
+    replace_file(path, &buf)
+}
+
+/// Key a flush uses to match a delivered entry in a fresh read of the spool:
+/// the observation id, or the entry's serialized form when it has none (a
+/// hand-written or legacy entry).
+fn entry_key(entry: &SpoolEntry) -> String {
+    match &entry.input.id {
+        Some(id) => format!("id:{id}"),
+        None => format!("entry:{}", serde_json::to_string(entry).unwrap_or_default()),
     }
 }
 

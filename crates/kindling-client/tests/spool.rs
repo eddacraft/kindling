@@ -1098,3 +1098,351 @@ async fn unbounded_default_keeps_all_on_flush() {
     assert_eq!(report.remaining, 3);
     assert_eq!(down.spool_status().await.unwrap().dropped_count, 0);
 }
+
+// --- File robustness (#346, slice 346a) -------------------------------------
+
+/// Contents of every observation the daemon behind `client` returns for `query`.
+async fn landed_contents(client: &Client, query: &str) -> Vec<String> {
+    let res = client
+        .retrieve(retrieve_opts(query))
+        .await
+        .expect("retrieve");
+    res.candidates
+        .iter()
+        .filter_map(|c| match &c.entity {
+            kindling_types::RetrievedEntity::Observation(o) => Some(o.content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Names of leftover temp files (`*.tmp-*`) in `dir`.
+fn temp_leftovers(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-"))
+        .collect()
+}
+
+/// A crash mid-append can leave a torn last line with no newline. The next
+/// append must start on its own line, so both the earlier healthy entry and the
+/// new one survive and replay.
+#[tokio::test]
+async fn torn_tail_then_append_keeps_both_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nope.sock");
+    let (_spool_dir, spool_path) = spool_tempdir();
+
+    write_spool(
+        &spool_path,
+        &[spool_entry("tornappend first", Some(now_ms()))],
+    );
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&spool_path)
+            .unwrap();
+        // Truncated JSON with no trailing newline: a crash mid-write.
+        write!(f, "{{\"input\":{{\"kind\":\"message\",\"content\":\"torn").unwrap();
+    }
+
+    let down = SpooledClient::new(down_client(socket, PROJECT), spool_path.clone());
+    let outcome = down
+        .append_observation(message_input("tornappend second"), None, None)
+        .await
+        .expect("append behind a torn tail");
+    assert!(matches!(outcome, AppendOutcome::Spooled));
+    drop(down);
+
+    let passive = SpooledClient::spool_status_from_path(&spool_path).expect("passive status");
+    assert_eq!(
+        passive.pending_count, 2,
+        "torn fragment must not swallow the new entry"
+    );
+
+    let daemon = TestDaemon::start().await;
+    let spooled = SpooledClient::new(daemon.client(PROJECT), spool_path.clone());
+    let report = spooled.flush().await.expect("flush");
+    assert_eq!(report.replayed, 2);
+    assert_eq!(report.remaining, 0);
+
+    let landed = landed_contents(spooled.client(), "tornappend").await;
+    assert!(
+        landed.contains(&"tornappend first".to_string()),
+        "{landed:?}"
+    );
+    assert!(
+        landed.contains(&"tornappend second".to_string()),
+        "{landed:?}"
+    );
+}
+
+/// A malformed line in the middle of the spool must not wedge it: counting,
+/// status, append and flush all succeed, and the healthy entries replay.
+#[tokio::test]
+async fn malformed_middle_line_does_not_wedge_the_spool() {
+    let (_spool_dir, spool_path) = spool_tempdir();
+    let good =
+        |content: &str| serde_json::to_string(&spool_entry(content, Some(now_ms()))).unwrap();
+    std::fs::write(
+        &spool_path,
+        format!(
+            "{}\nthis line is not json\n{}\n",
+            good("wedge first"),
+            good("wedge second")
+        ),
+    )
+    .unwrap();
+
+    // Outage path first: counting, status and spooling must all work.
+    let dir = tempfile::tempdir().unwrap();
+    let down = SpooledClient::new(
+        down_client(dir.path().join("nope.sock"), PROJECT),
+        spool_path.clone(),
+    );
+    assert_eq!(down.pending_count().expect("pending_count"), 2);
+    down.spool_status().await.expect("status while down");
+    let outcome = down
+        .append_observation(message_input("wedge third"), None, None)
+        .await
+        .expect("append while down");
+    assert!(matches!(outcome, AppendOutcome::Spooled));
+    let report = down.flush().await.expect("flush while down");
+    assert_eq!(report.replayed, 0);
+    assert_eq!(report.remaining, 3);
+    drop(down);
+
+    let passive = SpooledClient::spool_status_from_path(&spool_path).expect("passive status");
+    assert_eq!(passive.pending_count, 3);
+
+    // Daemon back: the next append drains the healthy backlog first.
+    let daemon = TestDaemon::start().await;
+    let spooled = SpooledClient::new(daemon.client(PROJECT), spool_path.clone());
+    assert_eq!(spooled.pending_count().expect("pending_count"), 3);
+    let outcome = spooled
+        .append_observation(message_input("wedge fourth"), None, None)
+        .await
+        .expect("append with daemon up");
+    assert!(matches!(outcome, AppendOutcome::Delivered(_)));
+    assert_eq!(spooled.pending_count().unwrap(), 0);
+    spooled.spool_status().await.expect("status after drain");
+
+    let landed = landed_contents(spooled.client(), "wedge").await;
+    for content in ["wedge first", "wedge second", "wedge third", "wedge fourth"] {
+        assert!(
+            landed.contains(&content.to_string()),
+            "{content}: {landed:?}"
+        );
+    }
+}
+
+/// The spool's parent directory is created on first spool, private to the
+/// user (0700), and every spool file is created 0600.
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_parent_dir_is_created_with_private_modes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nope.sock");
+    let outer = dir.path().join("state");
+    let spool_dir = outer.join("kindling");
+    let spool_path = spool_dir.join("spool.ndjson");
+
+    let down = SpooledClient::new(down_client(socket, PROJECT), spool_path.clone());
+    for c in ["perm one", "perm two"] {
+        let outcome = down
+            .append_observation(message_input(c), None, None)
+            .await
+            .expect("append creates the missing directory");
+        assert!(matches!(outcome, AppendOutcome::Spooled));
+    }
+    // A flush while down rewrites the spool through a temp file.
+    down.flush().await.expect("flush while down");
+
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&outer), 0o700, "created parent dirs are 0700");
+    assert_eq!(mode(&spool_dir), 0o700, "spool dir is 0700");
+    assert_eq!(mode(&spool_path), 0o600, "spool file is 0600");
+    assert_eq!(
+        mode(&spool_dir.join("spool.ndjson.status.json")),
+        0o600,
+        "sidecar is 0600"
+    );
+    assert!(temp_leftovers(&spool_dir).is_empty());
+}
+
+/// A failed sidecar persist must not leave its temp file behind.
+#[tokio::test]
+async fn failed_sidecar_persist_removes_its_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nope.sock");
+    let spool_dir = tempfile::tempdir().unwrap();
+    let spool_path = spool_dir.path().join("spool.ndjson");
+    // A directory where the sidecar should be makes the rename fail.
+    std::fs::create_dir(spool_dir.path().join("spool.ndjson.status.json")).unwrap();
+
+    let spooled = SpooledClient::new(down_client(socket, PROJECT), spool_path.clone());
+    spooled
+        .append_observation(message_input("tmp cleanup"), None, None)
+        .await
+        .expect("spool must succeed");
+    assert_eq!(
+        temp_leftovers(spool_dir.path()),
+        Vec::<String>::new(),
+        "temp sidecar left behind"
+    );
+}
+
+/// An entry another writer appends while a flush is replaying must survive the
+/// flush's commit: only the delivered ids are removed.
+#[cfg(unix)]
+#[tokio::test]
+async fn entry_appended_during_flush_survives_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("slow.sock");
+    let (_spool_dir, spool_path) = spool_tempdir();
+
+    write_spool(&spool_path, &[spool_entry("partial first", Some(now_ms()))]);
+
+    let schema_version = support::schema_version_u32();
+    let (received_rx, release_tx) = spawn_gated_daemon(socket.clone(), schema_version);
+
+    let flusher = SpooledClient::new(
+        Client::with_config(ClientConfig {
+            socket_path: socket,
+            port_path: PathBuf::from("unused.port"),
+            project_root: PROJECT.to_string(),
+            expected_schema_version: schema_version,
+            connect_timeout: std::time::Duration::from_millis(500),
+            poll_interval: std::time::Duration::from_millis(10),
+            spawn: Spawner::custom(|| panic!("spawner must not be called")),
+            transport: Transport::Uds,
+            spawn_log_path: None,
+        }),
+        spool_path.clone(),
+    );
+    let flush = tokio::spawn(async move { flusher.flush().await });
+
+    // Wait until the replay request is in flight, then append from a second
+    // writer on the same spool path.
+    tokio::task::spawn_blocking(move || received_rx.recv().expect("replay reached the daemon"))
+        .await
+        .unwrap();
+    let other = SpooledClient::new(
+        down_client(dir.path().join("nope.sock"), PROJECT),
+        spool_path.clone(),
+    );
+    let mut late = message_input("late arrival");
+    late.id = Some("id-late-arrival".to_string());
+    let outcome = other
+        .append_observation(late, None, None)
+        .await
+        .expect("second writer spools");
+    assert!(matches!(outcome, AppendOutcome::Spooled));
+
+    release_tx.send(()).unwrap();
+    let report = flush.await.unwrap().expect("flush");
+    assert_eq!(report.replayed, 1);
+    assert_eq!(
+        spool_ids(&spool_path),
+        vec!["id-late-arrival".to_string()],
+        "the entry appended during the flush must survive"
+    );
+}
+
+/// Serve `/v1/health`, and hold the first `POST /v1/observations` until the
+/// test releases it. Sends on the returned receiver when that post arrives.
+#[cfg(unix)]
+fn spawn_gated_daemon(
+    socket_path: PathBuf,
+    schema_version: u32,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (received_tx, received_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket_path).expect("bind gated daemon");
+        let _ = ready_tx.send(());
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let req = read_http_request(&mut stream);
+            let first_line = req.lines().next().unwrap_or("");
+            if first_line.starts_with("GET /v1/health") {
+                let body = format!(
+                    r#"{{"version":"test","schemaVersion":{schema_version},"supportedKinds":[],"storagePath":"/tmp","kindRegistry":[],"projects":[]}}"#
+                );
+                write_http(&mut stream, "200 OK", &body);
+            } else if first_line.starts_with("POST /v1/observations") {
+                let _ = received_tx.send(());
+                let _ = release_rx.recv();
+                let body = r#"{"id":"id-partial-first","kind":"message","content":"partial first","provenance":{},"ts":1,"scopeIds":{},"redacted":false,"deduplicated":false,"redaction":{"count":0,"classes":[]}}"#;
+                write_http(&mut stream, "201 Created", body);
+            }
+        }
+    });
+    ready_rx.recv().expect("gated daemon started");
+    (received_rx, release_tx)
+}
+
+/// Two clients on one spool path must not overwrite each other's counters:
+/// each persist merges this process's delta into the sidecar on disk.
+#[tokio::test]
+async fn sidecar_counters_merge_across_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_spool_dir, spool_path) = spool_tempdir();
+    write_spool(&spool_path, &[spool_entry("merge probe", Some(now_ms()))]);
+
+    let first = SpooledClient::new(
+        down_client(dir.path().join("a.sock"), PROJECT),
+        spool_path.clone(),
+    );
+    let second = SpooledClient::new(
+        down_client(dir.path().join("b.sock"), PROJECT),
+        spool_path.clone(),
+    );
+
+    first.flush().await.expect("first flush while down");
+    second.flush().await.expect("second flush while down");
+    first.flush().await.expect("third flush while down");
+
+    let passive = SpooledClient::spool_status_from_path(&spool_path).expect("passive status");
+    assert_eq!(
+        passive.replay_attempts, 3,
+        "both clients' attempts are kept"
+    );
+    assert_eq!(
+        second.spool_status().await.unwrap().replay_attempts,
+        3,
+        "live status reflects the merged sidecar"
+    );
+}
+
+/// The age-retention check time is kept in the sidecar, so a fresh process
+/// does not re-read the spool on its first outage append.
+#[tokio::test]
+async fn retention_check_time_is_persisted_in_the_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_spool_dir, spool_path) = spool_tempdir();
+    let down = SpooledClient::with_config(
+        down_client(dir.path().join("nope.sock"), PROJECT),
+        SpoolConfig::new(spool_path.clone()).with_max_age_ms(DAY_MS),
+    );
+    for c in ["age one", "age two"] {
+        down.append_observation(message_input(c), None, None)
+            .await
+            .unwrap();
+    }
+    let sidecar = std::fs::read_to_string(_spool_dir.path().join("spool.ndjson.status.json"))
+        .expect("sidecar written");
+    let v: Value = serde_json::from_str(&sidecar).unwrap();
+    assert!(
+        v["lastRetentionCheckMs"].as_i64().is_some(),
+        "sidecar must carry lastRetentionCheckMs: {sidecar}"
+    );
+}
