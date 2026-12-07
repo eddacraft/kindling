@@ -84,6 +84,7 @@ mod config;
 mod context;
 mod error;
 mod generic_event;
+mod instance;
 mod project;
 #[cfg(feature = "spool")]
 pub mod spool;
@@ -103,9 +104,11 @@ pub use error::ClientError;
 pub use generic_event::{
     AppendEventError, ForgetEventError, GenericEventOptions, LookupEventError,
 };
+pub use instance::{DaemonInstance, DaemonObservation};
 #[cfg(feature = "spool")]
 pub use spool::{SpoolConfig, SpoolError, SpoolStatus, SpooledClient};
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hyper::StatusCode;
@@ -124,6 +127,7 @@ pub use kindling_types::{
     Observation, ObservationInput, ObservationKind, Pin, PinResult, PinTargetType,
     ProviderSearchOptions, ProviderSearchResult, RedactionEvidence, RejectReason, RetrieveOptions,
     RetrieveProvenance, RetrieveResult, RetrievedEntity, ScopeIds, Summary, Timestamp,
+    DAEMON_INSTANCE_HEADER,
 };
 
 use body::{
@@ -236,11 +240,13 @@ struct ContextBody {
 ///
 /// Cheap to clone-by-config; construct once and share a reference. Each call
 /// opens a fresh connection (no pooling), so the client itself holds no live
-/// socket and is `Send + Sync`.
+/// socket and is `Send + Sync`. Clones share one record of which daemon
+/// instance answered last (see [`daemon_observation`](Self::daemon_observation)).
 #[derive(Debug, Clone)]
 pub struct Client {
     config: ClientConfig,
     request_timeout: Duration,
+    tracker: Arc<instance::DaemonTracker>,
 }
 
 impl Client {
@@ -258,6 +264,7 @@ impl Client {
         Self {
             config,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            tracker: Arc::default(),
         }
     }
 
@@ -296,21 +303,36 @@ impl Client {
         &self.config
     }
 
+    /// Which daemon instance answered the latest response this client, or any
+    /// clone of it, received (KINTEG-016).
+    ///
+    /// Every response's `X-Kindling-Instance` header is recorded when its head
+    /// arrives, even if the body then fails. The generation rises whenever the
+    /// instance differs from the previous response's, and whenever a response
+    /// names no valid instance, so an unchanged generation means the same
+    /// known daemon answered. A request that got no response records nothing.
+    /// Identity is not proof of settings or capabilities.
+    pub fn daemon_observation(&self) -> DaemonObservation {
+        self.tracker.current()
+    }
+
     /// `GET /v1/health` — version, schema version, and touched project ids.
     ///
     /// Verifies the daemon's `schemaVersion` matches
     /// [`ClientConfig::expected_schema_version`]; returns
     /// [`ClientError::SchemaMismatch`] if not (fail loud).
     pub async fn health(&self) -> Result<Health, ClientError> {
-        let body: HealthBody = self
-            .call(
-                "GET",
-                "/v1/health",
-                /* project */ false,
-                None::<&()>,
-                &[StatusCode::OK],
-            )
+        Ok(self.health_observed().await?.0)
+    }
+
+    /// [`health`](Self::health) with the observation recorded from that same
+    /// response.
+    pub(crate) async fn health_observed(&self) -> Result<(Health, DaemonObservation), ClientError> {
+        let raw = self
+            .send("GET", "/v1/health", /* project */ false, None::<&()>)
             .await?;
+        ensure_status(&raw, &[StatusCode::OK])?;
+        let body: HealthBody = decode(&raw)?;
 
         let expected = self.config.expected_schema_version;
         if !is_supported_wire_version(body.schema_version, expected) {
@@ -319,7 +341,7 @@ impl Client {
                 actual: body.schema_version,
             });
         }
-        Ok(Health {
+        let health = Health {
             version: body.version,
             schema_version: body.schema_version,
             schema_revision: body.schema_revision,
@@ -328,7 +350,8 @@ impl Client {
             kind_registry: body.kind_registry,
             features: body.features,
             projects: body.projects,
-        })
+        };
+        Ok((health, raw.observation))
     }
 
     /// `POST /v1/capsules` — open a capsule.
@@ -597,8 +620,7 @@ impl Client {
     {
         let raw = self.send(method, path, project, body).await?;
         ensure_status(&raw, expected)?;
-        serde_json::from_slice(&raw.body)
-            .map_err(|e| ClientError::Decode(format!("{e}: body was {:?}", raw.body)))
+        decode(&raw)
     }
 
     /// Send a request that returns no body on success.
@@ -637,6 +659,7 @@ impl Client {
         };
         transport::request(
             &self.config,
+            &self.tracker,
             self.request_timeout,
             transport::OutgoingRequest {
                 method,
@@ -647,6 +670,12 @@ impl Client {
         )
         .await
     }
+}
+
+/// Decode a JSON response body into `T`.
+fn decode<T: DeserializeOwned>(raw: &transport::RawResponse) -> Result<T, ClientError> {
+    serde_json::from_slice(&raw.body)
+        .map_err(|e| ClientError::Decode(format!("{e}: body was {:?}", raw.body)))
 }
 
 /// Percent-encode a URI component, escaping everything outside the RFC 3986

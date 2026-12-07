@@ -22,6 +22,7 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -39,11 +40,14 @@ use tokio::net::UnixStream;
 
 use crate::config::{append_spawn_log, ClientConfig, Spawner, Transport};
 use crate::error::ClientError;
+use crate::instance::{DaemonObservation, DaemonTracker};
 
-/// A decoded HTTP response: status plus raw body bytes.
+/// A decoded HTTP response: status, raw body bytes, and the daemon instance
+/// recorded from its head (KINTEG-016).
 pub(crate) struct RawResponse {
     pub status: StatusCode,
     pub body: Bytes,
+    pub observation: DaemonObservation,
 }
 
 /// One request to send: verb, URI, optional project header, and a
@@ -58,13 +62,14 @@ pub(crate) struct OutgoingRequest<'a> {
 
 /// Connect to the daemon (spawning + polling per `cfg` if necessary) over the
 /// configured transport, then send one request and collect the response within
-/// `request_timeout`.
+/// `request_timeout`. The response head is recorded in `tracker`.
 pub(crate) async fn request(
     cfg: &ClientConfig,
+    tracker: &DaemonTracker,
     request_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, ClientError> {
-    request_inner(cfg, Some(request_timeout), req, None).await
+    request_inner(cfg, tracker, Some(request_timeout), req, None).await
 }
 
 /// Outcome of a keyed transport failure. The send boundary is the first byte
@@ -79,6 +84,8 @@ struct AttemptProgress {
     deadline: Option<tokio::time::Instant>,
     sent: AtomicBool,
     status: AtomicU16,
+    /// Recorded with `status`, so the status-only fallback carries it.
+    observation: Mutex<Option<DaemonObservation>>,
 }
 
 impl AttemptProgress {
@@ -93,6 +100,7 @@ impl AttemptProgress {
 /// different results.
 pub(crate) async fn request_attempt(
     cfg: &ClientConfig,
+    tracker: &DaemonTracker,
     attempt_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, AttemptFailure> {
@@ -100,7 +108,7 @@ pub(crate) async fn request_attempt(
         deadline: tokio::time::Instant::now().checked_add(attempt_timeout),
         ..Default::default()
     };
-    let request = request_inner(cfg, None, req, Some(&progress));
+    let request = request_inner(cfg, tracker, None, req, Some(&progress));
     let response = match progress.deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, request).await,
         None => Ok(request.await),
@@ -118,9 +126,16 @@ pub(crate) async fn request_attempt(
     // or incomplete. In particular, proxies may send a bare 413.
     if let Ok(status) = StatusCode::from_u16(progress.status.load(Ordering::Relaxed)) {
         if status.is_client_error() || status == StatusCode::INSUFFICIENT_STORAGE {
+            let observation = progress
+                .observation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(|| tracker.current());
             return Ok(RawResponse {
                 status,
                 body: Bytes::new(),
+                observation,
             });
         }
     }
@@ -132,6 +147,7 @@ pub(crate) async fn request_attempt(
 
 async fn request_inner(
     cfg: &ClientConfig,
+    tracker: &DaemonTracker,
     request_timeout: Option<Duration>,
     req: OutgoingRequest<'_>,
     progress: Option<&AttemptProgress>,
@@ -153,7 +169,7 @@ async fn request_inner(
             )
             .await?;
             // UDS authenticates by filesystem permissions; no bearer token.
-            send_http(stream, req, None, request_timeout, progress).await
+            send_http(stream, req, None, tracker, request_timeout, progress).await
         }
         Transport::Tcp => {
             let stream = ensure_connected_tcp(
@@ -175,7 +191,15 @@ async fn request_inner(
                 .await
                 .ok()
                 .map(|s| s.trim().to_string());
-            send_http(stream, req, token.as_deref(), request_timeout, progress).await
+            send_http(
+                stream,
+                req,
+                token.as_deref(),
+                tracker,
+                request_timeout,
+                progress,
+            )
+            .await
         }
     }
 }
@@ -216,6 +240,7 @@ async fn send_http<S>(
     stream: S,
     req: OutgoingRequest<'_>,
     auth_token: Option<&str>,
+    tracker: &DaemonTracker,
     request_timeout: Option<Duration>,
     progress: Option<&AttemptProgress>,
 ) -> Result<RawResponse, ClientError>
@@ -223,7 +248,7 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin,
 {
     let (method, path) = (req.method, req.path);
-    let exchange = exchange(stream, req, auth_token, progress);
+    let exchange = exchange(stream, req, auth_token, tracker, progress);
     match request_timeout {
         Some(timeout) => tokio::time::timeout(timeout, exchange)
             .await
@@ -241,6 +266,7 @@ async fn exchange<S>(
     stream: S,
     req: OutgoingRequest<'_>,
     auth_token: Option<&str>,
+    tracker: &DaemonTracker,
     progress: Option<&AttemptProgress>,
 ) -> Result<RawResponse, ClientError>
 where
@@ -281,7 +307,14 @@ where
             .await
             .map_err(|e| ClientError::Http(format!("send_request: {e}")))?;
         let status = resp.status();
+        // Record the instance when the head arrives, so a body that never
+        // completes still counts as an answer from that daemon.
+        let observation = tracker.record(resp.headers());
         if let Some(progress) = progress {
+            *progress
+                .observation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(observation.clone());
             progress.status.store(status.as_u16(), Ordering::Relaxed);
         }
         let body = resp
@@ -290,7 +323,11 @@ where
             .await
             .map_err(|e| ClientError::Http(format!("reading body: {e}")))?
             .to_bytes();
-        Ok(RawResponse { status, body })
+        Ok(RawResponse {
+            status,
+            body,
+            observation,
+        })
     };
     tokio::pin!(response);
     // Drive both futures in this task. Cancellation then drops the connection
