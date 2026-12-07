@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kindling_runtime::{
@@ -100,7 +100,35 @@ fn supported(support: GenericEventSupport) -> (kindling_runtime::GenericEventLim
 
 struct FakeDaemon {
     socket: PathBuf,
+    home: PathBuf,
+    health: Arc<Mutex<String>>,
     generic_requests: Arc<AtomicUsize>,
+    health_requests: Arc<AtomicUsize>,
+}
+
+fn fake_health(home: &Path, features: &serde_json::Value) -> String {
+    json!({
+        "version": "0.4.1",
+        "schemaVersion": kindling_store::wire_version(),
+        "supportedKinds": [],
+        "storagePath": home.display().to_string(),
+        "kindRegistry": [],
+        "features": features,
+    })
+    .to_string()
+}
+
+fn generic_feature(max_payload_bytes: u64) -> serde_json::Value {
+    json!([{
+        "name": "generic-event",
+        "version": 1,
+        "limits": {
+            "maxPayloadBytes": max_payload_bytes,
+            "maxKeyBytes": 8,
+            "maxSchemaNameBytes": 16,
+            "secretDetectorVersion": 1
+        }
+    }])
 }
 
 impl FakeDaemon {
@@ -108,32 +136,44 @@ impl FakeDaemon {
         let socket = home.join("kindling.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let generic_requests = Arc::new(AtomicUsize::new(0));
-        let health = json!({
-            "version": "0.4.1",
-            "schemaVersion": kindling_store::wire_version(),
-            "supportedKinds": [],
-            "storagePath": home.display().to_string(),
-            "kindRegistry": [],
-            "features": features,
-        })
-        .to_string();
-        let counter = Arc::clone(&generic_requests);
+        let health_requests = Arc::new(AtomicUsize::new(0));
+        let health = Arc::new(Mutex::new(fake_health(home, &features)));
+        let (shared, generic, healths) = (
+            Arc::clone(&health),
+            Arc::clone(&generic_requests),
+            Arc::clone(&health_requests),
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let health = health.clone();
-                let counter = Arc::clone(&counter);
-                std::thread::spawn(move || serve_fake(stream, &health, &counter));
+                let (shared, generic, healths) = (
+                    Arc::clone(&shared),
+                    Arc::clone(&generic),
+                    Arc::clone(&healths),
+                );
+                std::thread::spawn(move || serve_fake(stream, &shared, &generic, &healths));
             }
         });
         Self {
             socket,
+            home: home.to_path_buf(),
+            health,
             generic_requests,
+            health_requests,
         }
+    }
+
+    /// Advertise different features from now on, as a replacement daemon would.
+    fn advertise(&self, features: serde_json::Value) {
+        *self.health.lock().unwrap() = fake_health(&self.home, &features);
     }
 
     fn generic_requests(&self) -> usize {
         self.generic_requests.load(Ordering::SeqCst)
+    }
+
+    fn health_requests(&self) -> usize {
+        self.health_requests.load(Ordering::SeqCst)
     }
 }
 
@@ -143,7 +183,12 @@ impl Drop for FakeDaemon {
     }
 }
 
-fn serve_fake(stream: UnixStream, health: &str, generic_requests: &AtomicUsize) {
+fn serve_fake(
+    stream: UnixStream,
+    health: &Mutex<String>,
+    generic_requests: &AtomicUsize,
+    health_requests: &AtomicUsize,
+) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     loop {
@@ -172,6 +217,8 @@ fn serve_fake(stream: UnixStream, health: &str, generic_requests: &AtomicUsize) 
         }
         let path = request_line.split_whitespace().nth(1).unwrap_or("");
         let response = if path == "/v1/health" {
+            health_requests.fetch_add(1, Ordering::SeqCst);
+            let health = health.lock().unwrap().clone();
             format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{health}",
                 health.len()
@@ -190,6 +237,60 @@ fn serve_fake(stream: UnixStream, health: &str, generic_requests: &AtomicUsize) 
 
 // ---------------------------------------------------------------------------
 // Feature check and settings
+
+/// Cached limits must not stop discovery: before rejecting a write only
+/// because of a cached limit, the runtime asks the daemon again. A daemon that
+/// now allows the write receives it; one that still forbids it does not. A
+/// write within the cached limits costs no extra health call.
+#[tokio::test]
+async fn a_cached_limit_is_rechecked_before_it_rejects_a_write() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::start(home.path(), generic_feature(4));
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::AttachOnly))
+        .await
+        .unwrap();
+
+    // Within the limits: sent, and the limits are cached.
+    let _ = runtime
+        .append_generic_event(&event("k1", b"1234"), &opts())
+        .await;
+    assert_eq!(fake.generic_requests(), 1);
+    let healths = fake.health_requests();
+    let _ = runtime
+        .append_generic_event(&event("k2", b"1234"), &opts())
+        .await;
+    assert_eq!(fake.generic_requests(), 2);
+    assert_eq!(
+        fake.health_requests(),
+        healths,
+        "no health call in steady state"
+    );
+
+    // Still over the limit after a fresh check: rejected, nothing sent.
+    let too_large = runtime
+        .append_generic_event(&event("k3", b"12345"), &opts())
+        .await;
+    assert!(
+        matches!(
+            too_large,
+            Err(AppendEventError::RejectedPayload(RejectReason::TooLarge {
+                limit: 4,
+                actual: 5
+            }))
+        ),
+        "{too_large:?}"
+    );
+    assert_eq!(fake.generic_requests(), 2);
+    assert_eq!(fake.health_requests(), healths + 1, "rechecked once");
+
+    // The daemon now allows larger payloads: the write is sent.
+    fake.advertise(generic_feature(64));
+    let _ = runtime
+        .append_generic_event(&event("k4", b"12345"), &opts())
+        .await;
+    assert_eq!(fake.generic_requests(), 3, "a raised limit is discovered");
+    runtime.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn its_own_daemon_applies_the_runtime_settings() {

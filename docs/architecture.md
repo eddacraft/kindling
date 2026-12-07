@@ -235,7 +235,7 @@ server's non-default `test-advertise` feature. See the
 - `SpawnStrategy`: `Embedded` (in-process `kindling-server`, default), `External` (exec `kindling` on `PATH`), `AttachOnly`.
 - Expose `SpooledClient` as the primary write API and re-export `kindling_types` as `kindling_runtime::types`.
 - Keyed generic events: `append_generic_event`, `lookup_generic_event` and `forget_generic_event` with a feature check before the first write, local limit checks, and no spool; `generic_event_support()` with `settings_applied`; `project_id()`. `GenericEventSettings` reach only the embedded daemon the runtime starts, through `serve_with_options`.
-- Bounded shutdown: stop the spawner, request the embedded daemon's drained shutdown, wait up to `shutdown_timeout` (10 s), else abort and return `ShutdownTimedOut`.
+- Bounded shutdown: stop the embedded spawner (an External-started daemon is a separate process and is not stopped), request the embedded daemon's drained shutdown, wait up to `shutdown_timeout` (10 s), else abort and return `ShutdownTimedOut`.
 
 **Dependencies:** `kindling-types`; optionally `kindling-client`, `kindling-server`.
 

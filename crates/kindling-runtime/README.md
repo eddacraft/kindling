@@ -134,8 +134,11 @@ async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
 - **Feature check.** Before its first write the runtime asks the daemon
   whether it supports `generic-event@1`. A daemon that does not (0.4.x)
   answers `Unsupported` and receives nothing. An event over the advertised
-  limits is rejected without being sent. The limits are kept for the
-  runtime's life; a replacement daemon is not detected yet.
+  limits is rejected without being sent. The runtime keeps the limits from a
+  supported answer and checks writes against them with no extra call; before
+  it rejects a write because of a kept limit, it asks the daemon again, so a
+  daemon that now allows the write receives it. Detecting a replacement
+  daemon that would refuse a write it had allowed is not done yet.
 - **No spool.** These methods never use the spool: a failure is returned, never
   buffered.
 - **Settings.** `RuntimeConfig::generic_events` (`GenericEventSettings`) sets

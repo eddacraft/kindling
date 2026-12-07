@@ -521,11 +521,12 @@ impl Runtime {
     /// this runtime's [`GenericEventSettings`] hold for it.
     pub async fn generic_event_support(&self) -> Result<GenericEventSupport, RuntimeError> {
         let Some(limits) = self.client.generic_event_support().await? else {
+            self.cache_limits(None);
             return Ok(GenericEventSupport::Unsupported {
                 detail: "the daemon does not advertise generic-event@1".into(),
             });
         };
-        self.cache_limits(&limits);
+        self.cache_limits(Some(&limits));
         let settings_applied = self.own_daemon_is_running()
             || (limits.project_quota_bytes == self.generic_events.project_quota_bytes
                 && self.generic_events.low_disk_floor_bytes.is_none());
@@ -537,30 +538,37 @@ impl Runtime {
 
     /// Append a keyed generic event. Same contract as
     /// [`Client::append_generic_event`], after a feature check: the first
-    /// write checks that the daemon supports the feature and rejects an
-    /// event over its advertised limits without sending it. Never spools.
+    /// write checks that the daemon supports the feature, and an event over
+    /// its advertised limits is rejected without being sent. A limit cached
+    /// from an earlier answer never rejects on its own: the runtime asks the
+    /// daemon again first. Never spools.
     #[allow(clippy::result_large_err)] // Same error type as the client method.
     pub async fn append_generic_event(
         &self,
         event: &GenericEvent,
         opts: &GenericEventOptions,
     ) -> Result<GenericEventReceipt, AppendEventError> {
-        let limits = self.write_limits().await.map_err(|refusal| match refusal {
-            WriteRefusal::Unsupported(detail) => AppendEventError::Unsupported { detail },
-            WriteRefusal::Unavailable(message) => AppendEventError::Unavailable { message },
-        })?;
-        // Same order as the daemon: the envelope, then the payload size.
-        if let Some((field, message)) = over_key_limits(&limits, &event.schema_name, &event.key) {
-            return Err(AppendEventError::RejectedPayload(
-                RejectReason::InvalidEnvelope { field, message },
-            ));
-        }
-        let actual = event.payload.len() as u64;
-        if actual > limits.max_payload_bytes {
-            return Err(AppendEventError::RejectedPayload(RejectReason::TooLarge {
-                limit: limits.max_payload_bytes,
-                actual,
-            }));
+        let refused = self
+            .check_limits(|limits| {
+                // Same order as the daemon: the envelope, then the payload size.
+                if let Some((field, message)) =
+                    over_key_limits(limits, &event.schema_name, &event.key)
+                {
+                    return Some(RejectReason::InvalidEnvelope { field, message });
+                }
+                let actual = event.payload.len() as u64;
+                (actual > limits.max_payload_bytes).then_some(RejectReason::TooLarge {
+                    limit: limits.max_payload_bytes,
+                    actual,
+                })
+            })
+            .await
+            .map_err(|refusal| match refusal {
+                WriteRefusal::Unsupported(detail) => AppendEventError::Unsupported { detail },
+                WriteRefusal::Unavailable(message) => AppendEventError::Unavailable { message },
+            })?;
+        if let Some(reason) = refused {
+            return Err(AppendEventError::RejectedPayload(reason));
         }
         self.client.append_generic_event(event, opts).await
     }
@@ -588,11 +596,14 @@ impl Runtime {
         key: &str,
         opts: &GenericEventOptions,
     ) -> Result<GenericEventForget, ForgetEventError> {
-        let limits = self.write_limits().await.map_err(|refusal| match refusal {
-            WriteRefusal::Unsupported(detail) => ForgetEventError::Unsupported { detail },
-            WriteRefusal::Unavailable(message) => ForgetEventError::Unavailable { message },
-        })?;
-        if let Some((_, message)) = over_key_limits(&limits, schema_name, key) {
+        let refused = self
+            .check_limits(|limits| over_key_limits(limits, schema_name, key))
+            .await
+            .map_err(|refusal| match refusal {
+                WriteRefusal::Unsupported(detail) => ForgetEventError::Unsupported { detail },
+                WriteRefusal::Unavailable(message) => ForgetEventError::Unavailable { message },
+            })?;
+        if let Some((_, message)) = refused {
             return Err(ForgetEventError::InvalidRequest {
                 code: "invalid_envelope".into(),
                 message,
@@ -603,20 +614,39 @@ impl Runtime {
             .await
     }
 
-    /// The limits a write is checked against: cached from the last
-    /// supported answer, or fetched now.
-    async fn write_limits(&self) -> Result<GenericEventLimits, WriteRefusal> {
-        if let Some(limits) = self.cached_limits() {
-            return Ok(limits);
+    /// Check a write against the daemon's limits; `refuse` returns why the
+    /// limits forbid it. Cached limits from the last supported answer are
+    /// used when they allow the write, so steady state costs no health call.
+    /// A cached limit never rejects a write on its own: the runtime asks the
+    /// daemon again first and rejects only if its current limits still
+    /// forbid the write, so a replacement daemon with wider limits is found.
+    async fn check_limits<R>(
+        &self,
+        refuse: impl Fn(&GenericEventLimits) -> Option<R>,
+    ) -> Result<Option<R>, WriteRefusal> {
+        if let Some(cached) = self.cached_limits() {
+            if refuse(&cached).is_none() {
+                return Ok(None);
+            }
         }
+        let current = self.fetch_limits().await?;
+        Ok(refuse(&current))
+    }
+
+    /// Ask the daemon for its limits now. A supported answer is cached; an
+    /// unsupported one clears the cache.
+    async fn fetch_limits(&self) -> Result<GenericEventLimits, WriteRefusal> {
         match self.client.generic_event_support().await {
             Ok(Some(limits)) => {
-                self.cache_limits(&limits);
+                self.cache_limits(Some(&limits));
                 Ok(limits)
             }
-            Ok(None) => Err(WriteRefusal::Unsupported(
-                "the daemon does not advertise generic-event@1".into(),
-            )),
+            Ok(None) => {
+                self.cache_limits(None);
+                Err(WriteRefusal::Unsupported(
+                    "the daemon does not advertise generic-event@1".into(),
+                ))
+            }
             Err(err) => Err(WriteRefusal::Unavailable(err.to_string())),
         }
     }
@@ -628,9 +658,9 @@ impl Runtime {
             .and_then(|guard| guard.clone())
     }
 
-    fn cache_limits(&self, limits: &GenericEventLimits) {
+    fn cache_limits(&self, limits: Option<&GenericEventLimits>) {
         if let Ok(mut guard) = self.generic_event_limits.lock() {
-            *guard = Some(limits.clone());
+            *guard = limits.cloned();
         }
     }
 
@@ -673,12 +703,14 @@ impl Runtime {
     /// Stop the runtime and the embedded daemon, if this runtime started one.
     /// Attached daemons (started elsewhere) are left running.
     ///
-    /// First the runtime stops its spawner, so a clone of
-    /// [`client`](Self::client) cannot start a daemon nobody owns. Then it
-    /// asks the daemon to stop and waits, up to
-    /// [`RuntimeConfig::shutdown_timeout`], for it to finish in-flight
-    /// requests and keyed database work and release its socket and lock. If
-    /// the bound expires, the daemon task is aborted and
+    /// With [`SpawnStrategy::Embedded`], the runtime first stops its embedded
+    /// spawner, so a clone of [`client`](Self::client) cannot start a daemon
+    /// nobody owns. A daemon started by [`SpawnStrategy::External`] is a
+    /// separate process: it is not stopped here, and a clone of the client
+    /// can still start one. Then the runtime asks its embedded daemon to stop
+    /// and waits, up to [`RuntimeConfig::shutdown_timeout`], for it to finish
+    /// in-flight requests and keyed database work and release its socket and
+    /// lock. If the bound expires, the daemon task is aborted and
     /// [`RuntimeError::ShutdownTimedOut`] is returned: keyed work may still be
     /// running.
     pub async fn shutdown(self) -> Result<(), RuntimeError> {

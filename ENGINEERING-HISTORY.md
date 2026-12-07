@@ -25,9 +25,12 @@ at each release; older distribution approaches may now be superseded.
   floor was requested. It is never derived from the spawn flag, because an
   embedded daemon can lose the lock race or idle out and be replaced
   (`ServeHandle::is_ready` was added for this). Writes check support first and
-  cache the limits from a supported answer (an unsupported one is not cached),
-  then reject over-limit schema names, keys and payloads locally, in the
-  daemon's order and with its error shapes. `Runtime::shutdown` closes the
+  cache the limits from a supported answer (an unsupported answer clears the
+  cache), then check schema names, keys and payloads locally, in the daemon's
+  order and with its error shapes. A cached limit never rejects on its own:
+  a write it would refuse triggers one fresh support check, and only the
+  current limits reject it (KINTEG-016 constraint from #451 review: cached
+  capabilities must not prevent discovery). Steady state adds no health call. `Runtime::shutdown` closes the
   embedded slot first, so a cloned client's spawner refuses, then requests
   shutdown and waits up to the configured bound; on expiry it aborts and joins
   the task and returns `ShutdownTimedOut`. `SpawnStrategy::External` keeps
@@ -37,9 +40,8 @@ at each release; older distribution approaches may now be superseded.
   feature), because the daemon trims the project header. kindling-runtime's
   `test-advertise` dev-dependency on kindling-server unifies into every
   workspace test build, so CI now also runs `cargo test -p kindling-server` on
-  its own to keep the default-off assertions running. The re-check
-  after a daemon replacement waits for KINTEG-016 (ISS-007): cached limits are
-  kept for the runtime's life.
+  its own to keep the default-off assertions running. Detecting a
+  daemon replacement before a write waits for KINTEG-016 (ISS-007).
 - **Daemon settings entry point and drained shutdown (KINTEG-015d slice 2a,
   council plan-551b78ef).** `ServerConfig` keeps its public, exhaustive fields;
   serve-time settings live in the `#[non_exhaustive]` `ServeOptions` and
