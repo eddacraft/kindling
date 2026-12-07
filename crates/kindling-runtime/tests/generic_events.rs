@@ -96,6 +96,8 @@ fn supported(support: GenericEventSupport) -> (kindling_runtime::GenericEventLim
 // ---------------------------------------------------------------------------
 // A daemon that answers health but has no generic-event routes (0.4.x), or
 // advertises chosen limits. It counts every request to a generic-event route.
+// Like a real daemon, one that starts with the feature names its instance on
+// every response (KINTEG-016); a 0.4.x daemon names none.
 
 struct FakeDaemon {
     socket: PathBuf,
@@ -137,6 +139,10 @@ impl FakeDaemon {
         let generic_requests = Arc::new(AtomicUsize::new(0));
         let health_requests = Arc::new(AtomicUsize::new(0));
         let health = Arc::new(Mutex::new(fake_health(home, &features)));
+        let instance: Option<&'static str> = features
+            .as_array()
+            .is_some_and(|f| !f.is_empty())
+            .then_some("fake-daemon");
         let (shared, generic, healths) = (
             Arc::clone(&health),
             Arc::clone(&generic_requests),
@@ -150,7 +156,9 @@ impl FakeDaemon {
                     Arc::clone(&generic),
                     Arc::clone(&healths),
                 );
-                std::thread::spawn(move || serve_fake(stream, &shared, &generic, &healths));
+                std::thread::spawn(move || {
+                    serve_fake(stream, instance, &shared, &generic, &healths)
+                });
             }
         });
         Self {
@@ -184,6 +192,7 @@ impl Drop for FakeDaemon {
 
 fn serve_fake(
     stream: UnixStream,
+    instance: Option<&str>,
     health: &Mutex<String>,
     generic_requests: &AtomicUsize,
     health_requests: &AtomicUsize,
@@ -215,18 +224,21 @@ fn serve_fake(
             return;
         }
         let path = request_line.split_whitespace().nth(1).unwrap_or("");
+        let instance = instance
+            .map(|id| format!("x-kindling-instance: {id}\r\n"))
+            .unwrap_or_default();
         let response = if path == "/v1/health" {
             health_requests.fetch_add(1, Ordering::SeqCst);
             let health = health.lock().unwrap().clone();
             format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{health}",
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{instance}\r\n{health}",
                 health.len()
             )
         } else {
             if path.starts_with("/v1/generic-events") {
                 generic_requests.fetch_add(1, Ordering::SeqCst);
             }
-            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_string()
+            format!("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n{instance}\r\n")
         };
         if writer.write_all(response.as_bytes()).is_err() {
             return;

@@ -89,8 +89,9 @@ pub use kindling_types::{
 
 #[cfg(feature = "client")]
 pub use kindling_client::{
-    AppendEventError, Client, ClientConfig, ClientError, ForgetEventError, GenericEventOptions,
-    LookupEventError, Spawner, Transport, DEFAULT_REQUEST_TIMEOUT,
+    AppendEventError, Client, ClientConfig, ClientError, DaemonInstance, DaemonObservation,
+    ForgetEventError, GenericEventOptions, LookupEventError, Spawner, Transport,
+    DEFAULT_REQUEST_TIMEOUT,
 };
 
 #[cfg(feature = "spool")]
@@ -353,10 +354,11 @@ pub enum GenericEventSupport {
     Supported {
         /// The limits the daemon advertises.
         limits: GenericEventLimits,
-        /// Whether the runtime's [`GenericEventSettings`] hold for this
-        /// daemon: it is this runtime's own embedded daemon and is running,
-        /// or it advertises the requested quota and no floor was requested
-        /// (a floor cannot be compared). Recomputed on every call.
+        /// Whether the runtime's [`GenericEventSettings`] hold for the daemon
+        /// that answered: the answer came from this runtime's own embedded
+        /// daemon instance, or the daemon advertises the requested quota and
+        /// no floor was requested (a floor cannot be compared). Recomputed on
+        /// every call.
         settings_applied: bool,
     },
     /// The daemon does not advertise `generic-event@1` (0.4.x, or 0.5.x
@@ -427,9 +429,14 @@ pub struct Runtime {
     project_id: String,
     /// The requested settings, compared with the daemon's on every check.
     generic_events: GenericEventSettings,
-    /// Limits from the last successful feature check. An unsupported answer
-    /// is not cached, so a later daemon that supports the feature is seen.
-    generic_event_limits: std::sync::Mutex<Option<GenericEventLimits>>,
+    /// Limits from the last supported answer, valid only while the client's
+    /// daemon generation is the one that answer was recorded at. An
+    /// unsupported answer is not cached, so a later daemon that supports the
+    /// feature is seen.
+    generic_event_limits: std::sync::Mutex<Option<CachedLimits>>,
+    /// Support checks made after start, counted for tests.
+    #[cfg(test)]
+    support_checks: std::sync::atomic::AtomicUsize,
     /// Bound on [`shutdown`](Self::shutdown)'s wait for the embedded daemon.
     #[cfg(feature = "embedded-daemon")]
     shutdown_timeout: Duration,
@@ -439,7 +446,9 @@ pub struct Runtime {
 impl Runtime {
     /// Start the runtime: build a client for the configured socket and wire the
     /// [`SpawnStrategy`]. Probes the daemon with a `health` call (which triggers
-    /// attach-or-spawn) so a started runtime is immediately usable.
+    /// attach-or-spawn) so a started runtime is immediately usable. The
+    /// probe's `generic-event@1` answer is kept for the daemon instance that
+    /// gave it, so the first keyed write to that daemon needs no extra call.
     ///
     /// If the probe fails or this future is cancelled after the embedded
     /// spawner has run, the spawned task is aborted rather than detached.
@@ -481,14 +490,17 @@ impl Runtime {
         // task so a failed start does not leave a listener behind.
         #[cfg(feature = "embedded-daemon")]
         let abort_guard = spawn::AbortOnDrop::new(server_handle.clone());
-        if let Err(e) = client.health().await {
-            #[cfg(feature = "embedded-daemon")]
-            {
-                abort_guard.defuse();
-                server_handle.abort_and_join().await;
+        let probe = match client.generic_event_support_observed().await {
+            Ok(probe) => probe,
+            Err(e) => {
+                #[cfg(feature = "embedded-daemon")]
+                {
+                    abort_guard.defuse();
+                    server_handle.abort_and_join().await;
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
-        }
+        };
         #[cfg(feature = "embedded-daemon")]
         abort_guard.defuse();
 
@@ -505,7 +517,12 @@ impl Runtime {
             spawn_flag,
             project_id: project_id_for(&config.project_root),
             generic_events: config.generic_events,
-            generic_event_limits: std::sync::Mutex::new(None),
+            generic_event_limits: std::sync::Mutex::new(CachedLimits::from_answer(
+                probe.0.as_ref(),
+                &probe.1,
+            )),
+            #[cfg(test)]
+            support_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "embedded-daemon")]
             shutdown_timeout: config.shutdown_timeout,
         })
@@ -520,14 +537,13 @@ impl Runtime {
     /// Ask the daemon whether it supports keyed generic events, and whether
     /// this runtime's [`GenericEventSettings`] hold for it.
     pub async fn generic_event_support(&self) -> Result<GenericEventSupport, RuntimeError> {
-        let Some(limits) = self.client.generic_event_support().await? else {
-            self.cache_limits(None);
+        let (limits, observation) = self.ask_support().await?;
+        let Some(limits) = limits else {
             return Ok(GenericEventSupport::Unsupported {
                 detail: "the daemon does not advertise generic-event@1".into(),
             });
         };
-        self.cache_limits(Some(&limits));
-        let settings_applied = self.own_daemon_is_running()
+        let settings_applied = self.answered_by_own_daemon(&observation)
             || (limits.project_quota_bytes == self.generic_events.project_quota_bytes
                 && self.generic_events.low_disk_floor_bytes.is_none());
         Ok(GenericEventSupport::Supported {
@@ -537,11 +553,14 @@ impl Runtime {
     }
 
     /// Append a keyed generic event. Same contract as
-    /// [`Client::append_generic_event`], after a feature check: the first
-    /// write checks that the daemon supports the feature, and an event over
-    /// its advertised limits is rejected without being sent. A limit cached
-    /// from an earlier answer never rejects on its own: the runtime asks the
-    /// daemon again first. Never spools.
+    /// [`Client::append_generic_event`], after a feature check: the daemon
+    /// must support the feature, and an event over its advertised limits is
+    /// rejected without being sent. The check reuses the last answer while the
+    /// same daemon instance is answering ([`Client::daemon_observation`]), so
+    /// steady state costs no extra call; after a different daemon answers, the
+    /// next keyed write asks once. A limit cached from an earlier answer never
+    /// rejects on its own: the runtime asks the daemon again first. Never
+    /// spools.
     #[allow(clippy::result_large_err)] // Same error type as the client method.
     pub async fn append_generic_event(
         &self,
@@ -615,16 +634,18 @@ impl Runtime {
     }
 
     /// Check a write against the daemon's limits; `refuse` returns why the
-    /// limits forbid it. Cached limits from the last supported answer are
-    /// used when they allow the write, so steady state costs no health call.
-    /// A cached limit never rejects a write on its own: the runtime asks the
-    /// daemon again first and rejects only if its current limits still
-    /// forbid the write, so a replacement daemon with wider limits is found.
+    /// limits forbid it. Cached limits are used when they are still valid
+    /// (no other daemon has answered since) and allow the write, so steady
+    /// state costs no health call. Otherwise one support check runs; it never
+    /// loops. A cached limit never rejects a write on its own: the runtime
+    /// asks the daemon again first and rejects only if its current limits
+    /// still forbid the write, so a replacement daemon with wider limits is
+    /// found.
     async fn check_limits<R>(
         &self,
         refuse: impl Fn(&GenericEventLimits) -> Option<R>,
     ) -> Result<Option<R>, WriteRefusal> {
-        if let Some(cached) = self.cached_limits() {
+        if let Some(cached) = self.valid_cached_limits() {
             if refuse(&cached).is_none() {
                 return Ok(None);
             }
@@ -633,44 +654,71 @@ impl Runtime {
         Ok(refuse(&current))
     }
 
-    /// Ask the daemon for its limits now. A supported answer is cached; an
-    /// unsupported one clears the cache.
+    /// Ask the daemon for its limits now. A supported answer is cached for the
+    /// generation it was recorded at; an unsupported one clears the cache.
     async fn fetch_limits(&self) -> Result<GenericEventLimits, WriteRefusal> {
-        match self.client.generic_event_support().await {
-            Ok(Some(limits)) => {
-                self.cache_limits(Some(&limits));
-                Ok(limits)
-            }
-            Ok(None) => {
-                self.cache_limits(None);
-                Err(WriteRefusal::Unsupported(
-                    "the daemon does not advertise generic-event@1".into(),
-                ))
-            }
-            Err(err) => Err(WriteRefusal::Unavailable(err.to_string())),
-        }
+        let (limits, _) = self
+            .ask_support()
+            .await
+            .map_err(|err| WriteRefusal::Unavailable(err.to_string()))?;
+        limits.ok_or_else(|| {
+            WriteRefusal::Unsupported("the daemon does not advertise generic-event@1".into())
+        })
     }
 
-    fn cached_limits(&self) -> Option<GenericEventLimits> {
-        self.generic_event_limits
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+    /// One support check: the daemon's `generic-event@1` answer and the
+    /// observation of the response that carried it, cached for that
+    /// response's generation.
+    async fn ask_support(
+        &self,
+    ) -> Result<(Option<GenericEventLimits>, DaemonObservation), ClientError> {
+        #[cfg(test)]
+        self.support_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (limits, observation) = self.client.generic_event_support_observed().await?;
+        self.cache_answer(limits.as_ref(), &observation);
+        Ok((limits, observation))
     }
 
-    fn cache_limits(&self, limits: Option<&GenericEventLimits>) {
+    /// The cached limits, if no response from another daemon (or one that
+    /// named none) has been recorded since they were.
+    fn valid_cached_limits(&self) -> Option<GenericEventLimits> {
+        let current = self.client.daemon_observation().generation;
+        let guard = self.generic_event_limits.lock().ok()?;
+        guard
+            .as_ref()
+            .filter(|cached| cached.generation == current)
+            .map(|cached| cached.limits.clone())
+    }
+
+    /// Cache one support answer for the generation it was recorded at. An
+    /// answer older than the cached one is ignored: a delayed response never
+    /// replaces a newer daemon's answer.
+    fn cache_answer(&self, limits: Option<&GenericEventLimits>, observation: &DaemonObservation) {
         if let Ok(mut guard) = self.generic_event_limits.lock() {
-            *guard = limits.cloned();
+            if guard
+                .as_ref()
+                .is_some_and(|cached| cached.generation > observation.generation)
+            {
+                return;
+            }
+            *guard = CachedLimits::from_answer(limits, observation);
         }
     }
 
-    fn own_daemon_is_running(&self) -> bool {
+    /// Whether `observation` names this runtime's own embedded daemon
+    /// instance. Identity only: it says who answered, not what they answered.
+    fn answered_by_own_daemon(&self, observation: &DaemonObservation) -> bool {
         #[cfg(feature = "embedded-daemon")]
         {
-            self.server_handle.holds_running_daemon()
+            match (&observation.instance, self.server_handle.instance_id()) {
+                (Some(answered), Some(own)) => answered.as_str() == own,
+                _ => false,
+            }
         }
         #[cfg(not(feature = "embedded-daemon"))]
         {
+            let _ = observation;
             false
         }
     }
@@ -728,6 +776,28 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+}
+
+/// Limits from a supported answer and the client generation of the response
+/// that carried them.
+#[cfg(feature = "client")]
+#[derive(Debug, Clone)]
+struct CachedLimits {
+    limits: GenericEventLimits,
+    generation: u64,
+}
+
+#[cfg(feature = "client")]
+impl CachedLimits {
+    fn from_answer(
+        limits: Option<&GenericEventLimits>,
+        observation: &DaemonObservation,
+    ) -> Option<Self> {
+        limits.map(|limits| Self {
+            limits: limits.clone(),
+            generation: observation.generation,
+        })
     }
 }
 
@@ -869,5 +939,73 @@ mod tests {
             project_id_for(" /tmp/project \t"),
             kindling_store::project_id("/tmp/project")
         );
+    }
+
+    /// KINTEG-016: the runtime's own embedded daemon stops and the next
+    /// request starts another in the same process. The new instance is
+    /// revealed by the first write's own response, the next keyed write
+    /// re-checks once, and writes are steady again after that. The new
+    /// daemon's answer counts as the runtime's own.
+    #[cfg(all(unix, feature = "embedded-daemon"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_embedded_restart_is_rechecked_once_and_is_still_its_own_daemon() {
+        use std::sync::atomic::Ordering;
+
+        const PROJECT: &str = "/tmp/kindling-runtime-test/embedded-restart";
+        let event = |key: &str| GenericEvent {
+            envelope_version: 1,
+            schema_name: "example.audit".into(),
+            schema_version: 1,
+            key: key.into(),
+            scope_ids: ScopeIds::default(),
+            payload: b"{}".to_vec(),
+        };
+        let opts = GenericEventOptions::default();
+        let home = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::with_home(home.path(), PROJECT, SpawnStrategy::Embedded);
+        // A floor is never comparable, so only the own-daemon ground applies.
+        config.generic_events.project_quota_bytes = Some(1 << 20);
+        config.generic_events.low_disk_floor_bytes = Some(0);
+        let runtime = Runtime::start(config).await.unwrap();
+        let first = runtime.server_handle.instance_id().unwrap();
+
+        runtime
+            .append_generic_event(&event("k1"), &opts)
+            .await
+            .unwrap();
+        assert_eq!(runtime.support_checks.load(Ordering::SeqCst), 0);
+
+        runtime.server_handle.stop_for_restart().await;
+        for key in ["k2", "k3", "k4"] {
+            runtime
+                .append_generic_event(&event(key), &opts)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            runtime.support_checks.load(Ordering::SeqCst),
+            1,
+            "exactly one re-check after the restart"
+        );
+        let second = runtime.server_handle.instance_id().unwrap();
+        assert_ne!(first, second, "a restart is a new instance");
+
+        match runtime.generic_event_support().await.unwrap() {
+            GenericEventSupport::Supported {
+                settings_applied, ..
+            } => assert!(settings_applied, "the restarted daemon is its own"),
+            other => panic!("expected Supported, got {other:?}"),
+        }
+        for key in ["k1", "k2", "k3", "k4"] {
+            let found = runtime
+                .lookup_generic_event("example.audit", key, &opts)
+                .await
+                .unwrap();
+            assert!(
+                matches!(found, GenericEventLookup::Found { .. }),
+                "{key}: {found:?}"
+            );
+        }
+        runtime.shutdown().await.unwrap();
     }
 }
