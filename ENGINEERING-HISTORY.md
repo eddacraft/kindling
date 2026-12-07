@@ -674,7 +674,10 @@ at each release; older distribution approaches may now be superseded.
   hard-link name for the database reached `set_len(0)` in
   `open_output_verified`. Both checks now use the `same-file` crate (already
   in the lockfile via walkdir; now a direct dependency of
-  `eddacraft-kindling`): `is_same_file` for the path pre-check, and
+  `eddacraft-kindling`): `is_same_file` for the path pre-check (only when
+  the output already exists as a regular file, because reading identity opens
+  the path and opening a FIFO for reading blocks until a writer appears;
+  blind verification caught `export out.fifo` hanging), and
   `Handle::from_file` on a clone of the opened handle against
   `Handle::from_path(db)` after open. Those compare `dev`/`ino` on Unix and
   volume serial plus file index (`GetFileInformationByHandle`) on Windows.

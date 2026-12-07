@@ -54,9 +54,12 @@ same PR.
 | Any Rust code                                | `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`                        | `fmt`, `clippy`                        |
 | TS or Markdown                               | `pnpm run format` (oxfmt) and `pnpm run lint` (oxlint)                                                  | `ci.yml / check`                       |
 
-The `windows-tcp` job runs the loopback-TCP transport. If you touch
+The `windows-tcp` job runs on a native Windows runner. It runs the loopback-TCP
+transport, the demo recipe quoting, the daemon ownership lock (`LockFileEx`) and
+the export/browse output-path guard (hard-link file identity). If you touch
 `kindling-server` or `kindling-client` transport code, make sure your change also
-works on the non-UDS path.
+works on the non-UDS path. If you touch platform-specific file handling, add its
+tests to that job.
 
 ## Tests
 

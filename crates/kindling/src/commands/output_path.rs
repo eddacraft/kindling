@@ -48,10 +48,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
         }
     }
 
+    // Reading file identity opens the path, and opening a special file can
+    // block (a FIFO waits for a writer) or have side effects. The database is
+    // a regular file, so only a regular file can be it: anything else is
+    // never compared here. `metadata` follows symlinks, so a symlink to the
+    // database still reaches the comparison. A path that does not exist yet
+    // is not the database either; `open_output_verified` checks again once it
+    // is open.
+    if !a.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+
     // File identity follows symlinks, so a symlink to the database and a
-    // hard link to it both report the database's identity. A path that
-    // cannot be opened (for example one that does not exist yet) is not the
-    // database; `open_output_verified` checks again once it is open.
+    // hard link to it both report the database's identity.
     same_file::is_same_file(a, b).unwrap_or(false)
 }
 
@@ -157,6 +166,33 @@ mod tests {
         std::fs::write(&db, b"db").unwrap();
         let missing = dir.path().join("missing.json");
         assert!(ensure_not_database(&missing, &db).is_ok());
+    }
+
+    /// The pre-check must not open a special file: opening a FIFO for reading
+    /// blocks until a writer appears, so `export out.fifo` would hang before
+    /// it ever wrote (#431 verification).
+    #[cfg(unix)]
+    #[test]
+    fn pre_check_does_not_block_on_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kindling.db");
+        std::fs::write(&db, b"db").unwrap();
+        let fifo = dir.path().join("out.fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo failed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (out, dbp) = (fifo.clone(), db.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ensure_not_database(&out, &dbp).is_ok());
+        });
+        let allowed = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("ensure_not_database blocked on a FIFO");
+        assert!(allowed);
     }
 
     #[cfg(unix)]
