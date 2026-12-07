@@ -309,9 +309,11 @@ spooled append (`SpooledClient::append_observation_with_deadline`, which stops
 network work 300 ms before it and caps every lock wait at the time left) and
 any direct fallback all end by it. Only file I/O can run past it: a drain
 parses the whole spool before replaying and rewrites it after, which grows
-with the spool and the host's load. When the daemon is
-unreachable, stalls, or is
-overloaded while a backlog drains, the event is masked with the service's own
+with the spool and the host's load. With a backlog of several MB on a heavily
+loaded host, that can take a hook past Claude Code's limit: Claude Code then
+kills it, the backlog survives, but that hook's own event can be lost (see the
+CHANGELOG). When the daemon is unreachable, stalls, or is overloaded while a
+backlog drains, the event is masked with the service's own
 `sanitize_observation_with_evidence` and spooled, and the hook still exits 0.
 The next capture hook that reaches the daemon replays the backlog in order
 before its own event. Each event carries its id (the #345 id, or a v4 id set

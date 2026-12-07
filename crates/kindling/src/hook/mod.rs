@@ -255,12 +255,15 @@ const CAPTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// leaves 500 ms for process start-up and exit, and for the file I/O the
 /// deadline does not bound.
 ///
-/// Everything the hook does is bounded by it: the session-capsule lookup
+/// The network and lock work is bounded by it: the session-capsule lookup
 /// (also capped at [`CAPSULE_LOOKUP_TIMEOUT`]), the spooled append
 /// ([`SpooledClient::append_observation_with_deadline`]: network work stops
 /// 300 ms before the deadline, every lock wait is capped at the time left,
 /// and the event is then spooled), and the direct append after a spool
-/// failure. The exception is file I/O that no check interrupts: a drain
+/// failure. Two synchronous steps that predate the spool also count against
+/// it and normally take milliseconds: resolving the project root (`git
+/// rev-parse`) and starting the daemon process. The rest is file I/O that no
+/// check interrupts: a drain
 /// reads the whole spool before replaying and re-reads and rewrites it
 /// after, and retention maintenance reads it. That grows with the spool and
 /// the host's load: with a large backlog (several MB) on a heavily loaded
@@ -559,7 +562,7 @@ async fn spooled_append(
             // No pending count here: with the process lock, counting re-reads
             // the whole spool, file I/O the hook's deadline doesn't bound.
             eprintln!(
-                "[kindling] {label} spooled: daemon unreachable; the next capture hook \
+                "[kindling] {label} spooled: daemon unreachable or too slow; the next capture hook \
                  that reaches it replays the spool (`kindling spool status` shows the backlog)"
             );
             return Ok(());
