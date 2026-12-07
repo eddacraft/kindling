@@ -106,6 +106,57 @@ A short budget has two trade-offs:
   the spooled copy is not stored twice. Through the plain `client()`, the call
   returns an error although the write may have been stored.
 
+## Keyed generic events
+
+`Runtime` appends, looks up and forgets keyed generic events with the same
+methods and errors as `kindling-client`:
+
+```rust,no_run
+use kindling_runtime::{GenericEvent, GenericEventOptions, Runtime, ScopeIds};
+
+async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
+    let event = GenericEvent {
+        envelope_version: 1,
+        schema_name: "example.audit".into(),
+        schema_version: 1,
+        key: "run-42".into(),
+        scope_ids: ScopeIds::default(),
+        payload: br#"{"result":"pass"}"#.to_vec(),
+    };
+    let receipt = runtime
+        .append_generic_event(&event, &GenericEventOptions::default())
+        .await?;
+    assert_eq!(receipt.scope.project_id, runtime.project_id());
+    Ok(())
+}
+```
+
+- **Feature check.** Before its first write the runtime asks the daemon
+  whether it supports `generic-event@1`. A daemon that does not (0.4.x)
+  answers `Unsupported` and receives nothing. An event over the advertised
+  limits is rejected without being sent. The limits are kept for the
+  runtime's life; a replacement daemon is not detected yet.
+- **No spool.** These methods never use the spool: a failure is returned, never
+  buffered.
+- **Settings.** `RuntimeConfig::generic_events` (`GenericEventSettings`) sets
+  the project quota and low-disk floor for a daemon the runtime starts, for
+  every project that daemon serves. A runtime that attaches to a daemon
+  started elsewhere cannot change them. `runtime.generic_event_support()`
+  returns the daemon's limits and `settings_applied`: true while the runtime's
+  own embedded daemon is running, or when the daemon advertises the requested
+  quota and no floor was requested (a floor cannot be compared).
+
+## Shutdown
+
+`runtime.shutdown()` stops an embedded daemon the runtime started and leaves an
+attached one running. It first stops the runtime's spawner, so a clone of
+`runtime.client()` cannot start a daemon nobody owns. Then it asks the daemon to
+stop and waits for in-flight requests and keyed work to finish, up to
+`RuntimeConfig::with_shutdown_timeout` (default 10 seconds,
+`DEFAULT_SHUTDOWN_TIMEOUT`). If the wait runs out, the daemon is aborted and
+`shutdown` returns `RuntimeError::ShutdownTimedOut`: keyed work it had accepted
+may still be running.
+
 ## Feature flags
 
 | Feature           | Default | Pulls                   | Purpose                         |

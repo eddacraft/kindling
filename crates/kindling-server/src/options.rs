@@ -108,6 +108,13 @@ impl ServeHandle {
         self.shutdown.send_replace(true);
     }
 
+    /// Whether the daemon holds its ownership lock and listener right now,
+    /// without waiting. It stays `true` after serve returns: pair it with the
+    /// serve task's own state to know the daemon is still running.
+    pub fn is_ready(&self) -> bool {
+        *self.ready.borrow() == Readiness::Ready
+    }
+
     /// Wait until the daemon holds its ownership lock and listener. Returns
     /// `false` if the serve call ended first, for example because another
     /// daemon owns the lock.

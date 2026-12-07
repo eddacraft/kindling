@@ -15,6 +15,25 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Runtime facade for keyed generic events (KINTEG-015d slice 2b, council
+  plan-551b78ef).** The embedded spawner now starts `serve_with_options` with
+  the runtime's `GenericEventSettings` mapped to the server's settings, and a
+  fresh serve control per start; the slot keeps each daemon's `ServeHandle`
+  next to its task. `settings_applied` is true only while the slot holds a
+  task that is not finished and whose handle is ready (it holds the PID lock
+  and listener), or when the advertised quota equals the requested one and no
+  floor was requested. It is never derived from the spawn flag, because an
+  embedded daemon can lose the lock race or idle out and be replaced
+  (`ServeHandle::is_ready` was added for this). Writes check support first and
+  cache the limits from a supported answer (an unsupported one is not cached),
+  then reject over-limit payloads, keys and schema names locally with the
+  daemon's error shapes. `Runtime::shutdown` closes the slot first, so a
+  cloned client's spawner refuses, then requests shutdown and waits up to the
+  configured bound; on expiry it aborts and joins the task and returns
+  `ShutdownTimedOut`. `Runtime::project_id` hashes the root as
+  `kindling-store` does (`sha2`, behind the `client` feature). The re-check
+  after a daemon replacement waits for KINTEG-016 (ISS-007): cached limits are
+  kept for the runtime's life.
 - **Daemon settings entry point and drained shutdown (KINTEG-015d slice 2a,
   council plan-551b78ef).** `ServerConfig` keeps its public, exhaustive fields;
   serve-time settings live in the `#[non_exhaustive]` `ServeOptions` and
@@ -31,7 +50,7 @@ at each release; older distribution approaches may now be superseded.
   the PID guard. A connection still open past the bound keeps its hyper task
   and router, so serve first sets a closed bit in the same atomic word as the
   in-flight count: the activity middleware admits a request only while the bit
-  is clear (one `fetch_update`), and answers `503` after it, so nothing new
+  is clear (a compare-exchange loop), and answers `503` after it, so nothing new
   starts after the drain check. Work already admitted can still start keyed
   tasks until it leaves. Keyed tasks on the blocking pool outlive an aborted handler;
   releasing the lock first would let a new daemon open the database while an

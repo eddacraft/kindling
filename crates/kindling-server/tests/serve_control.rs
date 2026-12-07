@@ -50,6 +50,7 @@ async fn ready_fires_once_the_daemon_listens_and_shutdown_stops_it() {
     let config = config(home.path());
     let socket = config.socket_path.clone();
     let (control, handle) = serve_control();
+    assert!(!handle.is_ready());
     let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
 
     assert!(
@@ -58,6 +59,7 @@ async fn ready_fires_once_the_daemon_listens_and_shutdown_stops_it() {
             .unwrap(),
         "ready must fire once the daemon owns its socket"
     );
+    assert!(handle.is_ready());
     let mut client = Client::connect(&socket).await;
     assert_eq!(
         client.send("GET", "/v1/health", None, None).await.status,
@@ -102,6 +104,7 @@ async fn a_daemon_that_loses_the_pid_lock_never_reports_ready() {
         !handle.ready().await,
         "ready must report false when serve ends first"
     );
+    assert!(!handle.is_ready());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

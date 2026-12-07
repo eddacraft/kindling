@@ -6,10 +6,11 @@
 //! daemon" needs no special case here — every strategy simply decides *what to
 //! do when a spawn is actually required*:
 //!
-//! - [`SpawnStrategy::Embedded`] starts an in-process [`serve`] on a tokio task
-//!   (the `cold_spawn_starts_daemon` pattern). The spawned [`JoinHandle`] is
-//!   captured so the [`Runtime`](crate::Runtime) can stop it on
-//!   [`shutdown`](crate::Runtime::shutdown).
+//! - [`SpawnStrategy::Embedded`] starts an in-process
+//!   [`serve_with_options`] on a tokio task (the `cold_spawn_starts_daemon`
+//!   pattern). The spawned [`JoinHandle`] and the daemon's [`ServeHandle`] are
+//!   captured so the [`Runtime`](crate::Runtime) can tell whether its own
+//!   daemon is running and stop it on [`shutdown`](crate::Runtime::shutdown).
 //! - [`SpawnStrategy::AttachOnly`] errors when a spawn is required — it never
 //!   starts a daemon.
 //! - [`SpawnStrategy::External`] execs the real `kindling` binary on `PATH`.
@@ -19,9 +20,13 @@ use std::sync::Arc;
 use kindling_client::Spawner;
 
 #[cfg(feature = "embedded-daemon")]
-use kindling_server::{serve, ServerConfig, ServerError};
+use kindling_server::{
+    serve_control, serve_with_options, ServeHandle, ServeOptions, ServerConfig, ServerError,
+};
 #[cfg(feature = "embedded-daemon")]
 use std::sync::Mutex;
+#[cfg(feature = "embedded-daemon")]
+use std::time::Duration;
 #[cfg(feature = "embedded-daemon")]
 use tokio::task::JoinHandle;
 
@@ -29,78 +34,147 @@ use tokio::task::JoinHandle;
 #[cfg(feature = "embedded-daemon")]
 pub(crate) type ServerJoinHandle = JoinHandle<Result<(), ServerError>>;
 
+/// An in-process daemon this runtime started: its task and its serve handle.
+#[cfg(feature = "embedded-daemon")]
+#[derive(Debug)]
+pub(crate) struct EmbeddedDaemon {
+    pub(crate) task: ServerJoinHandle,
+    handle: ServeHandle,
+}
+
+#[cfg(feature = "embedded-daemon")]
+#[derive(Debug, Default)]
+struct SlotState {
+    daemon: Option<EmbeddedDaemon>,
+    /// Set by [`ServerHandleSlot::shutdown`]: the spawner starts nothing more.
+    closed: bool,
+}
+
 /// A handle to the in-process daemon task, when one was started.
 ///
 /// Shared between the [`Spawner`] closure (which fills it the first time the
 /// embedded daemon is actually started) and the [`Runtime`](crate::Runtime)
-/// (which aborts it on shutdown). Never drops a live [`JoinHandle`]: that
+/// (which stops it on shutdown). Never drops a live [`JoinHandle`]: that
 /// would detach the task and leave a daemon with no owner.
 #[cfg(feature = "embedded-daemon")]
 #[derive(Clone, Debug)]
-pub(crate) struct ServerHandleSlot(Arc<Mutex<Option<ServerJoinHandle>>>);
+pub(crate) struct ServerHandleSlot(Arc<Mutex<SlotState>>);
+
+/// The embedded daemon did not stop within the shutdown bound and was aborted.
+#[cfg(feature = "embedded-daemon")]
+#[derive(Debug)]
+pub(crate) struct Aborted;
 
 #[cfg(feature = "embedded-daemon")]
 impl ServerHandleSlot {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(None)))
+        Self(Arc::new(Mutex::new(SlotState::default())))
     }
 
-    /// Spawn `serve(config)` unless a live task is already recorded.
+    /// Spawn `serve_with_options(config, options)` unless a live task is
+    /// already recorded or the slot is closed.
     ///
-    /// A finished previous handle (idle-out, bind failure) is replaced. A
-    /// still-running one is kept: spawning another would either fail to bind
-    /// or overwrite the live handle and detach it.
-    fn start_serve(&self, config: ServerConfig) -> std::io::Result<()> {
+    /// A finished previous handle (idle-out, bind failure, lost PID lock) is
+    /// replaced. A still-running one is kept: spawning another would either
+    /// fail to bind or overwrite the live handle and detach it. Once the
+    /// runtime has shut down, a client clone that finds no daemon gets an
+    /// error instead of a daemon nobody owns.
+    fn start_serve(&self, config: ServerConfig, options: ServeOptions) -> std::io::Result<()> {
         let mut guard = self.0.lock().map_err(|_| {
             std::io::Error::other("kindling-runtime: embedded server handle slot poisoned")
         })?;
-        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+        if guard.closed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "kindling-runtime: the runtime has shut down and will not start a daemon",
+            ));
+        }
+        if guard.daemon.as_ref().is_some_and(|d| !d.task.is_finished()) {
             return Ok(());
         }
-        *guard = Some(tokio::spawn(async move { serve(config).await }));
+        let (control, handle) = serve_control();
+        let task = tokio::spawn(serve_with_options(config, options, control));
+        guard.daemon = Some(EmbeddedDaemon { task, handle });
         Ok(())
     }
 
-    /// Abort the stored task, if any, and wait for it to finish.
+    /// Whether a daemon this runtime started is running and holds the PID
+    /// lock and listener. A daemon that lost the lock race or idled out does
+    /// not count, however recently the spawner fired.
+    pub(crate) fn holds_running_daemon(&self) -> bool {
+        self.0.lock().ok().is_some_and(|guard| {
+            guard
+                .daemon
+                .as_ref()
+                .is_some_and(|d| !d.task.is_finished() && d.handle.is_ready())
+        })
+    }
+
+    /// Close the slot, ask the stored daemon to stop, and wait up to
+    /// `timeout` for it to drain. On expiry the task is aborted and joined,
+    /// and [`Aborted`] is returned: keyed work may still be running.
+    pub(crate) async fn shutdown(&self, timeout: Duration) -> Result<(), Aborted> {
+        let daemon = match self.0.lock() {
+            Ok(mut guard) => {
+                guard.closed = true;
+                guard.daemon.take()
+            }
+            Err(_) => None,
+        };
+        let Some(EmbeddedDaemon { mut task, handle }) = daemon else {
+            return Ok(());
+        };
+        handle.shutdown();
+        if tokio::time::timeout(timeout, &mut task).await.is_ok() {
+            return Ok(());
+        }
+        task.abort();
+        let _ = task.await;
+        Err(Aborted)
+    }
+
+    /// Abort the stored task, if any, and wait for it to finish. Used when
+    /// [`Runtime::start`](crate::Runtime::start) fails: no request was served,
+    /// so there is no keyed work to drain.
     ///
     /// A poisoned mutex is treated as "no handle": the only code that holds
     /// this lock is the spawner storing a [`JoinHandle`], which never panics
     /// while holding it. If it somehow did, the daemon idles out on its own.
     pub(crate) async fn abort_and_join(&self) {
-        let handle = self.take();
-        if let Some(handle) = handle {
-            handle.abort();
-            let _ = handle.await;
+        if let Some(daemon) = self.take() {
+            daemon.task.abort();
+            let _ = daemon.task.await;
         }
     }
 
     /// Abort the stored task without awaiting it. Used from [`AbortOnDrop`],
     /// which cannot await.
     fn abort(&self) {
-        if let Some(handle) = self.take() {
-            handle.abort();
+        if let Some(daemon) = self.take() {
+            daemon.task.abort();
         }
     }
 
-    fn take(&self) -> Option<ServerJoinHandle> {
-        self.0.lock().ok().and_then(|mut g| g.take())
+    pub(crate) fn take(&self) -> Option<EmbeddedDaemon> {
+        self.0.lock().ok().and_then(|mut g| g.daemon.take())
     }
 
-    /// Store `handle`, aborting it instead if a live task is already present.
+    /// Store `task`, aborting it instead if a live task is already present.
     ///
     /// Returns the incoming handle when it was rejected (already aborted) so
     /// the caller can await it; `None` when it was stored.
     #[cfg(test)]
-    fn record(&self, handle: ServerJoinHandle) -> Option<ServerJoinHandle> {
+    fn record(&self, task: ServerJoinHandle) -> Option<ServerJoinHandle> {
         let Ok(mut guard) = self.0.lock() else {
-            handle.abort();
-            return Some(handle);
+            task.abort();
+            return Some(task);
         };
-        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
-            handle.abort();
-            return Some(handle);
+        if guard.daemon.as_ref().is_some_and(|d| !d.task.is_finished()) {
+            task.abort();
+            return Some(task);
         }
-        *guard = Some(handle);
+        let (_, handle) = serve_control();
+        guard.daemon = Some(EmbeddedDaemon { task, handle });
         None
     }
 }
@@ -156,9 +230,10 @@ impl SpawnFlag {
     }
 }
 
-/// Build an embedded [`Spawner`] that starts `serve(config)` on a tokio task the
-/// first time the client needs a daemon. Records the [`JoinHandle`] in `slot`
-/// and flips `flag` when it runs.
+/// Build an embedded [`Spawner`] that starts `serve_with_options(config,
+/// options)` on a tokio task the first time the client needs a daemon. Records
+/// the [`JoinHandle`] and [`ServeHandle`] in `slot` and flips `flag` when it
+/// runs. Each start gets a fresh serve control; the options are reused.
 ///
 /// If a daemon is already listening on the configured socket, the client never
 /// calls this closure (it connects directly), so no second daemon is started.
@@ -167,12 +242,13 @@ impl SpawnFlag {
 #[cfg(feature = "embedded-daemon")]
 pub(crate) fn embedded_spawner(
     config: ServerConfig,
+    options: ServeOptions,
     slot: ServerHandleSlot,
     flag: SpawnFlag,
 ) -> Spawner {
     Spawner::custom(move || {
         flag.mark();
-        slot.start_serve(config.clone())
+        slot.start_serve(config.clone(), options.clone())
     })
 }
 
@@ -330,6 +406,57 @@ mod tests {
         slot.abort_and_join().await;
     }
 
+    /// The spawner fired, but its daemon lost the PID lock to another owner:
+    /// it is not a running daemon of this runtime, so its settings do not
+    /// count as applied. A daemon that holds the lock does count.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_daemon_holding_the_lock_counts_as_running() {
+        let home = tempfile::tempdir().unwrap();
+        let server_config = temp_server_config(home.path());
+        let flag = SpawnFlag::new();
+
+        let other_owner = kindling_server::acquire_pid_lock(&server_config.pid_path).unwrap();
+        let slot = ServerHandleSlot::new();
+        slot.start_serve(server_config.clone(), ServeOptions::default())
+            .unwrap();
+        flag.mark();
+        for _ in 0..400 {
+            if slot
+                .0
+                .lock()
+                .unwrap()
+                .daemon
+                .as_ref()
+                .unwrap()
+                .task
+                .is_finished()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(flag.fired());
+        assert!(
+            !slot.holds_running_daemon(),
+            "a daemon that lost the PID lock is not this runtime's daemon"
+        );
+        drop(other_owner);
+
+        let slot = ServerHandleSlot::new();
+        slot.start_serve(server_config, ServeOptions::default())
+            .unwrap();
+        for _ in 0..400 {
+            if slot.holds_running_daemon() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(slot.holds_running_daemon());
+        assert!(slot.shutdown(Duration::from_secs(10)).await.is_ok());
+        assert!(!slot.holds_running_daemon());
+    }
+
     /// Controlled failure: the embedded spawner runs and the daemon answers,
     /// then health fails (schema mismatch). The slot must still own the task
     /// so the start-failure path can abort it instead of detaching.
@@ -341,7 +468,12 @@ mod tests {
         let socket = server_config.socket_path.clone();
         let slot = ServerHandleSlot::new();
         let flag = SpawnFlag::new();
-        let spawner = embedded_spawner(server_config, slot.clone(), flag.clone());
+        let spawner = embedded_spawner(
+            server_config,
+            ServeOptions::default(),
+            slot.clone(),
+            flag.clone(),
+        );
 
         let client = Client::with_config(ClientConfig {
             socket_path: socket.clone(),
@@ -364,7 +496,8 @@ mod tests {
 
         let handle = slot
             .take()
-            .expect("failed health must not drop the JoinHandle");
+            .expect("failed health must not drop the JoinHandle")
+            .task;
         assert!(
             !handle.is_finished(),
             "the spawned daemon must still be running after a failed probe"
@@ -384,7 +517,7 @@ mod tests {
         let socket = server_config.socket_path.clone();
         let slot = ServerHandleSlot::new();
         let flag = SpawnFlag::new();
-        let spawner = embedded_spawner(server_config, slot.clone(), flag);
+        let spawner = embedded_spawner(server_config, ServeOptions::default(), slot.clone(), flag);
 
         let client = Client::with_config(ClientConfig {
             socket_path: socket.clone(),
@@ -403,7 +536,7 @@ mod tests {
         a.expect("health a");
         b.expect("health b");
 
-        let handle = slot.take().expect("slot must own the daemon");
+        let handle = slot.take().expect("slot must own the daemon").task;
         assert!(
             !handle.is_finished(),
             "overlapping spawns must not replace the live task with a finished one"

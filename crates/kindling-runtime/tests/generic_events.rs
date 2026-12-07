@@ -1,0 +1,526 @@
+//! Keyed generic events through `Runtime` (KINTEG-015d): the feature check,
+//! settings reporting, project id, limits pre-validation, the no-spool rule
+//! and the bounded shutdown.
+//!
+//! The dev-dependency on `kindling-server` enables its `test-advertise`
+//! feature, so every real daemon here advertises `generic-event@1`. A daemon
+//! that does not (0.4.x) is played by [`FakeDaemon`].
+
+#![cfg(all(unix, feature = "embedded-daemon"))]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kindling_runtime::{
+    AppendEventError, ForgetEventError, GenericEvent, GenericEventForget, GenericEventLookup,
+    GenericEventOptions, GenericEventSettings, GenericEventSupport, LookupEventError, RejectReason,
+    Runtime, RuntimeConfig, RuntimeError, ScopeIds, SpawnStrategy,
+};
+use kindling_server::{serve, ServerConfig};
+use serde_json::json;
+
+const PROJECT: &str = "/tmp/kindling-runtime-test/generic-a";
+const OTHER_PROJECT: &str = "/tmp/kindling-runtime-test/generic-b";
+
+fn event(key: &str, payload: &[u8]) -> GenericEvent {
+    GenericEvent {
+        envelope_version: 1,
+        schema_name: "example.audit".into(),
+        schema_version: 1,
+        key: key.into(),
+        scope_ids: ScopeIds::default(),
+        payload: payload.to_vec(),
+    }
+}
+
+fn opts() -> GenericEventOptions {
+    GenericEventOptions::default()
+}
+
+fn settings(quota: Option<u64>, floor: Option<u64>) -> GenericEventSettings {
+    let mut settings = GenericEventSettings::default();
+    settings.project_quota_bytes = quota;
+    settings.low_disk_floor_bytes = floor;
+    settings
+}
+
+fn config(home: &Path, project: &str, spawn: SpawnStrategy) -> RuntimeConfig {
+    RuntimeConfig::with_home(home, project, spawn)
+}
+
+async fn wait_for_socket(socket_path: &Path) {
+    for _ in 0..400 {
+        if socket_path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("daemon socket never appeared: {}", socket_path.display());
+}
+
+/// A daemon started outside the runtime, with default settings.
+async fn start_daemon(
+    home: &Path,
+) -> tokio::task::JoinHandle<Result<(), kindling_server::ServerError>> {
+    let config = ServerConfig {
+        socket_path: home.join("kindling.sock"),
+        kindling_home: home.to_path_buf(),
+        pid_path: home.join("kindling.pid"),
+        port_path: home.join("kindling.port"),
+        idle_timeout: Duration::from_secs(3600),
+        transport: kindling_server::Transport::default(),
+    };
+    let socket = config.socket_path.clone();
+    let handle = tokio::spawn(serve(config));
+    wait_for_socket(&socket).await;
+    handle
+}
+
+fn db_path(home: &Path, project: &str) -> PathBuf {
+    kindling_store::project_db_path(home, project)
+}
+
+fn supported(support: GenericEventSupport) -> (kindling_runtime::GenericEventLimits, bool) {
+    match support {
+        GenericEventSupport::Supported {
+            limits,
+            settings_applied,
+        } => (limits, settings_applied),
+        other => panic!("expected Supported, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A daemon that answers health but has no generic-event routes (0.4.x), or
+// advertises chosen limits. It counts every request to a generic-event route.
+
+struct FakeDaemon {
+    socket: PathBuf,
+    generic_requests: Arc<AtomicUsize>,
+}
+
+impl FakeDaemon {
+    fn start(home: &Path, features: serde_json::Value) -> Self {
+        let socket = home.join("kindling.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let generic_requests = Arc::new(AtomicUsize::new(0));
+        let health = json!({
+            "version": "0.4.1",
+            "schemaVersion": kindling_store::wire_version(),
+            "supportedKinds": [],
+            "storagePath": home.display().to_string(),
+            "kindRegistry": [],
+            "features": features,
+        })
+        .to_string();
+        let counter = Arc::clone(&generic_requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let health = health.clone();
+                let counter = Arc::clone(&counter);
+                std::thread::spawn(move || serve_fake(stream, &health, &counter));
+            }
+        });
+        Self {
+            socket,
+            generic_requests,
+        }
+    }
+
+    fn generic_requests(&self) -> usize {
+        self.generic_requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn serve_fake(stream: UnixStream, health: &str, generic_requests: &AtomicUsize) {
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut content_length = 0usize;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let path = request_line.split_whitespace().nth(1).unwrap_or("");
+        let response = if path == "/v1/health" {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{health}",
+                health.len()
+            )
+        } else {
+            if path.starts_with("/v1/generic-events") {
+                generic_requests.fetch_add(1, Ordering::SeqCst);
+            }
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_string()
+        };
+        if writer.write_all(response.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature check and settings
+
+#[tokio::test]
+async fn its_own_daemon_applies_the_runtime_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    config.generic_events = settings(Some(1 << 20), Some(0));
+    let runtime = Runtime::start(config).await.unwrap();
+    assert!(runtime.spawned_embedded_daemon());
+
+    let (limits, applied) = supported(runtime.generic_event_support().await.unwrap());
+    assert_eq!(limits.project_quota_bytes, Some(1 << 20));
+    assert!(applied, "a daemon this runtime started holds its settings");
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_attached_daemon_reports_whether_the_settings_match() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start_daemon(home.path()).await;
+
+    // Requested quota differs from the attached daemon's (none).
+    let mut cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    cfg.generic_events = settings(Some(5), None);
+    let runtime = Runtime::start(cfg).await.unwrap();
+    assert!(!runtime.spawned_embedded_daemon());
+    let (_, applied) = supported(runtime.generic_event_support().await.unwrap());
+    assert!(
+        !applied,
+        "an attached daemon did not take a different quota"
+    );
+    runtime.shutdown().await.unwrap();
+
+    // Same quota (none) and the default floor: the settings hold.
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::AttachOnly))
+        .await
+        .unwrap();
+    let (_, applied) = supported(runtime.generic_event_support().await.unwrap());
+    assert!(applied);
+    runtime.shutdown().await.unwrap();
+
+    // A floor cannot be compared, so a requested one is never reported applied.
+    let mut cfg = config(home.path(), PROJECT, SpawnStrategy::AttachOnly);
+    cfg.generic_events = settings(None, Some(0));
+    let runtime = Runtime::start(cfg).await.unwrap();
+    let (_, applied) = supported(runtime.generic_event_support().await.unwrap());
+    assert!(!applied);
+    runtime.shutdown().await.unwrap();
+
+    daemon.abort();
+    let _ = daemon.await;
+}
+
+#[tokio::test]
+async fn a_daemon_without_the_feature_is_unsupported_and_receives_no_write() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::start(home.path(), json!([]));
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::AttachOnly))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        runtime.generic_event_support().await.unwrap(),
+        GenericEventSupport::Unsupported { .. }
+    ));
+    let append = runtime
+        .append_generic_event(&event("k1", b"{}"), &opts())
+        .await;
+    assert!(
+        matches!(append, Err(AppendEventError::Unsupported { .. })),
+        "{append:?}"
+    );
+    let forget = runtime
+        .forget_generic_event("example.audit", "k1", &opts())
+        .await;
+    assert!(
+        matches!(forget, Err(ForgetEventError::Unsupported { .. })),
+        "{forget:?}"
+    );
+    assert_eq!(
+        fake.generic_requests(),
+        0,
+        "the feature check runs before any write"
+    );
+
+    let lookup = runtime
+        .lookup_generic_event("example.audit", "k1", &opts())
+        .await;
+    assert!(
+        matches!(lookup, Err(LookupEventError::Unsupported { .. })),
+        "{lookup:?}"
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn writes_over_the_advertised_limits_are_rejected_before_sending() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::start(
+        home.path(),
+        json!([{
+            "name": "generic-event",
+            "version": 1,
+            "limits": {
+                "maxPayloadBytes": 4,
+                "maxKeyBytes": 8,
+                "maxSchemaNameBytes": 16,
+                "secretDetectorVersion": 1
+            }
+        }]),
+    );
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::AttachOnly))
+        .await
+        .unwrap();
+
+    let too_large = runtime
+        .append_generic_event(&event("k1", b"12345"), &opts())
+        .await;
+    assert!(
+        matches!(
+            too_large,
+            Err(AppendEventError::RejectedPayload(RejectReason::TooLarge {
+                limit: 4,
+                actual: 5
+            }))
+        ),
+        "{too_large:?}"
+    );
+    let long_key = runtime
+        .append_generic_event(&event("key-too-long", b"1"), &opts())
+        .await;
+    assert!(
+        matches!(
+            &long_key,
+            Err(AppendEventError::RejectedPayload(RejectReason::InvalidEnvelope { field, .. }))
+                if field == "key"
+        ),
+        "{long_key:?}"
+    );
+    let forget = runtime
+        .forget_generic_event("example.audit.long.name", "k1", &opts())
+        .await;
+    assert!(
+        matches!(
+            &forget,
+            Err(ForgetEventError::InvalidRequest { code, .. }) if code == "invalid_envelope"
+        ),
+        "{forget:?}"
+    );
+    assert_eq!(fake.generic_requests(), 0);
+    runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Round trip, project id, roots
+
+#[tokio::test]
+async fn the_project_id_matches_the_receipt_and_roots_stay_separate() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::Embedded))
+        .await
+        .unwrap();
+
+    let receipt = runtime
+        .append_generic_event(&event("k1", b"{\"a\":1}"), &opts())
+        .await
+        .unwrap();
+    assert_eq!(receipt.scope.project_id, runtime.project_id());
+
+    let other = Runtime::start(config(
+        home.path(),
+        OTHER_PROJECT,
+        SpawnStrategy::AttachOnly,
+    ))
+    .await
+    .unwrap();
+    assert_ne!(other.project_id(), runtime.project_id());
+    assert_eq!(
+        other
+            .lookup_generic_event("example.audit", "k1", &opts())
+            .await
+            .unwrap(),
+        GenericEventLookup::NotFound
+    );
+    other.shutdown().await.unwrap();
+
+    match runtime
+        .lookup_generic_event("example.audit", "k1", &opts())
+        .await
+        .unwrap()
+    {
+        GenericEventLookup::Found {
+            receipt: found,
+            payload,
+        } => {
+            assert_eq!(found, receipt);
+            assert_eq!(payload, b"{\"a\":1}");
+        }
+        other => panic!("expected Found, got {other:?}"),
+    }
+    match runtime
+        .forget_generic_event("example.audit", "k1", &opts())
+        .await
+        .unwrap()
+    {
+        GenericEventForget::Redacted {
+            receipt: forgotten, ..
+        } => assert_eq!(forgotten, receipt),
+        other => panic!("expected Redacted, got {other:?}"),
+    }
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_runtime_write_never_reaches_the_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    cfg.generic_events = settings(Some(3), None);
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+
+    let result = runtime
+        .append_generic_event(&event("k1", b"{\"a\":1}"), &opts())
+        .await;
+    assert!(
+        matches!(result, Err(AppendEventError::Quota { limit_bytes: 3, .. })),
+        "{result:?}"
+    );
+    assert!(!spool.exists(), "keyed writes never spool");
+    runtime.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_in_flight_keyed_work() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::Embedded))
+        .await
+        .unwrap();
+    // Create the project database, then hold its write lock from outside.
+    runtime
+        .lookup_generic_event("example.audit", "k1", &opts())
+        .await
+        .unwrap();
+    let external =
+        kindling_store::SqliteKindlingStore::open(&db_path(home.path(), PROJECT)).unwrap();
+    external
+        .connection()
+        .execute_batch("BEGIN IMMEDIATE")
+        .unwrap();
+
+    // The append waits on the lock in its blocking task; its caller gives up.
+    let client = runtime.client().clone();
+    let append = tokio::spawn(async move {
+        client
+            .append_generic_event(&event("k1", b"{}"), &opts())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    append.abort();
+
+    let shutdown = tokio::spawn(runtime.shutdown());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned while keyed work was still running"
+    );
+    external.connection().execute_batch("ROLLBACK").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("shutdown finishes once the keyed work does")
+        .unwrap()
+        .expect("a drained shutdown is Ok");
+
+    let rows: i64 = external
+        .connection()
+        .query_row("SELECT COUNT(*) FROM generic_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        rows, 1,
+        "the keyed write committed before the daemon stopped"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_past_its_bound_aborts_and_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("kindling.sock");
+    let cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded)
+        .with_shutdown_timeout(Duration::from_millis(300));
+    let runtime = Runtime::start(cfg).await.unwrap();
+
+    // A request whose body never arrives holds the daemon's drain open.
+    let mut stalled = UnixStream::connect(&socket).unwrap();
+    stalled
+        .write_all(
+            format!(
+                "POST /v1/generic-events HTTP/1.1\r\nHost: kindling\r\nX-Kindling-Project: {PROJECT}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 64\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+        .await
+        .expect("the bound stops the wait")
+        .expect_err("an aborted daemon is not a clean shutdown");
+    assert!(
+        matches!(err, RuntimeError::ShutdownTimedOut { timeout } if timeout == Duration::from_millis(300)),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    drop(stalled);
+}
+
+#[tokio::test]
+async fn a_cloned_client_cannot_start_a_daemon_after_shutdown() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("kindling.sock");
+    let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::Embedded))
+        .await
+        .unwrap();
+    let client = runtime.client().clone();
+    runtime.shutdown().await.unwrap();
+
+    assert!(client.health().await.is_err(), "no daemon after shutdown");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!socket.exists(), "the closed spawner started no daemon");
+}

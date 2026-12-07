@@ -81,20 +81,46 @@ pub use kindling_types as types;
 
 // The common domain shapes at the crate root for ergonomic access.
 pub use kindling_types::{
-    Capsule, CapsuleStatus, CapsuleType, Id, Observation, ObservationInput, ObservationKind, Pin,
+    Capsule, CapsuleStatus, CapsuleType, CommitFailure, ConflictKind, GenericEvent,
+    GenericEventForget, GenericEventLimits, GenericEventLookup, GenericEventReceipt,
+    GenericEventScope, Id, Observation, ObservationInput, ObservationKind, Pin, RejectReason,
     RetrieveOptions, RetrieveResult, ScopeIds,
 };
 
 #[cfg(feature = "client")]
 pub use kindling_client::{
-    Client, ClientConfig, ClientError, Spawner, Transport, DEFAULT_REQUEST_TIMEOUT,
+    AppendEventError, Client, ClientConfig, ClientError, ForgetEventError, GenericEventOptions,
+    LookupEventError, Spawner, Transport, DEFAULT_REQUEST_TIMEOUT,
 };
 
 #[cfg(feature = "spool")]
 pub use kindling_client::spool::{AppendOutcome, FlushReport, SpoolError, SpooledClient};
 
-#[cfg(feature = "client")]
 use std::time::Duration;
+
+/// How long [`Runtime::shutdown`] waits for an embedded daemon to stop: the
+/// daemon's 5 s connection drain plus room for in-flight keyed work, whose
+/// SQLite busy wait is capped at 1 s.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Keyed generic-event limits for a daemon the runtime starts.
+///
+/// They apply only to an embedded daemon this runtime starts, and to every
+/// project that daemon serves. A runtime that attaches to a daemon started
+/// elsewhere cannot change its limits:
+/// [`Runtime::generic_event_support`] reports whether they hold.
+///
+/// `#[non_exhaustive]`: start from [`Default`] and set the fields.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenericEventSettings {
+    /// Cap on live generic-event payload bytes per project. `None` means no
+    /// quota.
+    pub project_quota_bytes: Option<u64>,
+    /// Reject new keyed rows while free disk space is below this many bytes.
+    /// `None` keeps the daemon's 64 MiB default; `Some(0)` disables the floor.
+    pub low_disk_floor_bytes: Option<u64>,
+}
 
 /// How the runtime obtains a running daemon when the socket is not answering.
 ///
@@ -141,10 +167,15 @@ pub struct RuntimeConfig {
     pub spool_path: Option<PathBuf>,
     /// How to obtain the daemon. Defaults to [`SpawnStrategy::Embedded`].
     pub spawn: SpawnStrategy,
+    /// Keyed generic-event limits for a daemon this runtime starts.
+    pub generic_events: GenericEventSettings,
     /// Per-request budget of the runtime's client. Set it with
     /// [`with_request_timeout`](Self::with_request_timeout).
     #[cfg(feature = "client")]
     request_timeout: Duration,
+    /// Bound on [`Runtime::shutdown`]'s wait. Set it with
+    /// [`with_shutdown_timeout`](Self::with_shutdown_timeout).
+    shutdown_timeout: Duration,
 }
 
 impl RuntimeConfig {
@@ -160,8 +191,10 @@ impl RuntimeConfig {
             project_root: project_root.into(),
             spool_path: None,
             spawn: SpawnStrategy::default(),
+            generic_events: GenericEventSettings::default(),
             #[cfg(feature = "client")]
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         })
     }
 
@@ -179,8 +212,10 @@ impl RuntimeConfig {
             project_root: project_root.into(),
             spool_path: None,
             spawn: SpawnStrategy::Embedded,
+            generic_events: GenericEventSettings::default(),
             #[cfg(feature = "client")]
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
 
@@ -196,8 +231,10 @@ impl RuntimeConfig {
             project_root: project_root.into(),
             spool_path: None,
             spawn,
+            generic_events: GenericEventSettings::default(),
             #[cfg(feature = "client")]
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
 
@@ -245,6 +282,21 @@ impl RuntimeConfig {
         self.request_timeout
     }
 
+    /// Set how long [`Runtime::shutdown`] waits for an embedded daemon to stop
+    /// before it aborts the daemon and returns
+    /// [`RuntimeError::ShutdownTimedOut`]. The default is
+    /// [`DEFAULT_SHUTDOWN_TIMEOUT`] (10 s).
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
+    /// The bound on [`Runtime::shutdown`]'s wait (see
+    /// [`with_shutdown_timeout`](Self::with_shutdown_timeout)).
+    pub fn shutdown_timeout(&self) -> Duration {
+        self.shutdown_timeout
+    }
+
     /// The effective spool path: the configured one, or `<home>/spool.ndjson`.
     pub fn effective_spool_path(&self) -> PathBuf {
         self.spool_path
@@ -279,6 +331,55 @@ pub enum RuntimeError {
     #[cfg(feature = "client")]
     #[error(transparent)]
     Client(#[from] kindling_client::ClientError),
+
+    /// The embedded daemon did not stop within the shutdown bound, so the
+    /// runtime aborted it. Keyed work it had accepted may still be running.
+    #[error(
+        "the embedded daemon did not stop within {timeout:?}; it was aborted and keyed work may still be running"
+    )]
+    ShutdownTimedOut {
+        /// The bound that expired ([`RuntimeConfig::shutdown_timeout`]).
+        timeout: Duration,
+    },
+}
+
+/// Whether the daemon supports keyed generic events, from
+/// [`Runtime::generic_event_support`].
+#[cfg(feature = "client")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenericEventSupport {
+    /// The daemon advertises `generic-event@1` with these limits.
+    Supported {
+        /// The limits the daemon advertises.
+        limits: GenericEventLimits,
+        /// Whether the runtime's [`GenericEventSettings`] hold for this
+        /// daemon: it is this runtime's own embedded daemon and is running,
+        /// or it advertises the requested quota and no floor was requested
+        /// (a floor cannot be compared). Recomputed on every call.
+        settings_applied: bool,
+    },
+    /// The daemon does not advertise `generic-event@1` (0.4.x, or 0.5.x
+    /// before the feature is enabled).
+    Unsupported {
+        /// Why the feature is considered unsupported.
+        detail: String,
+    },
+}
+
+/// The daemon's per-project id for `project_root`: the first 12 hex
+/// characters of its SHA-256, as `kindling-store` derives it.
+#[cfg(feature = "client")]
+fn project_id_for(project_root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(project_root.as_bytes());
+    let mut id = String::with_capacity(12);
+    for byte in digest.iter().take(6) {
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
 }
 
 /// The schema version this runtime expects the daemon to report, taken from the
@@ -321,6 +422,16 @@ pub struct Runtime {
     /// Whether the embedded spawner actually ran (false ⇒ attached to a
     /// pre-existing daemon).
     spawn_flag: spawn::SpawnFlag,
+    /// The daemon's id for this runtime's project root.
+    project_id: String,
+    /// The requested settings, compared with the daemon's on every check.
+    generic_events: GenericEventSettings,
+    /// Limits from the last successful feature check. An unsupported answer
+    /// is not cached, so a later daemon that supports the feature is seen.
+    generic_event_limits: std::sync::Mutex<Option<GenericEventLimits>>,
+    /// Bound on [`shutdown`](Self::shutdown)'s wait for the embedded daemon.
+    #[cfg(feature = "embedded-daemon")]
+    shutdown_timeout: Duration,
 }
 
 #[cfg(feature = "client")]
@@ -391,7 +502,145 @@ impl Runtime {
             #[cfg(feature = "embedded-daemon")]
             server_handle,
             spawn_flag,
+            project_id: project_id_for(&config.project_root),
+            generic_events: config.generic_events,
+            generic_event_limits: std::sync::Mutex::new(None),
+            #[cfg(feature = "embedded-daemon")]
+            shutdown_timeout: config.shutdown_timeout,
         })
+    }
+
+    /// The daemon's id for this runtime's project root. It is the
+    /// `scope.project_id` of every receipt this runtime's writes return.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// Ask the daemon whether it supports keyed generic events, and whether
+    /// this runtime's [`GenericEventSettings`] hold for it.
+    pub async fn generic_event_support(&self) -> Result<GenericEventSupport, RuntimeError> {
+        let Some(limits) = self.client.generic_event_support().await? else {
+            return Ok(GenericEventSupport::Unsupported {
+                detail: "the daemon does not advertise generic-event@1".into(),
+            });
+        };
+        self.cache_limits(&limits);
+        let settings_applied = self.own_daemon_is_running()
+            || (limits.project_quota_bytes == self.generic_events.project_quota_bytes
+                && self.generic_events.low_disk_floor_bytes.is_none());
+        Ok(GenericEventSupport::Supported {
+            limits,
+            settings_applied,
+        })
+    }
+
+    /// Append a keyed generic event. Same contract as
+    /// [`Client::append_generic_event`], after a feature check: the first
+    /// write checks that the daemon supports the feature and rejects an
+    /// event over its advertised limits without sending it. Never spools.
+    #[allow(clippy::result_large_err)] // Same error type as the client method.
+    pub async fn append_generic_event(
+        &self,
+        event: &GenericEvent,
+        opts: &GenericEventOptions,
+    ) -> Result<GenericEventReceipt, AppendEventError> {
+        let limits = self.write_limits().await.map_err(|refusal| match refusal {
+            WriteRefusal::Unsupported(detail) => AppendEventError::Unsupported { detail },
+            WriteRefusal::Unavailable(message) => AppendEventError::Unavailable { message },
+        })?;
+        let actual = event.payload.len() as u64;
+        if actual > limits.max_payload_bytes {
+            return Err(AppendEventError::RejectedPayload(RejectReason::TooLarge {
+                limit: limits.max_payload_bytes,
+                actual,
+            }));
+        }
+        if let Some((field, message)) = over_key_limits(&limits, &event.schema_name, &event.key) {
+            return Err(AppendEventError::RejectedPayload(
+                RejectReason::InvalidEnvelope { field, message },
+            ));
+        }
+        self.client.append_generic_event(event, opts).await
+    }
+
+    /// Look up a keyed generic event. Same contract as
+    /// [`Client::lookup_generic_event`]; a daemon without the feature answers
+    /// [`LookupEventError::Unsupported`].
+    pub async fn lookup_generic_event(
+        &self,
+        schema_name: &str,
+        key: &str,
+        opts: &GenericEventOptions,
+    ) -> Result<GenericEventLookup, LookupEventError> {
+        self.client
+            .lookup_generic_event(schema_name, key, opts)
+            .await
+    }
+
+    /// Forget a keyed generic event. Same contract as
+    /// [`Client::forget_generic_event`], after the same feature check as
+    /// [`append_generic_event`](Self::append_generic_event).
+    pub async fn forget_generic_event(
+        &self,
+        schema_name: &str,
+        key: &str,
+        opts: &GenericEventOptions,
+    ) -> Result<GenericEventForget, ForgetEventError> {
+        let limits = self.write_limits().await.map_err(|refusal| match refusal {
+            WriteRefusal::Unsupported(detail) => ForgetEventError::Unsupported { detail },
+            WriteRefusal::Unavailable(message) => ForgetEventError::Unavailable { message },
+        })?;
+        if let Some((_, message)) = over_key_limits(&limits, schema_name, key) {
+            return Err(ForgetEventError::InvalidRequest {
+                code: "invalid_envelope".into(),
+                message,
+            });
+        }
+        self.client
+            .forget_generic_event(schema_name, key, opts)
+            .await
+    }
+
+    /// The limits a write is checked against: cached from the last
+    /// supported answer, or fetched now.
+    async fn write_limits(&self) -> Result<GenericEventLimits, WriteRefusal> {
+        if let Some(limits) = self.cached_limits() {
+            return Ok(limits);
+        }
+        match self.client.generic_event_support().await {
+            Ok(Some(limits)) => {
+                self.cache_limits(&limits);
+                Ok(limits)
+            }
+            Ok(None) => Err(WriteRefusal::Unsupported(
+                "the daemon does not advertise generic-event@1".into(),
+            )),
+            Err(err) => Err(WriteRefusal::Unavailable(err.to_string())),
+        }
+    }
+
+    fn cached_limits(&self) -> Option<GenericEventLimits> {
+        self.generic_event_limits
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn cache_limits(&self, limits: &GenericEventLimits) {
+        if let Ok(mut guard) = self.generic_event_limits.lock() {
+            *guard = Some(limits.clone());
+        }
+    }
+
+    fn own_daemon_is_running(&self) -> bool {
+        #[cfg(feature = "embedded-daemon")]
+        {
+            self.server_handle.holds_running_daemon()
+        }
+        #[cfg(not(feature = "embedded-daemon"))]
+        {
+            false
+        }
     }
 
     /// Borrow the underlying daemon client for reads and non-spooled ops
@@ -419,15 +668,66 @@ impl Runtime {
         self.spawn_flag.fired()
     }
 
-    /// Stop the runtime, aborting the embedded daemon task if this runtime
-    /// started one. Attached daemons (started elsewhere) are left running.
+    /// Stop the runtime and the embedded daemon, if this runtime started one.
+    /// Attached daemons (started elsewhere) are left running.
+    ///
+    /// First the runtime stops its spawner, so a clone of
+    /// [`client`](Self::client) cannot start a daemon nobody owns. Then it
+    /// asks the daemon to stop and waits, up to
+    /// [`RuntimeConfig::shutdown_timeout`], for it to finish in-flight
+    /// requests and keyed database work and release its socket and lock. If
+    /// the bound expires, the daemon task is aborted and
+    /// [`RuntimeError::ShutdownTimedOut`] is returned: keyed work may still be
+    /// running.
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
         #[cfg(feature = "embedded-daemon")]
         {
-            self.server_handle.abort_and_join().await;
+            if self
+                .server_handle
+                .shutdown(self.shutdown_timeout)
+                .await
+                .is_err()
+            {
+                return Err(RuntimeError::ShutdownTimedOut {
+                    timeout: self.shutdown_timeout,
+                });
+            }
         }
         Ok(())
     }
+}
+
+/// Why a runtime write did not reach the daemon.
+#[cfg(feature = "client")]
+enum WriteRefusal {
+    Unsupported(String),
+    Unavailable(String),
+}
+
+/// The field and message for a schema name or key over the advertised byte
+/// limits, as the daemon would report it (`invalid_envelope`).
+#[cfg(feature = "client")]
+fn over_key_limits(
+    limits: &GenericEventLimits,
+    schema_name: &str,
+    key: &str,
+) -> Option<(String, String)> {
+    if schema_name.len() > limits.max_schema_name_bytes as usize {
+        return Some((
+            "schemaName".into(),
+            format!(
+                "schemaName is longer than {} bytes",
+                limits.max_schema_name_bytes
+            ),
+        ));
+    }
+    if key.len() > limits.max_key_bytes as usize {
+        return Some((
+            "key".into(),
+            format!("key is longer than {} bytes", limits.max_key_bytes),
+        ));
+    }
+    None
 }
 
 /// Build the [`Spawner`] for `config`'s [`SpawnStrategy`], honouring the
@@ -454,8 +754,14 @@ fn build_spawner(
                     idle_timeout: Duration::from_secs(60 * 60),
                     transport: kindling_server::Transport::default(),
                 };
+                let mut options = kindling_server::ServeOptions::default();
+                options.generic_events.project_quota_bytes =
+                    config.generic_events.project_quota_bytes;
+                options.generic_events.low_disk_floor_bytes =
+                    config.generic_events.low_disk_floor_bytes;
                 Ok(spawn::embedded_spawner(
                     server_config,
+                    options,
                     server_handle,
                     spawn_flag,
                 ))
@@ -483,5 +789,40 @@ fn build_spawner(
             }
         }
         SpawnStrategy::AttachOnly => Ok(spawn::attach_only_spawner(spawn_flag)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_event_settings_and_the_shutdown_bound_need_no_features() {
+        let mut config =
+            RuntimeConfig::with_home("/tmp/home", "/tmp/project", SpawnStrategy::AttachOnly)
+                .with_shutdown_timeout(Duration::from_secs(2));
+        config.generic_events.project_quota_bytes = Some(1);
+        config.generic_events.low_disk_floor_bytes = Some(0);
+        assert_eq!(config.shutdown_timeout(), Duration::from_secs(2));
+        assert_eq!(
+            RuntimeConfig::embedded("/tmp/project").shutdown_timeout(),
+            DEFAULT_SHUTDOWN_TIMEOUT
+        );
+        assert_eq!(
+            RuntimeConfig::embedded("/tmp/project").generic_events,
+            GenericEventSettings::default()
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn project_id_matches_the_store() {
+        for root in ["/tmp/project", "", "C:\\work\\repo", "/home/ü/repo"] {
+            assert_eq!(
+                project_id_for(root),
+                kindling_store::project_id(root),
+                "{root:?}"
+            );
+        }
     }
 }
