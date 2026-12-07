@@ -59,6 +59,25 @@ revision 9. `schema/version.json` reports revision 9, with `minReader` and
 revision from `schema/version.json`, not a literal 7. The spec's examples can be
 corrected when 015d's docs sweep touches them.
 
+### ISS-007: No reconnect signal for the runtime re-check
+
+| Field      | Value                                 |
+| ---------- | ------------------------------------- |
+| Status     | Open                                  |
+| Severity   | Medium                                |
+| Discovered | KINTEG-015d investigation, 2026-12-07 |
+| Module     | 06-downstream-integration-surface     |
+
+**Context:** The spec requires `kindling-runtime` to re-check
+`generic-event@1` support "after any reconnect". The client connects once per
+request and exposes no reconnect or daemon-identity signal, so the requirement
+cannot be met as written.
+
+**Impact:** Without a signal, the runtime's `settings_applied` and cached limits
+can go stale after a daemon is replaced. Receipts stay correct. Tracked as
+[KINTEG-016](./modules/06-downstream-integration-surface.aps.md#kinteg-016-daemon-instance-signal-for-the-runtimes-re-check-after-reconnect),
+which KINTEG-015d's runtime facade depends on.
+
 ## Questions
 
 No new product decision is made by the cleanup. The GH-215 and deferred

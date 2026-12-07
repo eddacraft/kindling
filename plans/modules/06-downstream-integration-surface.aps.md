@@ -291,15 +291,79 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
     matching the receipt; a lookup under a different root returning `notFound`;
     shutdown waiting for in-flight work; the negative tests.
   - `cargo clippy -p kindling-runtime --all-features -- -D warnings`
-  - `cargo test -p eddacraft-kindling --features test-failpoints` (the crash
-    suite) on Linux, macOS and Windows.
+  - `cargo test -p kindling-store -p kindling-server --features test-failpoints`
+    (the crash suite) on Linux and macOS, and its `failpoints` test target over
+    TCP on Windows. Each crash test asserts that the daemon process died at the
+    named failpoint. The nightly Linux crash workflow exists and runs against a
+    release `kindling` binary
+    ([Test plan](../specs/2026-11-18-generic-event-keyed-append-design.md#test-and-validation-plan)).
   - The forget tests in `cargo test -p kindling-server` and
     `cargo test -p kindling-client`.
   - `python3 scripts/check-release-docs.py`
-- **Dependencies:** KINTEG-015c (merged, #432)
+- **Dependencies:** KINTEG-015c (merged, #432); KINTEG-016 for the runtime's
+  re-check after reconnect (see [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check))
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
 - **Status:** Ready
+
+### KINTEG-016: Daemon instance signal for the runtime's re-check after reconnect
+
+- **Intent:** `kindling-runtime` can tell that a different daemon process now
+  answers, so it re-checks `generic-event@1` support and `settings_applied`
+  after a reconnect, as the spec requires.
+- **Problem:** The spec says the runtime "checks before the first write and
+  after any reconnect"
+  ([Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)).
+  The client opens one connection per request with no pooling
+  (`crates/kindling-client/src/transport.rs:3`), so it has no reconnect event.
+  It knows only when its own spawner fires. It cannot see a daemon that was
+  replaced from outside, for example when the runtime's daemon idles out and a
+  hook or `kindling serve` starts another. Health carries nothing unique to the
+  daemon process: `Capability` has version, schema stamps, storage path, kinds
+  and features (`crates/kindling-types/src/capability.rs:48`).
+- **Why it matters:** Correctness of a write does not depend on it. A 0.4
+  daemon answers the keyed routes with a bare 404 (`Unsupported`), and any 0.5
+  daemon applies its own quota and floor, so a receipt is always real. What
+  goes stale is what the runtime reports: `settings_applied` and the cached
+  limits. A stale `maxPayloadBytes` is safe, because it never decreases within
+  `@1`.
+- **Options:**
+  1. **Client-only spawn counter.** `Client` counts the times its spawner
+     fired. No wire change, but it misses a daemon replaced from outside.
+  2. **Daemon instance id (recommended).** Each `serve` process makes a random
+     id at start. Every response carries it in an additive
+     `X-Kindling-Instance` header, and health carries it as
+     `instanceId`. `Client` records the last id it saw. The runtime re-checks
+     support before a keyed write when that id differs from the one it last
+     checked, or when a header is missing (a 0.4 daemon). The header is the
+     additive part. A new `Capability` field breaks struct literals, because
+     `Capability` has pub fields and is not `#[non_exhaustive]`; 0.5.0 is a 0.x
+     minor, so this is allowed but must be stated.
+  3. **Health call before every keyed write.** No new surface, but it adds a
+     round trip to every write, and it still races a replacement between the
+     check and the write.
+- **Residual:** Any option leaves a window in which the daemon is replaced
+  between the check and the write. Because writes stay correct (see above), the
+  runtime reports the change on its next support check instead of blocking.
+  A failed re-check during recovery returns `Indeterminate`, as the spec
+  already says.
+- **Expected Outcome:** The option is chosen by a design council and recorded in
+  the spec. `Client` exposes the signal. `Runtime` re-checks support and
+  `settings_applied` when it changes. Tests cover an own spawn, a replacement
+  from outside (0.5 to 0.5 with a different quota), a replacement by a 0.4-like
+  daemon without the header, and a daemon that stays the same (no extra health
+  call).
+- **Validation:** `cargo test -p kindling-client`, `cargo test -p
+  kindling-server` (header present on every route, including errors and 404),
+  `cargo test -p kindling-runtime --all-features`,
+  `cargo test -p kindling-types --features ts-rs` with no bindings drift,
+  `cargo clippy --all-targets --all-features -- -D warnings`,
+  `python3 scripts/check-release-docs.py`.
+- **Dependencies:** none upstream. KINTEG-015d's runtime facade depends on it.
+- **Repositories:** `eddacraft/kindling`
+- **Confidence:** medium. Option 2 touches the public wire and API surface
+  (the CONTRIBUTING "Discuss first" lane).
+- **Status:** Draft
 
 ### KINTEG-015e: Release prep and 0.5.0 publication
 
@@ -325,8 +389,9 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - `cargo package --workspace`
   - The scratch crate runs commit, restart and lookup against the packaged
     crates.
-  - `cargo test -p eddacraft-kindling --features test-failpoints` passes on the
-    release commit.
+  - `cargo test -p kindling-store -p kindling-server --features test-failpoints`
+    passes on ubuntu, macOS and Windows at the release commit, shown by a
+    manually dispatched run whose head is the release commit.
   - `DRY_RUN=1 scripts/publish.sh`
   - `python3 scripts/check-release-docs.py`
   - Then `scripts/publish.sh`, followed by the post-publish scratch install.
