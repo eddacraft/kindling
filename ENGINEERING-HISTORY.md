@@ -29,6 +29,21 @@ at each release; older distribution approaches may now be superseded.
   `test-advertise` is the only way the daemon advertises the capability in
   this slice. Forget routing and runtime support are tracked by KINTEG-015d.
 
+- **Keyed generic-event forget route and client method (KINTEG-015d, first
+  slice).** `POST /v1/generic-events/forget` runs on the keyed path: the same
+  per-project permit, writer admission and blocking task as append, with the
+  service's busy wait capped by the request's remaining open budget
+  (`forget_generic_event_with_busy_timeout`). Task failures map as append does:
+  an open that never ran is `commit_failed`, and a lost worker is
+  `commit_indeterminate`. `Client::forget_generic_event` returns
+  `ForgetEventError`. A server 4xx, `store_busy` or `commit_failed` is terminal
+  and means no tombstone was written. `commit_indeterminate`, any other 5xx, an
+  invalid 200 body, or a transport failure or deadline after the first byte
+  triggers exactly one identical re-send, on which only a valid `redacted` or
+  `notFound` is terminal. The capability stays behind `test-advertise`; the
+  runtime facade, crash tests and advertising follow in later KINTEG-015d
+  slices.
+
 - **`generic-event@1` wire types, detector rule table, digest framing, and additive schema revision 7 (KINTEG-015a, D-011).**
   Added `GenericEvent`, `GenericEventScope`, `GenericEventReceipt`,
   `GenericEventLookup`, `GenericEventForget`, `GenericEventLimits`,

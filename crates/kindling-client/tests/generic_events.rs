@@ -2,9 +2,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use kindling_client::{
-    AppendEventError, Client, ClientConfig, CommitFailure, ConflictKind, GenericEvent,
-    GenericEventLookup, GenericEventOptions, LookupEventError, RejectReason, ScopeIds, Spawner,
-    Transport, EXPECTED_SCHEMA_VERSION,
+    AppendEventError, Client, ClientConfig, CommitFailure, ConflictKind, ForgetEventError,
+    GenericEvent, GenericEventForget, GenericEventLookup, GenericEventOptions, LookupEventError,
+    RejectReason, ScopeIds, Spawner, Transport, EXPECTED_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -522,5 +522,221 @@ async fn health_tolerates_unknown_entries_and_only_types_supported_limits() {
     let limits = client.generic_event_support().await.unwrap().unwrap();
     assert_eq!(limits.max_payload_bytes, 262_144);
     assert_eq!(limits.secret_detector_version, 1);
+    server.await.unwrap();
+}
+
+fn redacted() -> Value {
+    json!({ "state": "redacted", "receipt": receipt(), "redactedAt": 42 })
+}
+
+async fn forget(client: &Client) -> Result<GenericEventForget, ForgetEventError> {
+    let opts = GenericEventOptions::default().with_attempt_timeout(Duration::from_millis(300));
+    client
+        .forget_generic_event("example.audit", "run/entry", &opts)
+        .await
+}
+
+#[tokio::test]
+async fn forget_without_a_connection_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        forget(&client(dir.path())).await,
+        Err(ForgetEventError::Unavailable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn forget_maps_terminal_results_without_resending() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = listener(dir.path()).await;
+    let redacted_body = redacted().to_string();
+    let responses: Vec<(u16, String)> = vec![
+        (200, redacted_body),
+        (200, r#"{"state":"notFound"}"#.into()),
+        (
+            400,
+            r#"{"code":"invalid_envelope","details":{"field":"key"}}"#.into(),
+        ),
+        (404, String::new()),
+        (405, String::new()),
+        (
+            403,
+            r#"{"code":"not_allowed","error":"test payload"}"#.into(),
+        ),
+        (503, r#"{"code":"store_busy"}"#.into()),
+        (500, r#"{"code":"commit_failed"}"#.into()),
+    ];
+    let count = responses.len();
+    let server = tokio::spawn(async move {
+        for (status, body) in responses {
+            let (stream, head, request_body) = request(&listener).await;
+            assert!(head.starts_with("POST /v1/generic-events/forget HTTP/1.1"));
+            assert!(head.contains(&format!("x-kindling-project: {PROJECT}")));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request_body).unwrap(),
+                json!({"schemaName":"example.audit","key":"run/entry"}),
+            );
+            reply(stream, status, &body).await;
+        }
+        assert_no_request(&listener).await;
+    });
+
+    let client = client(dir.path());
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        results.push(forget(&client).await);
+    }
+    server.await.unwrap();
+
+    let mut results = results.into_iter();
+    assert!(matches!(
+        results.next().unwrap(),
+        Ok(GenericEventForget::Redacted { receipt, redacted_at: 42 }) if receipt.event_id == "event-1"
+    ));
+    assert_eq!(results.next().unwrap(), Ok(GenericEventForget::NotFound));
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(ForgetEventError::InvalidRequest { code, .. }) if code == "invalid_envelope"
+    ));
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(ForgetEventError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(ForgetEventError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(ForgetEventError::InvalidRequest { code, message })
+            if code == "not_allowed" && !message.contains("test payload")
+    ));
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(ForgetEventError::FailedCommit {
+            kind: CommitFailure::Busy,
+            ..
+        })
+    ));
+    assert!(matches!(
+        results.next().unwrap(),
+        Err(ForgetEventError::FailedCommit {
+            kind: CommitFailure::Storage,
+            ..
+        })
+    ));
+}
+
+/// How the first attempt of an ambiguous forget ends.
+#[derive(Clone, Copy, Debug)]
+enum Ambiguous {
+    Indeterminate,
+    UnknownServerError,
+    InvalidSuccessBody,
+    DropAfterSend,
+    Deadline,
+}
+
+#[tokio::test]
+async fn ambiguous_forget_resends_once_and_accepts_either_terminal_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = listener(dir.path()).await;
+    let cases = [
+        (Ambiguous::Indeterminate, redacted().to_string()),
+        (Ambiguous::UnknownServerError, redacted().to_string()),
+        (Ambiguous::InvalidSuccessBody, redacted().to_string()),
+        (
+            Ambiguous::DropAfterSend,
+            r#"{"state":"notFound"}"#.to_string(),
+        ),
+        (Ambiguous::Deadline, redacted().to_string()),
+    ];
+    let server = tokio::spawn(async move {
+        for (first, answer) in cases {
+            let (stream, _, original) = request(&listener).await;
+            let _held = match first {
+                Ambiguous::Indeterminate => {
+                    reply(stream, 500, r#"{"code":"commit_indeterminate"}"#).await;
+                    None
+                }
+                Ambiguous::UnknownServerError => {
+                    reply(stream, 502, "").await;
+                    None
+                }
+                Ambiguous::InvalidSuccessBody => {
+                    reply(stream, 200, r#"{"state":"gone"}"#).await;
+                    None
+                }
+                Ambiguous::DropAfterSend => {
+                    drop(stream);
+                    None
+                }
+                Ambiguous::Deadline => Some(stream),
+            };
+            let (stream, _, resent) = request(&listener).await;
+            assert_eq!(resent, original, "{first:?}: the re-send must be identical");
+            reply(stream, 200, &answer).await;
+        }
+        assert_no_request(&listener).await;
+    });
+
+    let client = client(dir.path());
+    for expected_redacted in [true, true, true, false, true] {
+        let result = forget(&client).await;
+        if expected_redacted {
+            assert!(
+                matches!(result, Ok(GenericEventForget::Redacted { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result, Ok(GenericEventForget::NotFound));
+        }
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_forget_resend_that_is_not_terminal_is_indeterminate() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = listener(dir.path()).await;
+    let resends: [(u16, &str); 7] = [
+        (404, ""),
+        (
+            400,
+            r#"{"code":"invalid_envelope","details":{"field":"key"}}"#,
+        ),
+        (401, ""),
+        (503, r#"{"code":"store_busy"}"#),
+        (500, r#"{"code":"commit_failed"}"#),
+        (500, r#"{"code":"commit_indeterminate"}"#),
+        (200, r#"{"state":"found"}"#),
+    ];
+    let server = tokio::spawn(async move {
+        for (status, body) in resends {
+            let (stream, _, _) = request(&listener).await;
+            reply(stream, 500, r#"{"code":"commit_indeterminate"}"#).await;
+            let (stream, _, _) = request(&listener).await;
+            reply(stream, status, body).await;
+        }
+        // A re-send that fails at the transport is indeterminate too.
+        let (stream, _, _) = request(&listener).await;
+        reply(stream, 500, r#"{"code":"commit_indeterminate"}"#).await;
+        let (stream, _, _) = request(&listener).await;
+        drop(stream);
+        assert_no_request(&listener).await;
+    });
+
+    let client = client(dir.path());
+    for (status, _) in resends {
+        let result = forget(&client).await;
+        assert!(
+            matches!(&result, Err(ForgetEventError::Indeterminate { message }) if message.contains(&status.to_string())),
+            "re-send answered HTTP {status}: {result:?}"
+        );
+    }
+    assert!(matches!(
+        forget(&client).await,
+        Err(ForgetEventError::Indeterminate { .. })
+    ));
     server.await.unwrap();
 }

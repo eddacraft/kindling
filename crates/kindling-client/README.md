@@ -53,16 +53,25 @@ async fn main() -> Result<(), kindling_client::ClientError> {
 
 ## Keyed generic events
 
-`Client::append_generic_event` and `Client::lookup_generic_event` use
-`GenericEventOptions` to set a deadline per attempt (three seconds by
-default). An ambiguous append triggers one resend of the same envelope and
-key. If the resend cannot confirm a receipt or conflict, the caller receives
-`AppendEventError::Indeterminate` and can retry with the same key. Lookup makes
-one attempt. Keyed appends never use the observation spool.
+`Client::append_generic_event`, `Client::lookup_generic_event` and
+`Client::forget_generic_event` use `GenericEventOptions` to set a deadline per
+attempt (three seconds by default). An ambiguous append triggers one resend of
+the same envelope and key. If the resend cannot confirm a receipt or conflict,
+the caller receives `AppendEventError::Indeterminate` and can retry with the
+same key. Lookup makes one attempt. Keyed appends never use the observation
+spool.
 
-`Client::generic_event_support` reads the daemon's advertised limits. For
-KINTEG-015c, the server advertises the capability in builds with
-`test-advertise`. Regular builds will advertise it when the full contract ships.
+Forget clears the payload and keeps the key reserved, so a later append under
+that key returns `ConflictKind::Redacted`. A repeat forget returns the original
+`redactedAt`. An ambiguous forget is sent once more; only `redacted` or
+`notFound` settles it, and anything else returns
+`ForgetEventError::Indeterminate`, after which forgetting the same key again is
+safe. Forget is logical: residual bytes can remain in the database's free
+pages and WAL, in backups and in earlier export bundles.
+
+`Client::generic_event_support` reads the daemon's advertised limits. Until
+the full contract ships, the server advertises the capability only in builds
+with `test-advertise`.
 
 ## Timeouts
 

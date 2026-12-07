@@ -12,12 +12,13 @@ use thiserror::Error;
 
 use crate::transport::{self, AttemptFailure, OutgoingRequest, RawResponse};
 use crate::{
-    Client, ClientError, CommitFailure, ConflictKind, GenericEvent, GenericEventLimits,
-    GenericEventLookup, GenericEventReceipt, RejectReason,
+    Client, ClientError, CommitFailure, ConflictKind, GenericEvent, GenericEventForget,
+    GenericEventLimits, GenericEventLookup, GenericEventReceipt, RejectReason,
 };
 
 const EVENTS: &str = "/v1/generic-events";
 const LOOKUP: &str = "/v1/generic-events/lookup";
+const FORGET: &str = "/v1/generic-events/forget";
 
 /// Per-attempt deadline for keyed generic-event operations.
 #[non_exhaustive]
@@ -92,6 +93,29 @@ pub enum LookupEventError {
     /// The daemon could not confirm the row, or the exchange failed after send.
     #[error("generic event lookup failed ({reason}): {message}")]
     FailedLookup { reason: String, message: String },
+}
+
+/// Errors from forgetting a keyed generic event.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ForgetEventError {
+    /// The daemon does not support the route.
+    #[error("generic event forget unsupported: {detail}")]
+    Unsupported { detail: String },
+    /// No request bytes were sent.
+    #[error("generic event forget unavailable: {message}")]
+    Unavailable { message: String },
+    /// The daemon rejected the request.
+    #[error("invalid generic event forget ({code}): {message}")]
+    InvalidRequest { code: String, message: String },
+    /// The daemon explicitly confirmed no tombstone was written.
+    #[error("generic event forget failed ({kind:?}): {message}")]
+    FailedCommit {
+        kind: CommitFailure,
+        message: String,
+    },
+    /// No terminal reply was obtained. Forgetting the same key again is safe.
+    #[error("generic event forget indeterminate: {message}")]
+    Indeterminate { message: String },
 }
 
 impl Client {
@@ -169,19 +193,11 @@ impl Client {
         key: &str,
         opts: &GenericEventOptions,
     ) -> Result<GenericEventLookup, LookupEventError> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Lookup<'a> {
-            schema_name: &'a str,
-            key: &'a str,
-        }
-
-        let body = serde_json::to_string(&Lookup { schema_name, key }).map_err(|_| {
-            LookupEventError::InvalidRequest {
+        let body =
+            key_request_body(schema_name, key).map_err(|_| LookupEventError::InvalidRequest {
                 code: "invalid_envelope".into(),
                 message: "could not encode lookup request".into(),
-            }
-        })?;
+            })?;
         let raw = self
             .generic_request(LOOKUP, body, opts)
             .await
@@ -223,6 +239,49 @@ impl Client {
         } else {
             Err(lookup_failed("transport", message))
         }
+    }
+
+    /// Forget a keyed generic event in the current project, keeping its key
+    /// reserved. Forget is idempotent: a repeat returns the original
+    /// `redactedAt`. After an ambiguous result it re-sends once, and only
+    /// `redacted` or `notFound` settles it.
+    pub async fn forget_generic_event(
+        &self,
+        schema_name: &str,
+        key: &str,
+        opts: &GenericEventOptions,
+    ) -> Result<GenericEventForget, ForgetEventError> {
+        let body =
+            key_request_body(schema_name, key).map_err(|_| ForgetEventError::InvalidRequest {
+                code: "invalid_envelope".into(),
+                message: "could not encode forget request".into(),
+            })?;
+        let result = match self.generic_request(FORGET, body.clone(), opts).await {
+            Ok(raw) => forget_result(raw),
+            Err(failure) if !failure.sent => Err(ForgetEventError::Unavailable {
+                message: failure.message.into(),
+            }),
+            Err(failure) => Err(forget_indeterminate(failure.message)),
+        };
+        if !matches!(result, Err(ForgetEventError::Indeterminate { .. })) {
+            return result;
+        }
+
+        // Only a valid forget answer settles an ambiguous forget. Any other
+        // result could have come from a different, restarted daemon.
+        let raw = self
+            .generic_request(FORGET, body, opts)
+            .await
+            .map_err(|failure| forget_indeterminate(format!("re-send {}", failure.message)))?;
+        if raw.status == StatusCode::OK {
+            if let Ok(answer) = serde_json::from_slice(&raw.body) {
+                return Ok(answer);
+            }
+        }
+        Err(forget_indeterminate(format!(
+            "re-send returned HTTP {}",
+            raw.status.as_u16()
+        )))
     }
 
     async fn generic_request(
@@ -340,6 +399,54 @@ fn append_result(raw: RawResponse, actual: u64) -> Result<GenericEventReceipt, A
             indeterminate(message)
         }
     }))
+}
+
+/// The `{schemaName, key}` body shared by lookup and forget.
+fn key_request_body(schema_name: &str, key: &str) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct KeyRequest<'a> {
+        schema_name: &'a str,
+        key: &'a str,
+    }
+
+    serde_json::to_string(&KeyRequest { schema_name, key })
+}
+
+fn forget_result(raw: RawResponse) -> Result<GenericEventForget, ForgetEventError> {
+    let status = raw.status;
+    if status == StatusCode::OK {
+        // A success without a valid answer may still have written the tombstone.
+        return serde_json::from_slice(&raw.body)
+            .map_err(|_| forget_indeterminate("daemon returned an invalid forget answer"));
+    }
+    let error = WireError::parse(&raw);
+    let message = http_message(status);
+    Err(match (status, error.code.as_str()) {
+        (StatusCode::SERVICE_UNAVAILABLE, "store_busy") => ForgetEventError::FailedCommit {
+            kind: CommitFailure::Busy,
+            message: "daemon store is busy".into(),
+        },
+        (StatusCode::INTERNAL_SERVER_ERROR, "commit_failed") => ForgetEventError::FailedCommit {
+            kind: CommitFailure::Storage,
+            message: "daemon storage rejected the tombstone".into(),
+        },
+        (status, _) if absent_route(status, &error) => {
+            ForgetEventError::Unsupported { detail: message }
+        }
+        (status, _) if status.is_client_error() => ForgetEventError::InvalidRequest {
+            code: error.reportable_code().into(),
+            message,
+        },
+        // `commit_indeterminate` and any other 5xx: the outcome is unknown.
+        _ => forget_indeterminate(message),
+    })
+}
+
+fn forget_indeterminate(message: impl Into<String>) -> ForgetEventError {
+    ForgetEventError::Indeterminate {
+        message: message.into(),
+    }
 }
 
 fn absent_route(status: StatusCode, error: &WireError) -> bool {
