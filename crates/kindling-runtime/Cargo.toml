@@ -19,11 +19,13 @@ kindling-client = { path = "../kindling-client", version = "0.4.1", optional = t
 kindling-server = { path = "../kindling-server", version = "0.4.1", optional = true }
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
 thiserror = "2"
+# Runtime::project_id: the daemon's per-project id, sha256(project_root)[:12].
+sha2 = { version = "0.11", optional = true }
 
 [features]
 default = ["client", "spool", "embedded-daemon"]
 # HTTP client surface (the daemon-backed Rust SDK).
-client = ["dep:kindling-client"]
+client = ["dep:kindling-client", "dep:sha2"]
 # Promote SpooledClient (durable emit) as the primary append path.
 spool = ["client", "kindling-client/spool"]
 # In-process `kindling-server` started on a tokio task — no `kindling` on PATH.
@@ -39,6 +41,9 @@ all-features = true
 
 [dev-dependencies]
 kindling-store = { path = "../kindling-store", version = "0.4.1" }
+# Tests need daemons that advertise generic-event@1 before 0.5.0 turns it on.
+kindling-server = { path = "../kindling-server", version = "0.4.1", features = ["test-advertise"] }
+serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 

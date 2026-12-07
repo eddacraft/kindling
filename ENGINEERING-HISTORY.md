@@ -15,6 +15,33 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Runtime facade for keyed generic events (KINTEG-015d slice 2b, council
+  plan-551b78ef).** The embedded spawner now starts `serve_with_options` with
+  the runtime's `GenericEventSettings` mapped to the server's settings, and a
+  fresh serve control per start; the slot keeps each daemon's `ServeHandle`
+  next to its task. `settings_applied` is true only while the slot holds a
+  task that is not finished and whose handle is ready (it holds the PID lock
+  and listener), or when the advertised quota equals the requested one and no
+  floor was requested. It is never derived from the spawn flag, because an
+  embedded daemon can lose the lock race or idle out and be replaced
+  (`ServeHandle::is_ready` was added for this). Writes check support first and
+  cache the limits from a supported answer (an unsupported answer clears the
+  cache), then check schema names, keys and payloads locally, in the daemon's
+  order and with its error shapes. A cached limit never rejects on its own:
+  a write it would refuse triggers one fresh support check, and only the
+  current limits reject it (KINTEG-016 constraint from #451 review: cached
+  capabilities must not prevent discovery). Steady state adds no health call. `Runtime::shutdown` closes the
+  embedded slot first, so a cloned client's spawner refuses, then requests
+  shutdown and waits up to the configured bound; on expiry it aborts and joins
+  the task and returns `ShutdownTimedOut`. `SpawnStrategy::External` keeps
+  `Spawner::Command`: its daemon is a detached process the runtime never owns,
+  so there is nothing for shutdown to close. `Runtime::project_id` trims the
+  root and hashes it as `kindling-store` does (`sha2`, behind the `client`
+  feature), because the daemon trims the project header. kindling-runtime's
+  `test-advertise` dev-dependency on kindling-server unifies into every
+  workspace test build, so CI now also runs `cargo test -p kindling-server` on
+  its own to keep the default-off assertions running. Detecting a
+  daemon replacement before a write waits for KINTEG-016 (ISS-007).
 - **Keyed append crash suite (KINTEG-015d slice 3, council plan-551b78ef).**
   `kindling-service` gains a non-default `test-failpoints` feature (not
   semver-covered, never enabled in a release) that ends the process with
@@ -65,7 +92,7 @@ at each release; older distribution approaches may now be superseded.
   the PID guard. A connection still open past the bound keeps its hyper task
   and router, so serve first sets a closed bit in the same atomic word as the
   in-flight count: the activity middleware admits a request only while the bit
-  is clear (one `fetch_update`), and answers `503` after it, so nothing new
+  is clear (a compare-exchange loop), and answers `503` after it, so nothing new
   starts after the drain check. Work already admitted can still start keyed
   tasks until it leaves. Keyed tasks on the blocking pool outlive an aborted handler;
   releasing the lock first would let a new daemon open the database while an
