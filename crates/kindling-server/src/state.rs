@@ -815,6 +815,9 @@ impl Drop for ReaderLease<'_> {
 /// Tracks in-flight request count and last-activity time for idle shutdown.
 #[derive(Debug)]
 pub struct Activity {
+    /// In-flight requests and keyed tasks in the low bits, plus [`CLOSED`] once
+    /// serve stops admitting requests. One word, so admission and closing
+    /// cannot interleave with the drain check.
     in_flight: AtomicU64,
     /// Woken whenever the in-flight count drops to zero.
     drained: Notify,
@@ -832,11 +835,20 @@ pub(crate) struct RequestGuard {
 }
 
 impl RequestGuard {
+    /// Track work started on behalf of a request that is already admitted.
     pub(crate) fn new(activity: Arc<Activity>) -> Self {
         activity.enter();
         Self { activity }
     }
+
+    /// Admit a new request, or return `None` once serve has closed admission.
+    pub(crate) fn admit(activity: Arc<Activity>) -> Option<Self> {
+        activity.try_enter().then(|| Self { activity })
+    }
 }
+
+/// Set in [`Activity::in_flight`] once serve stops admitting requests.
+const CLOSED: u64 = 1 << 63;
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
@@ -864,6 +876,39 @@ impl Activity {
         self.last_active_ms.store(self.now_ms(), Ordering::SeqCst);
     }
 
+    /// [`enter`](Self::enter), unless admission is closed.
+    fn try_enter(&self) -> bool {
+        // A compare-exchange loop: `fetch_update` is deprecated on the pinned
+        // toolchain and its replacement is newer than the MSRV.
+        let mut current = self.in_flight.load(Ordering::SeqCst);
+        loop {
+            if current & CLOSED != 0 {
+                return false;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.last_active_ms.store(self.now_ms(), Ordering::SeqCst);
+        true
+    }
+
+    /// Stop admitting requests. Work already admitted keeps running and can
+    /// still start keyed tasks; [`drained`](Self::drained) waits for it.
+    pub(crate) fn close(&self) {
+        self.in_flight.fetch_or(CLOSED, Ordering::SeqCst);
+    }
+
+    fn count(&self) -> u64 {
+        self.in_flight.load(Ordering::SeqCst) & !CLOSED
+    }
+
     /// Mark the end of a request: touch last-active, then drop in-flight.
     ///
     /// Last-activity is published before the count drops so a concurrent
@@ -881,7 +926,7 @@ impl Activity {
         if let Some(observe) = interleaved {
             observe(self);
         }
-        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) & !CLOSED == 1 {
             self.drained.notify_waiters();
         }
     }
@@ -894,7 +939,7 @@ impl Activity {
             // Register before checking, so a leave between the check and the
             // await still wakes this waiter.
             notified.as_mut().enable();
-            if self.in_flight.load(Ordering::SeqCst) == 0 {
+            if self.count() == 0 {
                 return;
             }
             notified.await;
@@ -910,13 +955,13 @@ impl Activity {
     /// Requests currently in flight.
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> u64 {
-        self.in_flight.load(Ordering::SeqCst)
+        self.count()
     }
 
     /// Whether the daemon has been idle (no in-flight, no recent activity) for
     /// at least `timeout`.
     pub fn is_idle_for(&self, timeout: Duration) -> bool {
-        if self.in_flight.load(Ordering::SeqCst) > 0 {
+        if self.count() > 0 {
             return false;
         }
         let idle_ms = self
@@ -971,6 +1016,43 @@ mod tests {
         // Brand new: last_active = 0, but elapsed grows. With a zero timeout we
         // are immediately "idle".
         assert!(a.is_idle_for(Duration::from_millis(0)));
+    }
+
+    #[test]
+    fn closing_refuses_new_requests_but_keeps_admitted_work_in_flight() {
+        let a = Arc::new(Activity::new());
+        let admitted = RequestGuard::admit(Arc::clone(&a)).expect("open admits");
+        a.close();
+        assert!(RequestGuard::admit(Arc::clone(&a)).is_none());
+        // An admitted request can still start a keyed task after close.
+        let task = RequestGuard::new(Arc::clone(&a));
+        assert_eq!(a.in_flight(), 2);
+        assert!(!a.is_idle_for(Duration::from_millis(0)));
+        drop(admitted);
+        drop(task);
+        assert_eq!(a.in_flight(), 0);
+        assert!(
+            RequestGuard::admit(Arc::clone(&a)).is_none(),
+            "close is final"
+        );
+    }
+
+    #[tokio::test]
+    async fn drained_waits_for_work_admitted_before_close() {
+        let a = Arc::new(Activity::new());
+        let admitted = RequestGuard::admit(Arc::clone(&a)).unwrap();
+        a.close();
+        let waiter = tokio::spawn({
+            let a = Arc::clone(&a);
+            async move { a.drained().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        drop(admitted);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the last leave after close wakes the drain")
+            .unwrap();
     }
 
     #[test]

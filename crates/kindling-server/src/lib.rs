@@ -45,6 +45,15 @@
 //! in-flight and no recent requests, then removes the socket and PID file and
 //! releases the lock. The lock file itself is never deleted.
 //!
+//! [`serve_with_options`] adds daemon-wide [`ServeOptions`] and a per-call
+//! [`ServeControl`] from [`serve_control`]: its [`ServeHandle`] learns when the
+//! daemon holds the lock and listener, and can request shutdown. On every exit
+//! after the listener is bound, serve stops accepting connections, gives open
+//! connections up to [`CONNECTION_DRAIN`] after a shutdown request, refuses any
+//! request that arrives after that with `503`, and waits for in-flight requests
+//! and keyed database work to finish. Only then does it remove the socket or
+//! port file and release the lock.
+//!
 //! # Abandoned session capsules
 //!
 //! A Claude Code hook `session` capsule (intent
@@ -206,7 +215,16 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
             move |req, next: axum::middleware::Next| {
                 let activity = Arc::clone(&activity);
                 async move {
-                    let _request = state::RequestGuard::new(activity);
+                    // A connection can outlive serve's drain bound, and with
+                    // it this router. Once serve has closed admission, refuse
+                    // the request rather than run it after the lock is gone.
+                    let Some(_request) = state::RequestGuard::admit(activity) else {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({ "error": "daemon is shutting down" })),
+                        )
+                            .into_response();
+                    };
                     next.run(req).await
                 }
             },
@@ -297,7 +315,7 @@ async fn serve_with_state(
         task: spawn_recovery_task(state.clone(), RECOVERY_PERIOD),
     };
 
-    let served = match config.transport {
+    match config.transport {
         #[cfg(unix)]
         Transport::Uds => {
             // Socket cleanup happens inside `serve_on_uds`, and only for the
@@ -308,8 +326,7 @@ async fn serve_with_state(
             let secret = tcp_secret.expect("TCP transport always has an auth secret");
             serve_on_tcp(&config, app, state.activity().clone(), &secret, &control).await
         }
-    };
-    served
+    }
 }
 
 /// Run `server` until it stops on its own (idle or error), or until
@@ -336,6 +353,9 @@ where
             tokio::time::sleep(CONNECTION_DRAIN).await;
         } => Ok(()),
     };
+    // A connection still open past the bound keeps its task and the router.
+    // Close admission before draining, so nothing new starts after the drain.
+    activity.close();
     activity.drained().await;
     result
 }

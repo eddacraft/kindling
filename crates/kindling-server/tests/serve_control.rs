@@ -185,3 +185,110 @@ async fn shutdown_waits_for_keyed_work_whose_client_went_away() {
         "the drained keyed task committed before serve returned"
     );
 }
+
+/// A connection that is still sending its request headers when the
+/// [`kindling_server::CONNECTION_DRAIN`] bound expires outlives serve: hyper
+/// keeps the connection task, with its router, after serve stops waiting.
+/// Once serve has returned and another daemon owns the lock, a request
+/// finished on that connection must be refused without touching the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_finished_after_serve_returns_is_refused() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let socket = config.socket_path.clone();
+    let pid_path = config.pid_path.clone();
+    let (control, handle) = serve_control();
+    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
+    assert!(handle.ready().await);
+
+    let body = envelope().to_string();
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "POST /v1/generic-events HTTP/1.1\r\nHost: kindling\r\nX-Kindling-Project: {PROJECT}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    raw.write_all(head.as_bytes()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    handle.shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(20), serve)
+        .await
+        .expect("serve stops waiting for the connection after the drain bound")
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    let _new_owner = acquire_pid_lock(&pid_path).expect("the lock is free once serve returns");
+
+    raw.write_all(format!("\r\n{body}").as_bytes()).unwrap();
+    let mut response = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+        // A timeout, reset or EOF all mean no answer; only a status line counts.
+        match raw.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+        }
+    }
+    let status_line = String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        status_line.starts_with("HTTP/1.1 503"),
+        "a straggler request must be refused, got {status_line:?}"
+    );
+    assert!(
+        !db_path(home.path()).exists(),
+        "a straggler request must not open the project database"
+    );
+}
+
+#[tokio::test]
+async fn serve_options_reach_every_project_the_daemon_serves() {
+    use kindling_server::GenericEventServerSettings;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let socket = config.socket_path.clone();
+    let mut settings = GenericEventServerSettings::default();
+    settings.project_quota_bytes = Some(3);
+    let mut options = ServeOptions::default();
+    options.generic_events = settings;
+    let (control, handle) = serve_control();
+    let serve = tokio::spawn(serve_with_options(config, options, control));
+    assert!(handle.ready().await);
+
+    let mut client = Client::connect(&socket).await;
+    for project in [PROJECT, "/tmp/serve-control/other"] {
+        let response = client
+            .send(
+                "POST",
+                "/v1/generic-events",
+                Some(project),
+                Some(envelope()),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            hyper::StatusCode::INSUFFICIENT_STORAGE,
+            "{project}"
+        );
+        assert_eq!(response.json()["code"], "quota_exceeded", "{project}");
+    }
+    if cfg!(feature = "test-advertise") {
+        let health = client.send("GET", "/v1/health", None, None).await.json();
+        assert_eq!(health["features"][0]["limits"]["projectQuotaBytes"], 3);
+    }
+
+    handle.shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}

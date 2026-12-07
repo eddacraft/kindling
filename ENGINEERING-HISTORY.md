@@ -28,7 +28,12 @@ at each release; older distribution approaches may now be superseded.
   `CONNECTION_DRAIN` (5 s) for connections after a shutdown request, then waits
   for the activity tracker's in-flight count to reach zero (a `Notify` fired by
   the last leaving guard) before it unlinks the socket or port file and drops
-  the PID guard. Keyed tasks on the blocking pool outlive an aborted handler;
+  the PID guard. A connection still open past the bound keeps its hyper task
+  and router, so serve first sets a closed bit in the same atomic word as the
+  in-flight count: the activity middleware admits a request only while the bit
+  is clear (one `fetch_update`), and answers `503` after it, so nothing new
+  starts after the drain check. Work already admitted can still start keyed
+  tasks until it leaves. Keyed tasks on the blocking pool outlive an aborted handler;
   releasing the lock first would let a new daemon open the database while an
   old commit runs. The runtime facade (bounded `Runtime::shutdown`,
   `settings_applied`) is slice 2b.

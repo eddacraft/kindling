@@ -113,6 +113,7 @@ impl ServeHandle {
     /// daemon owns the lock.
     pub async fn ready(&self) -> bool {
         let mut ready = self.ready.clone();
+        // Bound so the borrowed `Ref` from `wait_for` is dropped before `ready`.
         let reached = ready
             .wait_for(|state| *state == Readiness::Ready)
             .await
