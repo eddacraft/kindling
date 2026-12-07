@@ -86,7 +86,11 @@ fn all_workspace_crates_use_workspace_version_and_pins() {
         );
     }
 
-    let stale = stale_intra_workspace_pins(&metadata, WORKSPACE_VERSION);
+    let (checked, stale) = stale_intra_workspace_pins(&metadata, WORKSPACE_VERSION);
+    assert!(
+        checked > 0,
+        "cargo metadata must report intra-workspace dependencies to check"
+    );
     assert!(
         stale.is_empty(),
         "every intra-workspace dependency must be pinned at {WORKSPACE_VERSION}:\n{}",
@@ -123,22 +127,29 @@ fn is_published(package: &serde_json::Value) -> bool {
     !package["publish"].as_array().is_some_and(Vec::is_empty)
 }
 
-/// Workspace dependencies of published crates whose declared version
-/// requirement is not `^{expected}`, read per dependency from
-/// `cargo metadata --no-deps` output. A path dependency with no version
-/// reports `*`.
-fn stale_intra_workspace_pins(metadata: &serde_json::Value, expected: &str) -> Vec<String> {
+/// Check every dependency of a published crate on another workspace crate,
+/// reading its declared version requirement from `cargo metadata --no-deps`
+/// output. Returns how many dependencies were checked and those whose
+/// requirement is not `^{expected}`. A path dependency with no version
+/// reports `*`; one with no path is checked too, since it would resolve to
+/// a registry release of the workspace crate.
+fn stale_intra_workspace_pins(
+    metadata: &serde_json::Value,
+    expected: &str,
+) -> (usize, Vec<String>) {
     let packages = metadata["packages"].as_array().expect("packages array");
     let workspace: BTreeSet<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
     let want = format!("^{expected}");
+    let mut checked = 0;
     let mut stale = Vec::new();
     for package in packages.iter().filter(|p| is_published(p)) {
         let name = package["name"].as_str().unwrap_or("?");
         for dep in package["dependencies"].as_array().into_iter().flatten() {
             let dep_name = dep["name"].as_str().unwrap_or("?");
-            if dep["path"].is_null() || !workspace.contains(dep_name) {
+            if !workspace.contains(dep_name) {
                 continue;
             }
+            checked += 1;
             let req = dep["req"].as_str().unwrap_or("");
             if req != want {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
@@ -148,13 +159,14 @@ fn stale_intra_workspace_pins(metadata: &serde_json::Value, expected: &str) -> V
             }
         }
     }
-    stale
+    (checked, stale)
 }
 
 #[test]
 fn stale_pin_check_reads_each_dependency_not_the_whole_manifest() {
     // `a` pins `b` correctly and `c` at an old version. Its manifest still
     // contains `version = "0.4.1"`, which the old substring check accepted.
+    // `b` names workspace crate `c` without a path, which is checked too.
     let metadata = serde_json::json!({
         "packages": [
             {"name": "a", "publish": null, "dependencies": [
@@ -163,7 +175,9 @@ fn stale_pin_check_reads_each_dependency_not_the_whole_manifest() {
                 {"name": "d", "kind": "dev", "req": "*", "path": "/ws/crates/d"},
                 {"name": "serde", "kind": null, "req": "^1"}
             ]},
-            {"name": "b", "publish": null, "dependencies": []},
+            {"name": "b", "publish": null, "dependencies": [
+                {"name": "c", "kind": "build", "req": "^0.3.0"}
+            ]},
             {"name": "c", "publish": null, "dependencies": []},
             {"name": "d", "publish": null, "dependencies": []},
             {"name": "private", "publish": [], "dependencies": [
@@ -173,10 +187,14 @@ fn stale_pin_check_reads_each_dependency_not_the_whole_manifest() {
     });
     assert_eq!(
         stale_intra_workspace_pins(&metadata, "0.4.1"),
-        vec![
-            "a -> c (normal) has `^0.4.0`, expected `^0.4.1`".to_string(),
-            "a -> d (dev) has `*`, expected `^0.4.1`".to_string(),
-        ]
+        (
+            4,
+            vec![
+                "a -> c (normal) has `^0.4.0`, expected `^0.4.1`".to_string(),
+                "a -> d (dev) has `*`, expected `^0.4.1`".to_string(),
+                "b -> c (build) has `^0.3.0`, expected `^0.4.1`".to_string(),
+            ]
+        )
     );
 }
 
