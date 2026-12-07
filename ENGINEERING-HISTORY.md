@@ -42,6 +42,40 @@ at each release; older distribution approaches may now be superseded.
   workspace test build, so CI now also runs `cargo test -p kindling-server` on
   its own to keep the default-off assertions running. Detecting a
   daemon replacement before a write waits for KINTEG-016 (ISS-007).
+- **Keyed append crash suite (KINTEG-015d slice 3, council plan-551b78ef).**
+  `kindling-service` gains a non-default `test-failpoints` feature (not
+  semver-covered, never enabled in a release) that ends the process with
+  `FAILPOINT_EXIT_CODE` (87) when `KINDLING_FAILPOINT` names the point it
+  reaches: `keyed_before_commit`, inside the write transaction just before the
+  insert, and `keyed_after_commit`, after a new row commits and before the
+  reply. A replay or conflict never reaches the second point. `kindling-server`
+  forwards the feature and gains the `failpoints` test target, which re-runs
+  its own test binary as the daemon child (a Unix socket, or loopback TCP on
+  Windows) and checks the death, that the request got no response (which
+  `kindling-client` reports as `Indeterminate`), and the state after a
+  restart: nothing then a fresh insert, or the committed row then
+  a replay with the same event id and digest, one row either way. Disabling
+  the failpoint makes both tests fail. The suite command is the spec's
+  `cargo test -p kindling-store -p kindling-server --features test-failpoints`;
+  the new `failpoints` workflow runs it on Linux and macOS and the server
+  target on Windows, for pull requests and pushes that touch the store,
+  service, server, types, schema or Cargo files, and by dispatch for the 015e
+  release check. The target speaks plain HTTP/1 rather than using
+  `kindling-client`: the publish-readiness check requires every intra-workspace
+  dependency to be pinned, and a pinned client dev-dependency would form a
+  publish cycle with the client's dev-dependency on the server. The macOS job
+  runs with `TMPDIR` under the runner's work directory: the store refuses a
+  database path with a symlink in any component (`SQLITE_OPEN_NOFOLLOW`), and
+  macOS's default temp directory sits under the `/var` symlink, so every server
+  test that opens a project failed there. That store behaviour is a separate
+  bug in released 0.4.x, found by this job. The ignored
+  `kindling-client` `crash_loop` test drives a release `kindling serve` with
+  keyed appends and SIGKILLs it at seeded random moments; after each restart
+  every acknowledged receipt must be `Found` unchanged, an append cut off by
+  the kill must replay or insert on retry, and the row count must equal the
+  settled appends. The `crash-nightly` workflow runs it on Linux (200 kills;
+  not a required check). A local run of 15 kills kept all 7,329 receipts. This
+  is process-crash evidence, not a power-loss durability claim.
 - **Daemon settings entry point and drained shutdown (KINTEG-015d slice 2a,
   council plan-551b78ef).** `ServerConfig` keeps its public, exhaustive fields;
   serve-time settings live in the `#[non_exhaustive]` `ServeOptions` and
@@ -409,6 +443,49 @@ at each release; older distribution approaches may now be superseded.
     requires binary 0.5.0 or later; a `kindling status` hint naming the
     legacy hash (discuss-first); a macOS CI job; linked worktrees sharing a
     project through `git-common-dir`; bind mounts; `kindling project link`.
+- **The thin TypeScript client and the VS Code extension use the shared project-root rule (#344, 344b).**
+  `resolveProjectRoot(cwd)` in `packages/kindling/src/config.ts` mirrors
+  `kindling_client::resolve_project_root` by rule, not by code. Steps 1 and 2
+  are unchanged. Step 3 was lexical `path.resolve(cwd)`; it is now
+  `realpathSync.native(path.resolve(cwd))`, falling back to the lexical path
+  on any error, as in the plugin. `.native` is required for the same reason
+  as there: the JS `realpathSync` does not expand 8.3 names or normalise the
+  drive case, so it would diverge from the Rust resolver on Windows. The
+  containment check already appended a separator only when the root lacked
+  one, so the filesystem-root (`/`, `C:\`) bug fixed in the plugin was not
+  present here; a test now pins it.
+  - **VS Code.** `WorkspaceCapture` maps a file to its workspace folder
+    (`resolveWorkspaceRoot`, unchanged), then the folder to a project root
+    through an injectable `resolveRoot` (default `resolveProjectRoot`),
+    cached per folder in a `Map` and exposed as `rootFor(folder)`. Clients,
+    session capsules and the observation `repoId` are keyed by the root, so
+    two folders of one repository share one client and one capsule instead
+    of opening a second capsule for the same session id in the same
+    database. The extension passes `rootFor` results for activation, Log
+    Selection, Search Memory and Status. A file outside every folder is
+    skipped before any folder is resolved. Cost: one synchronous
+    `git rev-parse` per folder per window, on the extension host thread.
+  - **Windows.** Step 2 is never post-processed, so a git workspace's root is
+    git's `C:/repo` form, where the extension used VS Code's `fsPath`
+    (`c:\repo`). Every Windows git workspace therefore moves once to the
+    database the hooks already used. This is reasoned from the rule, not
+    tested on Windows.
+  - **Tests.** `packages/kindling/test/config.spec.ts` reads
+    `crates/kindling-client/tests/fixtures/project-root-vectors.json` by
+    relative repository path: the POSIX normalise rows run through
+    `resolveProjectRoot` itself (absent, non-git paths land on step 3), the
+    Win32 rows through `path.win32.resolve`, and no result may start with a
+    verbatim prefix. It adds a symlinked non-git directory (failed before:
+    it returned the link path), a real non-git directory, `..` resolved
+    lexically before a symlink, a missing path, and a filesystem-root
+    override. `workspace.spec.ts` covers a subfolder workspace, one
+    resolution per folder, two folders sharing a root, the outside-file
+    skip, search by root, and the real resolver on a temp git subfolder and
+    a symlinked folder (all failed before).
+  - **Not changed:** VS Code search still filters on `{ repoId: root }`
+    (follow-up: search the whole project database, as the CLI does after
+    #343); the OpenCode and PocketFlow adapters take a caller-built
+    `Kindling` whose default `projectRoot` picks up the new rule.
 - **Hook captures carry the project root, and hook recall reads the whole project database (#343).**
   The hook mapping ported Node's `mapping.ts`, which stored the raw `cwd` as
   `scopeIds.repoId`, while database routing, the session capsule, pins and
@@ -867,6 +944,95 @@ at each release; older distribution approaches may now be superseded.
     modes, temp cleanup after a failed sidecar write, an append during a gated
     replay against a mock daemon, counter merge across two clients, and
     persisted retention-check time. All seven fail on the previous code.
+- **Cross-process spool lock, drain budget, dead-letter and loss counters
+  in `kindling-client` (#346, slice 346b).** The second of three slices for
+  #346 (council decision 2026-12-07: Q1 and amendments 3, 4 and 7). Hook
+  wiring is 346c. Changes in `crates/kindling-client/src/spool.rs`:
+  - `SpoolConfig::with_process_lock(bool)`, off by default, so
+    `kindling-runtime` keeps in-process locking only. When on, the client
+    uses two lock files named by appending to the spool path's `OsString`
+    (not `with_extension`): `<spool>.lock` and `<spool>.drain.lock`. Both
+    are opened read+write+create with `truncate(false)` and mode `0600`
+    (the `kindling-server` `pid.rs` pattern), are never deleted, and the
+    data file is never locked. Locks use `File::try_lock` (stable since
+    Rust 1.89, the MSRV): `flock` on unix, `LockFileEx` on Windows.
+  - `<spool>.lock` is taken by polling `try_lock` every 5 ms through
+    `tokio::time::sleep` (`lock_file_within`), never a blocking `lock()`.
+    It is held only around synchronous work: an append (`append_entry`, the
+    346a single-write append), the commit rewrite, a retention-trim rewrite
+    and the sidecar read-modify-write. It is never held across a daemon
+    request, an awaited I/O call or a spawn. The order within a process is
+    always the tokio mutex, then the lock file (`lock_spool`), and the
+    commit drops the spool guard before its sidecar update, so `.lock` is
+    never taken twice by one task. An append waits up to 500 ms; on timeout
+    it writes nothing, returns `SpoolError::Io(TimedOut)` and adds one to
+    `lost`. Appending unlocked could race a commit's rename and lose the
+    line silently, so a counted, reported loss was chosen over a silent one.
+    A sidecar update waits up to 100 ms and then writes anyway (zero wait
+    when recording a loss caused by a busy lock), so a wedged lock never
+    hides a counter; the cost is a possible missed concurrent increment.
+  - Drain leadership: `drain()` tries the in-process `drain_lock` mutex,
+    then `<spool>.drain.lock`, each once. The loser returns a skipped drain;
+    `flush()` reports `replayed: 0` and the pending count, and
+    `append_observation` sends its own observation directly instead of
+    spooling it behind a backlog another process is draining. The leader
+    snapshots the spool unlocked, replays, then commits under `.lock` with
+    346a's re-read and remove-by-id. With the lock off, the drain still
+    holds the in-process file mutex throughout, as before.
+  - Fail open: a lock file that can't be opened, or a `try_lock` hard error
+    (`TryLockError::Error`, such as `ENOLCK` or `ENOTSUP`), is
+    `FileLock::Unavailable`. Appends still go ahead and the message is
+    recorded as `last_error`. A drain or trim, which rewrites the spool, is
+    skipped. Delivered entries left behind by a commit that could not lock
+    are replayed later and deduplicated by id.
+  - With the lock on, the backlog check is the spool file's size and
+    `pending_count()` re-reads the file, since other processes change it.
+    An empty spool on the healthy path takes no lock and creates no file.
+  - Amendment 4: `SpoolConfig::with_drain_budget(Duration)`, default `None`.
+    The deadline is checked before each replay request, progress is
+    committed, and `append_observation` then spools its own observation.
+    The budget applies to `flush()` as well.
+  - Amendment 3, poison head: a non-connectivity replay error is classified
+    by `rejection_kind`. `Api` `4xx` (except `408` and `429`) is final and
+    the entry is dead-lettered at once. Other `Api` statuses and `Decode`
+    are counted per entry key in a new sidecar map, `replayFailures`
+    (serde default, omitted when empty); the third failure dead-letters the
+    entry. Before that the drain stops with the entry kept at the head, so
+    order holds. `SchemaMismatch`, `InvalidRequest` and `Io` are client-wide
+    (every entry, and the new observation, would fail the same way): they
+    stop the drain without counting and still propagate from both calls.
+    Dead-lettered entries are appended to `<spool>.dead.ndjson` with
+    `append_entry` (single write, `0600`) and removed at commit like
+    delivered ones; failure counts of entries no longer in the spool are
+    pruned at commit. Connectivity errors stop the drain without counting.
+  - Behaviour change: `append_observation` used `self.flush().await?`, so
+    any rejection of a backlog entry failed every later append and the entry
+    never left the head of the spool. It now calls `drain()` and propagates
+    only client-wide errors. `flush()` keeps returning the error while it
+    keeps an entry.
+  - Amendment 7: new `#[non_exhaustive]` `SpoolLossCounters { lost,
+    quarantined, dead_lettered }` (`u64`, `Serialize`), with
+    `SpooledClient::loss_counters()` and
+    `SpooledClient::loss_counters_from_path()`. `quarantined` is 346a's
+    `malformedDropped`; `lost` and `deadLettered` are new sidecar fields
+    (serde default). `SpoolStatus` is unchanged. `kindling spool status`
+    prints them and flattens them into its `--json` object.
+  - Tests: new `crates/kindling-client/tests/spool_process_lock.rs` re-runs
+    its own test binary as child processes (`child_role`, selected by
+    `SPOOL_LOCK_ROLE`) and uses a Unix-socket mock daemon with latency,
+    per-id rejections and a gate. It covers N×M concurrent appends without
+    a daemon, an append storm during a slow drain, two concurrent drainers,
+    a held `.lock` (bounded append, counted lost), a held `.drain.lock`
+    (direct delivery), SIGKILL of a lock holder and of a drainer, a daemon
+    spawned mid-drain not inheriting the drain lock, an unopenable lock path
+    failing open, a healthy empty spool creating no files, the drain budget,
+    a poison head dead-lettered after three failures, a `4xx` dead-lettered
+    at once, and loss counters across processes. Ten fail on the 346a code
+    (with the new API stubbed); the CLOEXEC, SIGKILL, N×M and empty-spool
+    cases are regression guards. `tests/spool.rs` adds a real-daemon case
+    (default config) where an entry for a missing capsule is dead-lettered,
+    and `crates/kindling/tests/spool_cli.rs` checks the new JSON fields. The
+    lock-only cases also run in the `windows-tcp` CI job.
 - **`kindling wrap` bounds pipe draining after the child exits (#385).**
   `spawn_and_capture` in `crates/kindling/src/commands/wrap.rs` waited for
   the child and then joined both drain threads, which only return at EOF. A

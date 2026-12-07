@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cli;
 pub mod profile;
 pub mod resources;
 pub mod statistics;

@@ -74,9 +74,19 @@ Each crate keeps its unit tests inline and its integration tests in
 | `kindling-types/tests/ts_export.rs`, `registry.rs`                              | Bindings export and the kind registry stays consistent with `ObservationKind::ALL`. |
 | `kindling-server/tests/api.rs`                                                  | The v1 HTTP API over a real socket.                                                 |
 | `kindling-client/tests/spool.rs`, `tcp.rs`                                      | Spool delivery and retention, and the TCP and bearer path.                          |
+| `kindling-server/tests/failpoints.rs` (`--features test-failpoints`)            | Keyed append receipt, replay and recovery across a daemon crash at a failpoint.     |
+| `kindling-client/tests/crash_loop.rs` (ignored; nightly)                        | Every receipt survives random SIGKILLs of a release `kindling serve`.               |
 | `kindling/tests/parity.rs`, `capture_mapping.rs`                                | Hook capture mapping and injection Markdown match the original Node hooks.          |
 | `kindling/tests/e2e.rs`, `daemon.rs`, `integration_matrix.rs`                   | The binary end to end against a spawned daemon.                                     |
 | `kindling/tests/install_script.rs`, `homebrew_formula.rs`, `release_scripts.rs` | Packaging and release scripts.                                                      |
+
+The crash suite runs as `cargo test -p kindling-store -p kindling-server
+--features test-failpoints` (the `failpoints` workflow, on Linux, macOS and
+Windows). The crash loop needs a built binary:
+`KINDLING_BIN=target/release/kindling cargo test --release -p kindling-client
+--test crash_loop -- --ignored`, with `KINDLING_CRASH_ITERATIONS` and
+`KINDLING_CRASH_SEED` to size or replay a run. Both prove behaviour across a
+process crash, not power-loss durability.
 
 Performance work needs before-and-after numbers from `kindling-bench`. See its
 [README](../crates/kindling-bench/README.md).

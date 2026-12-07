@@ -1,0 +1,42 @@
+name: crash-nightly
+
+# KINTEG-015d nightly crash loop: a release `kindling serve` is killed with
+# SIGKILL at random moments while a client appends keyed generic events, and
+# every receipt the client saw must survive every restart. Not a required
+# check. A failure prints KINDLING_CRASH_SEED; dispatch with that seed to
+# replay the kill timing.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: 'Number of kills'
+        default: '200'
+      seed:
+        description: 'Seed to replay (empty for a fresh one)'
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  crash-loop:
+    name: crash loop (linux, release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p eddacraft-kindling
+      - name: crash loop
+        env:
+          KINDLING_BIN: ${{ github.workspace }}/target/release/kindling
+          KINDLING_CRASH_ITERATIONS: ${{ inputs.iterations || '200' }}
+          KINDLING_CRASH_SEED: ${{ inputs.seed }}
+        run: cargo test --release -p kindling-client --test crash_loop -- --ignored --nocapture

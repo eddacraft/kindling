@@ -179,6 +179,11 @@ async fn spool_status_cli_reads_sidecar_after_real_flush() {
         "replay attempts: {first:#}"
     );
 
+    // Loss counters (#346) are additive top-level fields.
+    assert_eq!(first["lost"], serde_json::json!(0), "{first:#}");
+    assert_eq!(first["quarantined"], serde_json::json!(0), "{first:#}");
+    assert_eq!(first["deadLettered"], serde_json::json!(0), "{first:#}");
+
     assert_eq!(second["pendingCount"], first["pendingCount"]);
     assert_eq!(second["lastFlushTimeMs"], first["lastFlushTimeMs"]);
     assert_eq!(second["replayAttempts"], first["replayAttempts"]);

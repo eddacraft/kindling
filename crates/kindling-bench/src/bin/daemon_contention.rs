@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kindling_bench::cli::utf8_arg;
 use kindling_bench::statistics::LatencySummary;
 use kindling_client::{Client, ClientConfig, Spawner, Transport, EXPECTED_SCHEMA_VERSION};
 use kindling_service::KindlingService;
@@ -67,16 +68,18 @@ impl Args {
             interval_ms: 20,
             home_dir: None,
         };
-        let mut it = std::env::args().skip(1);
+        // Path values stay OS strings; flags and numbers must be text.
+        let mut it = std::env::args_os().skip(1);
         while let Some(flag) = it.next() {
+            let flag = utf8_arg(&flag)?.to_owned();
             let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
                 "--kindling-bin" => args.kindling_bin = PathBuf::from(value()?),
-                "--rows" => args.rows = value()?.parse()?,
-                "--common-percent" => args.common_percent = value()?.parse()?,
-                "--readers" => args.readers = value()?.parse()?,
-                "--phase-secs" => args.phase_secs = value()?.parse()?,
-                "--interval-ms" => args.interval_ms = value()?.parse()?,
+                "--rows" => args.rows = utf8_arg(&value()?)?.parse()?,
+                "--common-percent" => args.common_percent = utf8_arg(&value()?)?.parse()?,
+                "--readers" => args.readers = utf8_arg(&value()?)?.parse()?,
+                "--phase-secs" => args.phase_secs = utf8_arg(&value()?)?.parse()?,
+                "--interval-ms" => args.interval_ms = utf8_arg(&value()?)?.parse()?,
                 "--home-dir" => args.home_dir = Some(PathBuf::from(value()?)),
                 "-h" | "--help" => {
                     println!(
@@ -134,21 +137,34 @@ impl Drop for DaemonChild {
 }
 
 fn main() -> Result<(), BoxError> {
-    let args = Args::parse()?;
-    if !args.kindling_bin.is_file() {
-        return Err(format!(
-            "kindling binary not found at {} (build it with `cargo build --release -p \
-             eddacraft-kindling --bin kindling` or pass --kindling-bin)",
-            args.kindling_bin.display()
-        )
-        .into());
-    }
+    let mut args = Args::parse()?;
+    args.kindling_bin = resolve_kindling_bin(&args.kindling_bin)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let report = runtime.block_on(run(args))?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+/// The daemon binary as a canonical absolute path. A relative `--kindling-bin`
+/// resolves against the current directory, the same as the file check, so the
+/// daemon is launched from the file that was checked: `Command` would look a
+/// bare name such as `kindling` up on `PATH` instead.
+fn resolve_kindling_bin(path: &Path) -> Result<PathBuf, BoxError> {
+    let not_found = |why: String| -> BoxError {
+        format!(
+            "kindling binary not found at {} ({why}); build it with `cargo build --release -p \
+             eddacraft-kindling --bin kindling` or pass --kindling-bin",
+            path.display()
+        )
+        .into()
+    };
+    let resolved = std::fs::canonicalize(path).map_err(|e| not_found(e.to_string()))?;
+    if !resolved.is_file() {
+        return Err(not_found("not a file".into()));
+    }
+    Ok(resolved)
 }
 
 async fn run(args: Args) -> Result<Report, BoxError> {
@@ -525,5 +541,29 @@ mod tests {
         let err = args_with_rows(0).validate().unwrap_err().to_string();
         assert!(err.contains("--rows"), "{err}");
         assert!(args_with_rows(1).validate().is_ok());
+    }
+
+    #[test]
+    fn a_bare_binary_name_resolves_to_the_file_that_was_checked() {
+        // Unit tests run from the crate directory, so `Cargo.toml` is a bare
+        // name for a file there. `Command` would look a bare name up on
+        // `PATH`; the resolved path must name the checked file instead.
+        let resolved = resolve_kindling_bin(Path::new("Cargo.toml")).unwrap();
+        let expected =
+            std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+                .unwrap();
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn a_missing_or_non_file_binary_is_rejected() {
+        for path in ["no-such-dir/kindling", "src"] {
+            let err = resolve_kindling_bin(Path::new(path))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("kindling binary not found at"), "{err}");
+            assert!(err.contains(path), "{err}");
+        }
     }
 }
