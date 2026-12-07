@@ -135,13 +135,15 @@
 //! When the daemon answers a replay with an error that isn't a connectivity
 //! failure, the entry's failure is counted in the `.status.json` sidecar
 //! (`replayFailures`, by observation id). A `4xx` (other than `408` and `429`),
-//! or a third failure of any other kind (`5xx`, an undecodable response), moves
-//! the entry to `<spool>.dead.ndjson` (mode `0600`, same format as the spool)
-//! and counts it in [`SpoolLossCounters::dead_lettered`]; the drain carries on
-//! with the next entry. Before that, the drain stops and keeps the entry at the
-//! head, so order is kept. A connectivity failure stops the drain without
-//! counting. A client-wide error (`SchemaMismatch`, `InvalidRequest`, `Io`) is
-//! not the entry's fault: it stops the drain uncounted.
+//! or a third failure of any other kind (another `5xx`, an undecodable
+//! response), moves the entry to `<spool>.dead.ndjson` (mode `0600`, same
+//! format as the spool) and counts it in [`SpoolLossCounters::dead_lettered`];
+//! the drain carries on with the next entry. Before that, the drain stops and
+//! keeps the entry at the head, so order is kept. A connectivity failure, or a
+//! `502`, `503` or `504` (a daemon that is up but overloaded), stops the drain
+//! without counting, so a busy daemon never dead-letters a valid entry. A
+//! client-wide error (`SchemaMismatch`, `InvalidRequest`, `Io`) is not the
+//! entry's fault: it stops the drain uncounted.
 //!
 //! A rejected backlog entry never fails `append_observation`: the new
 //! observation is still delivered or spooled. [`SpooledClient::flush`] still
@@ -202,6 +204,7 @@ use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -348,7 +351,7 @@ struct RuntimeState {
 /// the trim semantics. The cap *values* are the caller's policy (e.g. a
 /// downstream replacing a 7-day / 64 MiB sidecar wires those numbers here);
 /// kindling only provides the mechanism.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct SpoolConfig {
     /// Path to the append-only NDJSON spool file. Created on first spool.
@@ -365,6 +368,28 @@ pub struct SpoolConfig {
     pub process_lock: bool,
     /// Time budget for one drain; `None` (default) = unlimited.
     pub drain_budget: Option<Duration>,
+    /// Applied to each observation just before it is written to the spool;
+    /// `None` (default) writes it as given. See
+    /// [`with_entry_sanitizer`](Self::with_entry_sanitizer).
+    pub entry_sanitizer: Option<EntrySanitizer>,
+}
+
+/// A function that rewrites an observation before it is written to the spool
+/// (for example, to mask secrets the daemon would otherwise mask on receipt).
+/// See [`SpoolConfig::with_entry_sanitizer`].
+pub type EntrySanitizer = Arc<dyn Fn(&mut ObservationInput) + Send + Sync>;
+
+impl std::fmt::Debug for SpoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpoolConfig")
+            .field("spool_path", &self.spool_path)
+            .field("max_bytes", &self.max_bytes)
+            .field("max_age_ms", &self.max_age_ms)
+            .field("process_lock", &self.process_lock)
+            .field("drain_budget", &self.drain_budget)
+            .field("entry_sanitizer", &self.entry_sanitizer.is_some())
+            .finish()
+    }
 }
 
 impl SpoolConfig {
@@ -376,7 +401,22 @@ impl SpoolConfig {
             max_age_ms: None,
             process_lock: false,
             drain_budget: None,
+            entry_sanitizer: None,
         }
+    }
+
+    /// Rewrite each observation with `sanitizer` just before it is written
+    /// to the spool file. It runs only on that path: an observation the
+    /// daemon accepts directly, and a replay of an entry already spooled,
+    /// never pass through it. It runs after the id is assigned, so it sees
+    /// the id the entry is replayed under; it should not change that id.
+    ///
+    /// Use it to give spooled data the same protection the daemon applies on
+    /// receipt (the Claude Code hooks mask secrets with it), so a spool file
+    /// at rest holds no more than the database would. Default: none.
+    pub fn with_entry_sanitizer(mut self, sanitizer: EntrySanitizer) -> Self {
+        self.entry_sanitizer = Some(sanitizer);
+        self
     }
 
     /// Coordinate with other processes on the same spool path through
@@ -514,6 +554,18 @@ pub struct SpooledClient {
     drain_lock: Mutex<()>,
     /// Time budget for one drain. See [`SpoolConfig::with_drain_budget`].
     drain_budget: Option<Duration>,
+    /// See [`SpoolConfig::with_entry_sanitizer`].
+    entry_sanitizer: SanitizerSlot,
+}
+
+/// [`SpoolConfig::entry_sanitizer`], kept so [`SpooledClient`] can stay
+/// `Debug`.
+struct SanitizerSlot(Option<EntrySanitizer>);
+
+impl std::fmt::Debug for SanitizerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(..)" } else { "None" })
+    }
 }
 
 impl SpooledClient {
@@ -542,6 +594,7 @@ impl SpooledClient {
             locks,
             drain_lock: Mutex::new(()),
             drain_budget: config.drain_budget,
+            entry_sanitizer: SanitizerSlot(config.entry_sanitizer),
             client,
             spool_path: config.spool_path,
             max_bytes: config.max_bytes,
@@ -647,6 +700,37 @@ impl SpooledClient {
             }
             Err(err) => Err(SpoolError::Client(err)),
         }
+    }
+
+    /// Spool an observation without trying the daemon, for a caller that
+    /// has just seen it unreachable (`cause`, typically
+    /// [`ClientError::Unavailable`] or [`ClientError::Http`] from another
+    /// request).
+    ///
+    /// Like [`append_observation`](Self::append_observation) it assigns a v4
+    /// id when `input.id` is `None`, applies retention, records `cause` as
+    /// the spool's last error and backs off the next opportunistic drain. It
+    /// sends nothing and does not drain: the backlog is replayed by a later
+    /// `append_observation` or [`flush`](Self::flush). This saves a second
+    /// connect (and daemon spawn) attempt when the caller already knows the
+    /// daemon is down.
+    ///
+    /// Returns [`AppendOutcome::Spooled`], or the spool error when the
+    /// observation could not be written (it is then counted in
+    /// [`SpoolLossCounters::lost`]).
+    pub async fn spool_after_failure(
+        &self,
+        mut input: ObservationInput,
+        capsule_id: Option<Id>,
+        validate: Option<bool>,
+        cause: &ClientError,
+    ) -> Result<AppendOutcome, SpoolError> {
+        if input.id.is_none() {
+            input.id = Some(Uuid::new_v4().to_string());
+        }
+        self.record_connectivity_error(cause).await;
+        self.maintain_retention_if_due().await?;
+        self.spool_observation(input, capsule_id, validate).await
     }
 
     /// Drain the spool into the daemon, in order.
@@ -777,6 +861,12 @@ impl SpooledClient {
                 break;
             }
             let failures = match rejection_kind(&err) {
+                Rejection::Overloaded => {
+                    // The daemon is up but can't take writes now: like an
+                    // outage, keep the entry and stop without counting it.
+                    self.record_connectivity_error(&err).await;
+                    break;
+                }
                 Rejection::ClientWide => {
                     stop = Some(DrainStop::ClientWide(err));
                     break;
@@ -1108,10 +1198,13 @@ impl SpooledClient {
 
     async fn spool_observation(
         &self,
-        input: ObservationInput,
+        mut input: ObservationInput,
         capsule_id: Option<Id>,
         validate: Option<bool>,
     ) -> Result<AppendOutcome, SpoolError> {
+        if let Some(sanitize) = &self.entry_sanitizer.0 {
+            sanitize(&mut input);
+        }
         let entry = SpoolEntry {
             input,
             capsule_id,
@@ -1231,6 +1324,10 @@ enum DrainStop {
 
 /// How a non-connectivity replay error is handled.
 enum Rejection {
+    /// The daemon is up but overloaded or unreachable behind a proxy (`502`,
+    /// `503`, `504`): stop the drain like a connectivity failure, count
+    /// nothing.
+    Overloaded,
     /// Not the entry's fault: stop the drain, count nothing.
     ClientWide,
     /// Count a failure; dead-letter on the third.
@@ -1241,6 +1338,9 @@ enum Rejection {
 
 fn rejection_kind(err: &ClientError) -> Rejection {
     match err {
+        ClientError::Api {
+            status: 502..=504, ..
+        } => Rejection::Overloaded,
         // 408 and 429 are about timing, not the entry.
         ClientError::Api { status, .. }
             if (400..500).contains(status) && *status != 408 && *status != 429 =>
@@ -1784,5 +1884,40 @@ mod trim_tests {
         let kept = trim_entries(input.clone(), Some(each * 2), Some(100), 1_000);
         assert_eq!(contents(&kept), vec!["d", "e"]);
         assert_is_suffix(&input, &kept);
+    }
+
+    fn api(status: u16) -> ClientError {
+        ClientError::Api {
+            status,
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn overloaded_statuses_are_never_counted() {
+        for status in [502, 503, 504] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Overloaded),
+                "{status}"
+            );
+        }
+        for status in [500, 501, 505, 507] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Counted),
+                "{status}"
+            );
+        }
+        for status in [408, 429] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Counted),
+                "{status}"
+            );
+        }
+        for status in [400, 404, 409, 422] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Final),
+                "{status}"
+            );
+        }
     }
 }

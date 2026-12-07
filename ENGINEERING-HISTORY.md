@@ -972,6 +972,75 @@ at each release; older distribution approaches may now be superseded.
     (default config) where an entry for a missing capsule is dead-lettered,
     and `crates/kindling/tests/spool_cli.rs` checks the new JSON fields. The
     lock-only cases also run in the `windows-tcp` CI job.
+- **Claude Code capture hooks spool on daemon failure (#346, slice 346c).**
+  The last of three slices for #346 (council decision 2026-12-07: scope items,
+  Q2 and amendments 2, 8 and 9). Closes #346.
+  - Hooks: `post-tool-use`, `post-tool-use-failure`, `user-prompt-submit` and
+    `subagent-stop` append through a `SpooledClient` (new
+    `crates/kindling/src/hook/capture_spool.rs`) with the cross-process lock
+    on, a 1.5 s drain budget and an 8 MiB / 7-day retention. The spool is per
+    project, `~/.kindling/projects/<project_id>/hook-spool.ndjson`. Other
+    hooks still use a plain client. The public `hook::dispatch` signature is
+    unchanged and still appends directly.
+  - Time budget: Claude Code kills a hook after 5 s. Capture hooks now use a
+    2 s request timeout (`CAPTURE_REQUEST_TIMEOUT`; other hooks keep 3 s), so
+    capsule lookup (0.5 s) + drain budget (1.5 s) + connect (1 s) + one
+    request (2 s) is at most 5 s, and 4 s once the daemon is up. A unit test
+    pins the sum. The council asked for a drain budget of about 2 s; 1.5 s is
+    what fits.
+  - Amendment 8: the hook stamps `ts` at capture (`capture()` in
+    `hook/mod.rs`), so a late replay keeps the event's time. `mapping.rs` is
+    unchanged. The hook also assigns a random v4 id to an event without a
+    #345 deterministic id before the append, so a replay dedups.
+  - Amendment 9: when the capsule lookup fails with a connectivity error
+    (`Unavailable` or `Http`, not the lookup's own timeout), the hook calls the
+    new `SpooledClient::spool_after_failure`, which writes the entry without a
+    network attempt.
+  - Amendment 2: if the spool fails with anything other than a client error
+    (I/O, lock path, a directory in the way), the hook prints a warning and
+    appends directly, bounded by a 4.5 s deadline from hook start. No
+    `.corrupt-<ts>` rename at hook level: the library already skips and
+    counts malformed lines.
+  - Q2 masking: new additive `SpoolConfig::with_entry_sanitizer` (type
+    `EntrySanitizer = Arc<dyn Fn(&mut ObservationInput) + Send + Sync>`, none
+    by default) runs only where an entry is written to the spool;
+    kindling-client gains no dependency on kindling-service. The hook's
+    sanitizer builds an `Observation` and runs the service's
+    `sanitize_observation_with_evidence`, then writes back content, scope and
+    any provenance, so secrets never reach disk unmasked. The daemon masks
+    again on replay; the healthy path is unchanged. `SpoolConfig` now has a
+    hand-written `Debug`.
+  - `rejection_kind`: `502`, `503` and `504` are a new `Overloaded` class that
+    stops the drain like a connectivity error and never counts toward
+    dead-lettering.
+  - `kindling spool status` without `--spool-path` shows this project's hook
+    spool, and prints `Dropped count`.
+  - Tests: client tests for 502/503/504 (failed before: the first flush
+    returned `daemon returned 502`), the sanitizer running only on spooled
+    entries, and `spool_after_failure` making no request. Hook unit tests for
+    masking: f(f(x)) == f(x) on realistic fixtures, a 20,000-input generated
+    check that a second pass never reveals text the first hid (it does not
+    assert idempotence: about 0.3 % of generated inputs change on a second
+    pass, only by further masking), fake secrets built at runtime absent on
+    disk. e2e tests: an outage hook exits 0 and spools; recovery replays each
+    id once with its capture `ts`; two concurrent outage hooks leave two
+    entries; a corrupt spool does not stop capture; a healthy capture creates
+    no spool, lock or sidecar file; a replay of an event forgotten in between
+    stays redacted. `spool_cli` checks the default path. The flaky
+    `subagent_stop_wrong_typed_agent_field_still_captures` now warms the
+    project before the hook runs, so the first capsule lookup does not race
+    project creation.
+  - Perf (release build, shared host, `kindling hook post-tool-use`): healthy
+    path over 200 runs p50 6.3 ms / p95 12.8 ms before, 6.6 ms / 14.8 ms
+    after. Outage with an empty spool: p50 12.1 ms before (event lost),
+    7.3 ms after (event spooled). Outage with an 8 MB spool (20,620
+    entries): p50 162 ms, p95 305 ms. The first two hooks after recovery
+    with that backlog took 2.3 s and 3.1 s: the drain stops at its budget,
+    but rewriting the large spool after it is not bounded by the budget.
+  - Later: capsule resolution by session id at replay, fsync, a
+    cross-process outage fast path, SessionStart drain and surfaced counts,
+    NFS segment mode, an MSRV CI job, masking for the kindling-runtime
+    spool, and bounding the spool rewrite after a drain.
 - **`kindling wrap` bounds pipe draining after the child exits (#385).**
   `spawn_and_capture` in `crates/kindling/src/commands/wrap.rs` waited for
   the child and then joined both drain threads, which only return at EOF. A

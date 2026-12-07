@@ -32,6 +32,7 @@
 //! end) leaves it alone. Every step keys the capsule by
 //! [`HookInput::session_key`]; a payload without a session id has no capsule.
 
+pub(crate) mod capture_spool;
 mod error;
 mod filter;
 mod input;
@@ -106,8 +107,9 @@ fn map_capture_unplaced(hook_type: HookType, input: &HookInput) -> Option<Observ
 }
 
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kindling_client::spool::{AppendOutcome, SpoolError, SpooledClient};
 use kindling_client::{
     Client, ClientConfig, ClientError, CloseCapsuleBody, SessionStartContextOptions, Spawner,
     Transport,
@@ -155,6 +157,7 @@ pub fn run_hook(type_arg: Option<String>) -> ExitCode {
 /// message)` for the Node-style stderr line. The label is the hook's label when
 /// known, else `"hook"`.
 async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, String)> {
+    let started = Instant::now();
     let Some(type_arg) = type_arg else {
         return Err(("hook", "missing hook type argument".to_string()));
     };
@@ -193,10 +196,26 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     let root = project_root(&cwd);
     let client = build_client(root, hook_type).map_err(|e| (label, e))?;
 
-    // Dispatch and print any returned stdout.
-    let output = dispatch(hook_type, &input, &client)
-        .await
-        .map_err(|e| (label, e.to_string()))?;
+    // Dispatch and print any returned stdout. Capture hooks go through the
+    // project's hook spool, so an event the daemon can't take is kept and
+    // replayed rather than dropped (#346).
+    let output = if is_capture(hook_type) {
+        match capture_spool::hook_spool_path(&client.config().project_root) {
+            Some(path) => {
+                let spooled =
+                    SpooledClient::with_config(client, capture_spool::hook_spool_config(path));
+                let sink = CaptureSink::Spooled {
+                    spooled: &spooled,
+                    started,
+                };
+                capture(hook_type, &input, sink).await
+            }
+            None => capture(hook_type, &input, CaptureSink::Direct(&client)).await,
+        }
+    } else {
+        dispatch(hook_type, &input, &client).await
+    }
+    .map_err(|e| (label, e.to_string()))?;
     if let Some(s) = output {
         let mut stdout = tokio::io::stdout();
         stdout
@@ -211,17 +230,13 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     Ok(())
 }
 
-/// Per-request timeout for hook calls to the daemon.
+/// Per-request timeout for the non-capture hooks' calls to the daemon.
 ///
 /// Claude Code kills a hook after the plugin's `timeout`: 5 s for the capture
 /// hooks and 10 s for SessionStart (at most two sequential requests). Each
 /// request costs at most the 1 s connect budget plus this timeout, so the worst
-/// case is 8 s for SessionStart. A capture hook makes two requests: the
-/// session-capsule lookup, capped as a whole at [`CAPSULE_LOOKUP_TIMEOUT`],
-/// then the append, so a stalled daemon costs it about 3.5 s, and a daemon
-/// that starts late and then stalls at most 0.5 s + 1 s + 3 s = 4.5 s. The
-/// hook then logs the timeout and exits 0 on its own, rather than being
-/// killed mid-request.
+/// case is 8 s for SessionStart. The capture hooks use the shorter
+/// [`CAPTURE_REQUEST_TIMEOUT`].
 /// PreCompact and Stop make no request.
 ///
 /// SessionEnd is the exception: Claude Code gives it about 1.5 s whatever the
@@ -229,6 +244,25 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// harmless: its output is discarded, it never starts the daemon, and a
 /// capsule left open stays open for recovery (#358).
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Per-request timeout for the capture hooks, whose budget is 5 s.
+///
+/// A capture hook makes the session-capsule lookup (capped as a whole at
+/// [`CAPSULE_LOOKUP_TIMEOUT`]), then, through the hook spool, may replay a
+/// backlog for up to [`capture_spool::SPOOL_DRAIN_BUDGET`] (plus the one
+/// request in flight when it runs out) before it sends its own event. Every
+/// request after the lookup is bounded by the 1 s connect budget plus this
+/// timeout, and the first one to time out ends the hook's network work: the
+/// event is spooled. So a stalled daemon costs about 0.5 s + 2 s, a backlog
+/// replay at most 0.5 s + 1.5 s + 2 s = 4 s, and a daemon that restarts and
+/// then stalls mid-replay 5 s. The hook does not rely on Claude Code killing
+/// it.
+const CAPTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wall-clock limit for a capture hook's direct append after the hook spool
+/// failed (see [`spooled_append`]): the fallback is skipped, or abandoned,
+/// past this point in the hook, so it never pushes the hook past 5 s.
+const CAPTURE_FALLBACK_DEADLINE: Duration = Duration::from_millis(4_500);
 
 /// Cap on a capture hook's session-capsule lookup, connect included. A local
 /// lookup takes milliseconds; past this the observation is appended
@@ -255,7 +289,23 @@ fn build_client(project_root: String, hook_type: HookType) -> Result<Client, Str
             ))
         });
     }
-    Ok(Client::with_config(config).with_request_timeout(HOOK_REQUEST_TIMEOUT))
+    let timeout = if is_capture(hook_type) {
+        CAPTURE_REQUEST_TIMEOUT
+    } else {
+        HOOK_REQUEST_TIMEOUT
+    };
+    Ok(Client::with_config(config).with_request_timeout(timeout))
+}
+
+/// Whether `hook_type` appends an observation (and so uses the hook spool).
+fn is_capture(hook_type: HookType) -> bool {
+    matches!(
+        hook_type,
+        HookType::PostToolUse
+            | HookType::PostToolUseFailure
+            | HookType::UserPromptSubmit
+            | HookType::SubagentStop
+    )
 }
 
 /// Whether the daemon's endpoint (its socket, or its TCP port file) exists. A
@@ -301,11 +351,10 @@ pub async fn dispatch(
     match hook_type {
         HookType::SessionStart => session_start(input, client).await,
         HookType::PreCompact => Ok(Some(pre_compact())),
-        HookType::PostToolUse | HookType::PostToolUseFailure => {
-            post_tool_use(hook_type, input, client).await
-        }
-        HookType::UserPromptSubmit => user_prompt_submit(input, client).await,
-        HookType::SubagentStop => subagent_stop(input, client).await,
+        HookType::PostToolUse
+        | HookType::PostToolUseFailure
+        | HookType::UserPromptSubmit
+        | HookType::SubagentStop => capture(hook_type, input, CaptureSink::Direct(client)).await,
         // Stop is a turn end, not a session end: nothing to do.
         HookType::Stop => Ok(None),
         HookType::SessionEnd => session_end(input, client).await,
@@ -376,62 +425,172 @@ fn pre_compact() -> String {
     PRE_COMPACT_INSTRUCTIONS.to_string()
 }
 
-/// PostToolUse / PostToolUseFailure: append a tool-use observation.
+/// Where a capture hook sends its observation.
+enum CaptureSink<'a> {
+    /// Straight to the daemon, as [`dispatch`] does: a failure is returned
+    /// and the event is not kept.
+    Direct(&'a Client),
+    /// Through the project's hook spool, as [`run_hook`] does: an event the
+    /// daemon can't take is spooled and replayed by a later hook (#346).
+    Spooled {
+        spooled: &'a SpooledClient,
+        /// When the hook started, for [`CAPTURE_FALLBACK_DEADLINE`].
+        started: Instant,
+    },
+}
+
+impl CaptureSink<'_> {
+    fn client(&self) -> &Client {
+        match self {
+            CaptureSink::Direct(client) => client,
+            CaptureSink::Spooled { spooled, .. } => spooled.client(),
+        }
+    }
+}
+
+/// The capture hooks: append one observation, attached to the session's
+/// open capsule when there is one.
 ///
-/// The failure hook reuses the same mapping; Node's `post-tool-use-failure.js`
-/// routes through the identical `onPostToolUse` path with the error populated
-/// (`tool_error || error || 'Unknown error'`). We reproduce that by filling a
-/// default error when the failure hook carries none.
-async fn post_tool_use(
+/// - PostToolUse / PostToolUseFailure append a tool-use observation. The
+///   failure hook reuses the same mapping; Node's `post-tool-use-failure.js`
+///   routes through the identical `onPostToolUse` path with the error
+///   populated (`tool_error || error || 'Unknown error'`), which
+///   [`map_capture`] reproduces.
+/// - UserPromptSubmit appends a `message` observation, and nothing for an
+///   empty or whitespace prompt (Node's early return).
+/// - SubagentStop appends a `node_end` observation. The mapping reads
+///   `agent_type`, `agent_id` and the subagent's final text
+///   (`last_assistant_message`, or the legacy `output` key) directly.
+///
+/// The observation's `ts` is set here, at capture, so an event the spool
+/// replays later keeps the time it happened (#346). The daemon would
+/// otherwise stamp it on receipt.
+async fn capture(
     hook_type: HookType,
     input: &HookInput,
-    client: &Client,
+    sink: CaptureSink<'_>,
 ) -> Result<Option<String>, HookError> {
-    if let Some(observation) =
+    let client = sink.client();
+    let Some(mut observation) =
         map_capture_in_project(hook_type, input, &client.config().project_root)
-    {
-        let capsule_id = open_capsule_id(hook_type, input, client).await;
-        client
-            .append_observation(observation, capsule_id, Some(true))
-            .await?;
+    else {
+        return Ok(None);
+    };
+    observation.ts.get_or_insert_with(now_ms);
+    let lookup = open_capsule_id(hook_type, input, client).await;
+    match sink {
+        CaptureSink::Direct(client) => {
+            client
+                .append_observation(observation, lookup.capsule_id, Some(true))
+                .await?;
+        }
+        CaptureSink::Spooled { spooled, started } => {
+            spooled_append(hook_type, spooled, observation, lookup, started).await?;
+        }
     }
     Ok(None)
 }
 
-/// UserPromptSubmit: append a `message` observation. Mirrors the Node early
-/// return when the content is empty/whitespace.
-async fn user_prompt_submit(
-    input: &HookInput,
-    client: &Client,
-) -> Result<Option<String>, HookError> {
-    // Empty/whitespace prompts append nothing (Node's early return).
-    if let Some(observation) = map_capture_in_project(
-        HookType::UserPromptSubmit,
-        input,
-        &client.config().project_root,
-    ) {
-        let capsule_id = open_capsule_id(HookType::UserPromptSubmit, input, client).await;
-        client
-            .append_observation(observation, capsule_id, Some(true))
-            .await?;
-    }
-    Ok(None)
-}
-
-/// SubagentStop: append a `node_end` observation.
+/// Append through the hook spool.
 ///
-/// The mapping reads `agent_type`, `agent_id` and the subagent's final text
-/// (`last_assistant_message`, or the legacy `output` key) directly.
-async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
-    if let Some(observation) =
-        map_capture_in_project(HookType::SubagentStop, input, &client.config().project_root)
-    {
-        let capsule_id = open_capsule_id(HookType::SubagentStop, input, client).await;
-        client
-            .append_observation(observation, capsule_id, Some(true))
-            .await?;
+/// - Delivered: silent.
+/// - Spooled (the daemon is unreachable, stalled, or overloaded while a
+///   backlog drains): logs `[kindling] <Label> spooled: ...` with the pending
+///   count.
+/// - Rejected by the daemon: the error is returned, as with a direct append.
+/// - The spool itself failed (an I/O error): the event is sent directly
+///   instead, so a broken spool never makes a hook worse than a plain
+///   append. The direct attempt is skipped or cut off at
+///   [`CAPTURE_FALLBACK_DEADLINE`].
+///
+/// When the capsule lookup already found the daemon unreachable, the event is
+/// spooled without a second attempt to reach (and start) the daemon.
+async fn spooled_append(
+    hook_type: HookType,
+    spooled: &SpooledClient,
+    mut observation: ObservationInput,
+    lookup: CapsuleLookup,
+    started: Instant,
+) -> Result<(), HookError> {
+    let label = hook_type.log_label();
+    // The id is fixed before the first attempt, so the spooled entry, its
+    // replay and a direct fallback all carry it and the daemon stores the
+    // event once (#345 ids are kept).
+    observation
+        .id
+        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    let capsule_id = lookup.capsule_id;
+    let result = match &lookup.outage {
+        Some(cause) => {
+            spooled
+                .spool_after_failure(observation.clone(), capsule_id.clone(), Some(true), cause)
+                .await
+        }
+        None => {
+            spooled
+                .append_observation(observation.clone(), capsule_id.clone(), Some(true))
+                .await
+        }
+    };
+    let err = match result {
+        Ok(AppendOutcome::Delivered(_)) => return Ok(()),
+        Ok(AppendOutcome::Spooled) => {
+            let pending = spooled
+                .pending_count()
+                .map_or_else(|_| "unknown".to_string(), |n| n.to_string());
+            eprintln!(
+                "[kindling] {label} spooled: daemon unreachable ({pending} pending); \
+                 the next capture hook that reaches it replays the spool"
+            );
+            return Ok(());
+        }
+        Err(SpoolError::Client(err)) => return Err(err.into()),
+        Err(err) => err,
+    };
+
+    eprintln!("[kindling] {label} warning: the hook spool failed ({err}); sending directly");
+    let remaining = CAPTURE_FALLBACK_DEADLINE.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(HookError::Client(ClientError::Unavailable(format!(
+            "observation lost: the hook spool failed and the hook's {CAPTURE_FALLBACK_DEADLINE:?} \
+             budget is spent"
+        ))));
     }
-    Ok(None)
+    match tokio::time::timeout(
+        remaining,
+        spooled
+            .client()
+            .append_observation(observation, capsule_id, Some(true)),
+    )
+    .await
+    {
+        Ok(result) => {
+            result?;
+            Ok(())
+        }
+        Err(_) => Err(HookError::Client(ClientError::Http(format!(
+            "observation lost: the hook spool failed and the direct append timed out after \
+             {remaining:?}"
+        )))),
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The result of [`open_capsule_id`].
+struct CapsuleLookup {
+    /// The session's open capsule, if the lookup found one.
+    capsule_id: Option<Id>,
+    /// The connectivity error the lookup failed with (the daemon could not be
+    /// reached or started, or the connection broke), if it did. A lookup that
+    /// timed out or was answered with an error is not an outage: the daemon
+    /// may still take the append.
+    outage: Option<ClientError>,
 }
 
 /// The id of the session's open capsule, for attaching a captured observation.
@@ -443,25 +602,41 @@ async fn subagent_stop(input: &HookInput, client: &Client) -> Result<Option<Stri
 /// parallel tool hooks would race to open it.
 ///
 /// A failed lookup is logged and also yields `None`, so attaching can never
-/// cost the observation itself.
+/// cost the observation itself. A lookup that could not reach the daemon is
+/// reported as an outage, so the spooled path skips its own attempt.
 ///
 /// The lookup is capped at [`CAPSULE_LOOKUP_TIMEOUT`], so it and the append
 /// together stay inside Claude Code's capture-hook timeout.
-async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client) -> Option<Id> {
-    let session_id = input.session_key()?;
+async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client) -> CapsuleLookup {
+    let mut lookup = CapsuleLookup {
+        capsule_id: None,
+        outage: None,
+    };
+    let Some(session_id) = input.session_key() else {
+        return lookup;
+    };
     let error =
         match tokio::time::timeout(CAPSULE_LOOKUP_TIMEOUT, client.get_open_capsule(session_id))
             .await
         {
-            Ok(Ok(capsule)) => return capsule.map(|c| c.id),
-            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(capsule)) => {
+                lookup.capsule_id = capsule.map(|c| c.id);
+                return lookup;
+            }
+            Ok(Err(e)) => {
+                let message = e.to_string();
+                if matches!(e, ClientError::Unavailable(_) | ClientError::Http(_)) {
+                    lookup.outage = Some(e);
+                }
+                message
+            }
             Err(_) => format!("timed out after {CAPSULE_LOOKUP_TIMEOUT:?}"),
         };
     eprintln!(
         "[kindling] {} warning: looking up the session capsule: {error}",
         hook_type.log_label()
     );
-    None
+    lookup
 }
 
 /// SessionEnd: close the session's open capsule. No-op (success) when the
@@ -591,8 +766,47 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let capsule_id = runtime.block_on(open_capsule_id(HookType::PostToolUse, &input, &client));
-        assert_eq!(capsule_id, None);
+        let lookup = runtime.block_on(open_capsule_id(HookType::PostToolUse, &input, &client));
+        assert_eq!(lookup.capsule_id, None);
+        // The failure is an outage, so the spooled path spools at once.
+        assert!(
+            matches!(lookup.outage, Some(ClientError::Unavailable(_))),
+            "{:?}",
+            lookup.outage
+        );
+    }
+
+    #[test]
+    fn only_the_capture_hooks_spool() {
+        for hook_type in [
+            HookType::PostToolUse,
+            HookType::PostToolUseFailure,
+            HookType::UserPromptSubmit,
+            HookType::SubagentStop,
+        ] {
+            assert!(is_capture(hook_type), "{hook_type:?}");
+        }
+        for hook_type in [
+            HookType::SessionStart,
+            HookType::Stop,
+            HookType::SessionEnd,
+            HookType::PreCompact,
+        ] {
+            assert!(!is_capture(hook_type), "{hook_type:?}");
+        }
+    }
+
+    /// The capture budget: lookup, drain budget and one request (connect
+    /// included) fit in Claude Code's 5 s capture-hook timeout.
+    #[test]
+    fn capture_budget_fits_claude_codes_timeout() {
+        let connect = ClientConfig::defaults().unwrap().connect_timeout;
+        let worst = CAPSULE_LOOKUP_TIMEOUT
+            + capture_spool::SPOOL_DRAIN_BUDGET
+            + connect
+            + CAPTURE_REQUEST_TIMEOUT;
+        assert!(worst <= Duration::from_secs(5), "{worst:?}");
+        assert!(CAPTURE_FALLBACK_DEADLINE < Duration::from_secs(5));
     }
 
     #[test]

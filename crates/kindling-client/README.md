@@ -29,7 +29,12 @@ There is **no standalone `kindling-spool` crate**. The spool module ships inside
 - `with_process_lock(true)` coordinates the processes through `<spool>.lock` and `<spool>.drain.lock`. One process drains at a time, an append never waits more than 500 ms for the lock, and a process that finds a drain running sends its observation straight to the daemon. Network filesystems are not supported.
 - `with_drain_budget(duration)` stops each drain from starting new replays after `duration`. The rest stays spooled for the next drain. A request already in flight is not interrupted, so set a request timeout on the client (`Client::with_request_timeout`) to bound a drain against a stalled daemon.
 
-A backlog entry the daemon rejects never fails `append_observation`. A `4xx` rejection, or a third failure of another kind, moves the entry to `<spool>.dead.ndjson`. `SpooledClient::loss_counters()` (or `loss_counters_from_path`) reports observations that were lost, malformed lines that were dropped, and entries that were dead-lettered; `kindling spool status` shows the same counts. See the [`spool` module docs](https://docs.rs/kindling-client/latest/kindling_client/spool/index.html) for the details.
+Two more opt-in hooks for such producers:
+
+- `with_entry_sanitizer(Arc::new(|input| ...))` rewrites each observation just before it is written to the spool file, and nowhere else: an observation the daemon accepts directly never passes through it. Use it to mask a spooled entry as the daemon would mask it on receipt, so the spool at rest holds no more than the database. The Claude Code hooks pass the daemon's own secret masking.
+- `SpooledClient::spool_after_failure(input, capsule_id, validate, &err)` spools an observation without trying the daemon, for a caller that has just seen it unreachable. It saves a second connect (and daemon spawn) attempt during an outage.
+
+A backlog entry the daemon rejects never fails `append_observation`. A `4xx` rejection, or a third failure of another kind, moves the entry to `<spool>.dead.ndjson`. A `502`, `503` or `504` (a daemon that is up but overloaded) is treated like an outage: the drain stops and nothing is counted against the entry. `SpooledClient::loss_counters()` (or `loss_counters_from_path`) reports observations that were lost, malformed lines that were dropped, and entries that were dead-lettered; `kindling spool status` shows the same counts. See the [`spool` module docs](https://docs.rs/kindling-client/latest/kindling_client/spool/index.html) for the details.
 
 ## Example
 

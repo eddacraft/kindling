@@ -926,3 +926,127 @@ async fn client_error_rejection_is_dead_lettered_at_once() {
     );
     assert!(file_ids(&spool).is_empty());
 }
+
+/// A daemon that is up but overloaded (`502`, `503`, `504`) is not the
+/// entry's fault: the drain stops without counting a failure, so repeated
+/// flushes never dead-letter a valid entry (#346).
+#[cfg(unix)]
+#[tokio::test]
+async fn overloaded_daemon_never_dead_letters_an_entry() {
+    for status in [502u16, 503, 504] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.ndjson");
+        let queued = vec!["busy".to_string(), "after".to_string()];
+        write_spool(&spool, &queued);
+        let daemon = MockDaemon::start(Behaviour {
+            reject: HashMap::from([("busy".to_string(), status)]),
+            ..Default::default()
+        });
+        let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+        for attempt in 1..=4 {
+            let report = client
+                .flush()
+                .await
+                .unwrap_or_else(|e| panic!("{status} flush {attempt} must not fail: {e}"));
+            assert_eq!(report.replayed, 0, "{status} flush {attempt}");
+            assert_eq!(report.remaining, 2, "{status} flush {attempt}");
+        }
+
+        assert_eq!(file_ids(&spool), queued, "{status}: entries kept in order");
+        assert!(
+            !with_suffix(&spool, ".dead.ndjson").exists(),
+            "{status}: nothing dead-lettered"
+        );
+        assert_eq!(client.loss_counters().await.dead_lettered, 0, "{status}");
+        let sidecar = std::fs::read_to_string(with_suffix(&spool, ".status.json")).unwrap();
+        assert!(
+            !sidecar.contains("replayFailures"),
+            "{status}: no failure counted: {sidecar}"
+        );
+        assert_eq!(
+            daemon.received(),
+            vec!["busy".to_string(); 4],
+            "{status}: the drain stops at the busy head each time"
+        );
+    }
+}
+
+/// The entry sanitizer runs on what is written to the spool, and only there:
+/// a delivered observation never passes through it.
+#[cfg(unix)]
+#[tokio::test]
+async fn entry_sanitizer_runs_only_on_spooled_entries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let config = locked_config(&spool).with_entry_sanitizer(Arc::new(
+        move |input: &mut ObservationInput| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            input.content = input.content.replace("hunter2", "[masked]");
+        },
+    ));
+
+    let daemon = MockDaemon::start(Behaviour::default());
+    let healthy = SpooledClient::with_config(mock_client(&daemon.socket), config.clone());
+    let mut input = message_input("healthy");
+    input.content = "password hunter2".to_string();
+    let outcome = healthy.append_observation(input, None, None).await.unwrap();
+    assert!(
+        matches!(outcome, AppendOutcome::Delivered(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "delivered path not sanitized"
+    );
+
+    let down = SpooledClient::with_config(down_client(&spool), config);
+    let mut input = message_input("down");
+    input.content = "password hunter2".to_string();
+    let outcome = down.append_observation(input, None, None).await.unwrap();
+    assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let on_disk = std::fs::read_to_string(&spool).unwrap();
+    assert!(on_disk.contains("password [masked]"), "{on_disk}");
+    assert!(!on_disk.contains("hunter2"), "{on_disk}");
+}
+
+/// `spool_after_failure` spools without sending anything, assigns an id when
+/// the caller left none, and records the cause as the last error.
+#[cfg(unix)]
+#[tokio::test]
+async fn spool_after_failure_makes_no_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let daemon = MockDaemon::start(Behaviour::default());
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let cause = kindling_client::ClientError::Unavailable("lookup found no daemon".to_string());
+    let mut input = message_input("unused");
+    input.id = None;
+    let outcome = client
+        .spool_after_failure(input, None, Some(true), &cause)
+        .await
+        .expect("spooled");
+    assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+    assert!(daemon.received().is_empty(), "no request was sent");
+
+    let ids = file_ids(&spool);
+    assert_eq!(ids.len(), 1);
+    assert!(!ids[0].is_empty(), "an id was assigned");
+    let status = client.spool_status().await.unwrap();
+    assert_eq!(status.pending_count, 1);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("lookup found no daemon")),
+        "{status:?}"
+    );
+}

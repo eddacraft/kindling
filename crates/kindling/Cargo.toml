@@ -41,7 +41,7 @@ regex = "1"
 # Cross-platform file identity (dev/ino on Unix, volume serial + file index on
 # Windows) for the export/browse output-path guard (#431).
 same-file = "1"
-uuid = { version = "1", features = ["v5"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 eddacraft-tui = { version = "0.6", features = ["lifecycle"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29"

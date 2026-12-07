@@ -188,3 +188,61 @@ async fn spool_status_cli_reads_sidecar_after_real_flush() {
     assert_eq!(second["lastFlushTimeMs"], first["lastFlushTimeMs"]);
     assert_eq!(second["replayAttempts"], first["replayAttempts"]);
 }
+
+/// #346: without `--spool-path`, `spool status` reports the current
+/// project's Claude Code hook spool, in both output forms.
+#[test]
+fn spool_status_defaults_to_the_project_hook_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(project.path()).unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    let spool = home
+        .path()
+        .join(".kindling")
+        .join("projects")
+        .join(kindling_store::project_id(&root_str))
+        .join("hook-spool.ndjson");
+    std::fs::create_dir_all(spool.parent().unwrap()).unwrap();
+    let entry = serde_json::json!({
+        "input": { "id": "spooled-1", "kind": "message", "content": "x", "scopeIds": {} },
+        "spooledAt": 1
+    });
+    std::fs::write(&spool, format!("{entry}\n")).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_kindling"))
+            .args(["spool", "status"])
+            .args(args)
+            .current_dir(&root)
+            .env("HOME", home.path())
+            .env("KINDLING_REPO_ROOT", &root)
+            .output()
+            .expect("run kindling spool status");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let human = run(&[]);
+    assert!(
+        human.contains(&format!("Spool path:       {}", spool.display())),
+        "{human}"
+    );
+    assert!(human.contains("Pending count:    1"), "{human}");
+    assert!(human.contains("Dropped count:    0"), "{human}");
+
+    let json: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(json["spoolPath"], serde_json::json!(spool));
+    assert_eq!(json["pendingCount"], serde_json::json!(1));
+
+    // An explicit path still wins.
+    let other = home.path().join("other.ndjson");
+    let explicit: serde_json::Value =
+        serde_json::from_str(&run(&["--spool-path", other.to_str().unwrap(), "--json"])).unwrap();
+    assert_eq!(explicit["spoolPath"], serde_json::json!(other));
+    assert_eq!(explicit["pendingCount"], serde_json::json!(0));
+}
