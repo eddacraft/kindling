@@ -14,6 +14,12 @@ use crate::observation::ObservationKind;
 /// Observation fields every kind must carry on the wire (camelCase keys).
 pub const OBSERVATION_REQUIRED_FIELDS: &[&str] = &["content", "provenance", "scopeIds", "ts"];
 
+/// Response header naming the daemon that answered (KINTEG-016). Its value is
+/// an opaque id, new for each serve call, with no ordering meaning. A response
+/// without it comes from a daemon of unknown identity. HTTP header names are
+/// case-insensitive; this is the lowercase spelling.
+pub const DAEMON_INSTANCE_HEADER: &str = "x-kindling-instance";
+
 /// One entry in the machine-readable kind registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(TS), ts(export, export_to = "../bindings/"))]

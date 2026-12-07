@@ -149,6 +149,32 @@ fn generate_tcp_secret() -> String {
     hex
 }
 
+/// A fresh daemon instance id (KINTEG-016): normally 16 bytes from the OS RNG
+/// as 32 lowercase hex characters. It is independent of the TCP bearer secret,
+/// which health and 401 responses would otherwise expose. If the RNG fails, a
+/// process-unique mix keeps serve running instead of adding a panic path: the
+/// id only has to differ between serve calls, and carries no order.
+pub(crate) fn mint_instance_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = u64::from(std::process::id()).rotate_left(32);
+        bytes[..8].copy_from_slice(&(nanos ^ pid).to_le_bytes());
+        bytes[8..].copy_from_slice(&call.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
 /// Constant-time byte comparison so a bearer-token check does not leak the
 /// secret through timing. Unequal lengths fail, but the loop still runs over
 /// the presented value to keep the work data-independent.
@@ -185,6 +211,8 @@ fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
 /// is never treated as authorization.
 pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
     let activity = Arc::clone(state.activity());
+    // A minted id is always hex, so this only fails for a hand-set test value.
+    let instance = axum::http::HeaderValue::from_str(state.instance_id()).ok();
     Router::new()
         .route("/v1/health", axum::routing::get(handlers::health))
         .merge(generic_events::routes())
@@ -257,6 +285,25 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
                 }
             },
         ))
+        // Daemon identity (KINTEG-016). Added last so it runs outermost and
+        // labels every response the router writes, including the bearer
+        // gate's 401, the drain's 503, the 404 fallback and 405.
+        .layer(axum::middleware::map_response(
+            move |mut response: axum::response::Response| {
+                let instance = instance.clone();
+                async move {
+                    if let Some(value) = instance {
+                        response.headers_mut().insert(
+                            axum::http::HeaderName::from_static(
+                                kindling_types::DAEMON_INSTANCE_HEADER,
+                            ),
+                            value,
+                        );
+                    }
+                    response
+                }
+            },
+        ))
         .with_state(state)
 }
 
@@ -297,9 +344,14 @@ pub const CONNECTION_DRAIN: Duration = Duration::from_secs(5);
 async fn serve_with_state(
     config: ServerConfig,
     state: AppState,
-    control: ServeControl,
+    mut control: ServeControl,
 ) -> Result<(), ServerError> {
     let _pid_guard = acquire_pid_lock(&config.pid_path)?;
+    // One id per serve call, minted once this call owns the lock, so a daemon
+    // that loses the lock race never has one (KINTEG-016).
+    let instance: Arc<str> = Arc::from(mint_instance_id());
+    let state = state.with_instance_id(Arc::clone(&instance));
+    control.assign_instance(instance);
 
     // The loopback-TCP transport has no per-user boundary (any local process can
     // connect to 127.0.0.1:<port>), so it requires a per-daemon bearer secret;
@@ -1028,4 +1080,114 @@ mod tests {
             .unwrap();
         assert_eq!(notes, 3);
     }
+}
+
+/// KINTEG-016: the instance header is on every response the router writes.
+#[cfg(test)]
+mod instance_header_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use kindling_types::DAEMON_INSTANCE_HEADER;
+    use tower::ServiceExt;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const PROJECT: &str = "/tmp/kindling-instance-header/project";
+
+    fn request(method: &str, path: &str, project: Option<&str>, body: String) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if let Some(project) = project {
+            builder = builder.header(PROJECT_HEADER, project);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    async fn send(router: &Router, req: Request<Body>) -> (StatusCode, Option<String>) {
+        let response = router.clone().oneshot(req).await.unwrap();
+        let instance = response
+            .headers()
+            .get(DAEMON_INSTANCE_HEADER)
+            .map(|value| value.to_str().unwrap().to_string());
+        (response.status(), instance)
+    }
+
+    #[tokio::test]
+    async fn every_response_class_carries_the_instance_header() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf()).with_instance_id(ID);
+        let router = build_router(state.clone(), None);
+        let oversized = format!("{{\"payload\":\"{}\"}}", "A".repeat(BODY_LIMIT_PROBE));
+        let cases = [
+            (
+                StatusCode::OK,
+                request("GET", "/v1/health", None, String::new()),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                request("GET", "/v1/capsules/open?sessionId=s", None, String::new()),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                request("GET", "/v1/no-such-route", None, String::new()),
+            ),
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                request("GET", "/v1/generic-events", Some(PROJECT), String::new()),
+            ),
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                request("POST", "/v1/generic-events", Some(PROJECT), oversized),
+            ),
+        ];
+        for (expected, req) in cases {
+            let (status, instance) = send(&router, req).await;
+            assert_eq!(status, expected);
+            assert_eq!(instance.as_deref(), Some(ID), "{expected}");
+        }
+
+        // 5xx: the project database cannot be created under a file.
+        let file = home.path().join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        let broken = build_router(AppState::new(file).with_instance_id(ID), None);
+        let (status, instance) = send(
+            &broken,
+            request(
+                "GET",
+                "/v1/capsules/open?sessionId=s",
+                Some(PROJECT),
+                String::new(),
+            ),
+        )
+        .await;
+        assert!(status.is_server_error(), "{status}");
+        assert_eq!(instance.as_deref(), Some(ID));
+
+        // 401 from the TCP bearer gate.
+        let tcp = build_router(state.clone(), Some(Arc::from("secret")));
+        let (status, instance) = send(
+            &tcp,
+            request(
+                "GET",
+                "/v1/capsules/open?sessionId=s",
+                Some(PROJECT),
+                String::new(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(instance.as_deref(), Some(ID));
+
+        // 503 once serve has closed admission during a drain.
+        state.activity().close();
+        let (status, instance) =
+            send(&router, request("GET", "/v1/health", None, String::new())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(instance.as_deref(), Some(ID));
+    }
+
+    /// Larger than the generic-event body limit.
+    const BODY_LIMIT_PROBE: usize = 512 * 1024;
 }

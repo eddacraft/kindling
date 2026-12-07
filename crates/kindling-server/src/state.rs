@@ -95,6 +95,9 @@ pub struct AppState {
     /// Keyed limits applied to every writable project open.
     generic_events: GenericEventServerSettings,
     activity: Arc<Activity>,
+    /// The id this daemon puts in every response's instance header
+    /// (KINTEG-016).
+    instance_id: Arc<str>,
     /// Idle time after which an open `session` capsule is closed as abandoned.
     abandoned_after: Duration,
     /// Set when [`crate::serve`] returns. Recovery passes check it between
@@ -165,6 +168,7 @@ impl AppState {
             keyed_metrics: Arc::new(KeyedMetrics::default()),
             generic_events: GenericEventServerSettings::default(),
             activity: Arc::new(Activity::new()),
+            instance_id: Arc::from(crate::mint_instance_id()),
             abandoned_after,
             recovery_cancelled: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -180,6 +184,19 @@ impl AppState {
     pub fn with_generic_event_settings(mut self, settings: GenericEventServerSettings) -> Self {
         self.generic_events = settings;
         self
+    }
+
+    /// Name this state's daemon (KINTEG-016). Serve sets a fresh id once it
+    /// holds the PID lock. [`AppState::new`] mints a default, so a router built
+    /// without serve still labels its responses.
+    pub(crate) fn with_instance_id(mut self, instance_id: impl Into<Arc<str>>) -> Self {
+        self.instance_id = instance_id.into();
+        self
+    }
+
+    /// The id the daemon puts in every response's instance header.
+    pub(crate) fn instance_id(&self) -> &Arc<str> {
+        &self.instance_id
     }
 
     /// The quota the daemon advertises and enforces.
