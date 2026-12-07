@@ -2,6 +2,7 @@
 //! feature wiring, docs.rs metadata, and documentation that the spool ships
 //! inside `kindling-client` (no standalone spool crate).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,21 +57,145 @@ fn all_workspace_crates_use_workspace_version_and_pins() {
             manifest.contains("version.workspace = true"),
             "{crate_dir} must use version.workspace = true"
         );
-        for dep in CRATES {
-            if *dep == *crate_dir {
+    }
+
+    let metadata = cargo_metadata(&root);
+    let packages = metadata["packages"].as_array().expect("packages array");
+    let published: BTreeSet<&str> = packages
+        .iter()
+        .filter(|p| is_published(p))
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    let expected: BTreeSet<&str> = CRATES
+        .iter()
+        .map(|dir| match *dir {
+            "kindling" => "eddacraft-kindling",
+            other => other,
+        })
+        .collect();
+    assert_eq!(
+        published, expected,
+        "the published workspace crates must be exactly the release set"
+    );
+    for package in packages.iter().filter(|p| is_published(p)) {
+        assert_eq!(
+            package["version"].as_str(),
+            Some(WORKSPACE_VERSION),
+            "{} must be published at {WORKSPACE_VERSION}",
+            package["name"]
+        );
+    }
+
+    let (checked, stale) = stale_intra_workspace_pins(&metadata, WORKSPACE_VERSION);
+    assert!(
+        checked > 0,
+        "cargo metadata must report intra-workspace dependencies to check"
+    );
+    assert!(
+        stale.is_empty(),
+        "every intra-workspace dependency must be pinned at {WORKSPACE_VERSION}:\n{}",
+        stale.join("\n")
+    );
+}
+
+/// `cargo metadata --no-deps` for the workspace: every member, with each
+/// declared dependency's own version requirement and path.
+fn cargo_metadata(root: &Path) -> serde_json::Value {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("cargo metadata emits JSON")
+}
+
+/// `publish = false` appears in metadata as an empty registry list.
+fn is_published(package: &serde_json::Value) -> bool {
+    !package["publish"].as_array().is_some_and(Vec::is_empty)
+}
+
+/// Check every dependency of a published crate on another workspace crate,
+/// reading its declared version requirement from `cargo metadata --no-deps`
+/// output. Returns how many dependencies were checked and those whose
+/// requirement is not `^{expected}`. A path dependency with no version
+/// reports `*`; one with no path is checked too, since it would resolve to
+/// a registry release of the workspace crate.
+fn stale_intra_workspace_pins(
+    metadata: &serde_json::Value,
+    expected: &str,
+) -> (usize, Vec<String>) {
+    let packages = metadata["packages"].as_array().expect("packages array");
+    let workspace: BTreeSet<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
+    let want = format!("^{expected}");
+    let mut checked = 0;
+    let mut stale = Vec::new();
+    for package in packages.iter().filter(|p| is_published(p)) {
+        let name = package["name"].as_str().unwrap_or("?");
+        for dep in package["dependencies"].as_array().into_iter().flatten() {
+            let dep_name = dep["name"].as_str().unwrap_or("?");
+            if !workspace.contains(dep_name) {
                 continue;
             }
-            let pin = format!("version = \"{WORKSPACE_VERSION}\"");
-            let dep_path = format!("path = \"../{dep}\"");
-            let umbrella_path = "path = \"../kindling\"";
-            if manifest.contains(&dep_path) || manifest.contains(umbrella_path) {
-                assert!(
-                    manifest.contains(&pin),
-                    "{crate_dir} must pin intra-workspace deps at {WORKSPACE_VERSION}"
-                );
+            checked += 1;
+            let req = dep["req"].as_str().unwrap_or("");
+            if req != want {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                stale.push(format!(
+                    "{name} -> {dep_name} ({kind}) has `{req}`, expected `{want}`"
+                ));
             }
         }
     }
+    (checked, stale)
+}
+
+#[test]
+fn stale_pin_check_reads_each_dependency_not_the_whole_manifest() {
+    // `a` pins `b` correctly and `c` at an old version. Its manifest still
+    // contains `version = "0.4.1"`, which the old substring check accepted.
+    // `b` names workspace crate `c` without a path, which is checked too.
+    let metadata = serde_json::json!({
+        "packages": [
+            {"name": "a", "publish": null, "dependencies": [
+                {"name": "b", "kind": null, "req": "^0.4.1", "path": "/ws/crates/b"},
+                {"name": "c", "kind": null, "req": "^0.4.0", "path": "/ws/crates/c"},
+                {"name": "d", "kind": "dev", "req": "*", "path": "/ws/crates/d"},
+                {"name": "serde", "kind": null, "req": "^1"}
+            ]},
+            {"name": "b", "publish": null, "dependencies": [
+                {"name": "c", "kind": "build", "req": "^0.3.0"}
+            ]},
+            {"name": "c", "publish": null, "dependencies": []},
+            {"name": "d", "publish": null, "dependencies": []},
+            {"name": "private", "publish": [], "dependencies": [
+                {"name": "b", "kind": null, "req": "*", "path": "/ws/crates/b"}
+            ]}
+        ]
+    });
+    assert_eq!(
+        stale_intra_workspace_pins(&metadata, "0.4.1"),
+        (
+            4,
+            vec![
+                "a -> c (normal) has `^0.4.0`, expected `^0.4.1`".to_string(),
+                "a -> d (dev) has `*`, expected `^0.4.1`".to_string(),
+                "b -> c (build) has `^0.3.0`, expected `^0.4.1`".to_string(),
+            ]
+        )
+    );
 }
 
 #[test]
