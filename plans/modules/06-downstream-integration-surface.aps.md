@@ -305,7 +305,11 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check))
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Ready
+- **Status:** Merged — slice 1 [#450](https://github.com/eddacraft/kindling/pull/450),
+  2a [#459](https://github.com/eddacraft/kindling/pull/459),
+  2b [#466](https://github.com/eddacraft/kindling/pull/466),
+  3 [#465](https://github.com/eddacraft/kindling/pull/465),
+  4 [#470](https://github.com/eddacraft/kindling/pull/470) (`d519c18`)
 
 ### KINTEG-016: Daemon instance signal for the runtime's re-check after reconnect
 
@@ -431,7 +435,10 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
     [Performance](../specs/2026-11-18-generic-event-keyed-append-design.md#performance-contract-and-bench-t3-g-2)
     passes on the release commit. Its results, with the APFS report, are
     recorded in ENGINEERING-HISTORY. A gate failure blocks the release and
-    returns the decision to the maintainer.
+    returns the decision to the maintainer. The `keyed-durable` group the gate
+    runs does not exist in `kindling-bench` yet (its groups are `cold-start`,
+    `direct-service`, `daemon` and `outage-recovery`); this item adds it as
+    the spec describes.
   - Every document listed in
     [Documentation and release notes](../specs/2026-11-18-generic-event-keyed-append-design.md#documentation-and-release-notes)
     is current, including the macOS caveat and the upgrade note.
