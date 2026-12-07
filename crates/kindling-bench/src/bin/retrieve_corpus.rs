@@ -16,23 +16,28 @@
 //! The database is opened writable: point it at a copy you are happy to
 //! migrate.
 use std::error::Error;
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::Instant;
 
+use kindling_bench::cli::utf8_arg;
 use kindling_service::KindlingService;
 use kindling_types::{RetrieveOptions, RetrievedEntity, ScopeIds};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<OsString> = std::env::args_os().collect();
     if args.len() < 7 {
         return Err(
             "usage: retrieve_corpus <db> <now_ms> <session=ID|repo=ID|-> <max_candidates> <reps> <query>..."
                 .into(),
         );
     }
+    // The database path stays an OS string: the store decides whether it can
+    // open it. Every other argument is text.
     let db = Path::new(&args[1]);
-    let now: i64 = args[2].parse()?;
-    let scope = match args[3].as_str() {
+    let text = |i: usize| utf8_arg(&args[i]);
+    let now: i64 = text(2)?.parse()?;
+    let scope = match text(3)? {
         "-" => ScopeIds::default(),
         s => match s.split_once('=') {
             Some(("session", id)) => ScopeIds {
@@ -55,19 +60,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter(|id| !id.is_empty())
         .map(String::from)
         .collect();
-    let max: u32 = args[4].parse()?;
-    let reps: usize = args[5].parse()?;
+    let max: u32 = text(4)?.parse()?;
+    let reps: usize = text(5)?.parse()?;
     if reps == 0 {
         return Err("reps must be at least 1".into());
     }
+    let queries = args[6..]
+        .iter()
+        .map(|query| utf8_arg(query))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let started = Instant::now();
     let service = KindlingService::open(db)?;
     eprintln!("open_ms={:.1}", started.elapsed().as_secs_f64() * 1e3);
 
-    for query in &args[6..] {
+    for query in queries {
         let options = RetrieveOptions {
-            query: query.clone(),
+            query: query.to_string(),
             scope_ids: scope.clone(),
             token_budget: None,
             max_candidates: Some(max),
