@@ -244,7 +244,12 @@ Pin (N) --------- (1) Observation | Summary
 
 ### Database Schema
 
-The **canonical schema** is `schema/schema.sql` (the DDL reflecting the state after all migrations) together with `schema/version.json` (currently **version 6**). The Rust store (`kindling-store`) MUST produce exactly this structure from a fresh database. The runtime version is also readable from any SQLite client via `PRAGMA user_version;`.
+The **canonical schema** is `schema/schema.sql` at revision 9, as declared
+in `schema/version.json`. The Rust store (`kindling-store`) produces this
+structure when it opens a fresh database. Read the applied revision with
+`SELECT MAX(version) FROM schema_migrations;`. `PRAGMA user_version` reports
+the minimum reader version (6), and `/v1/health` reports the wire version as
+`schemaVersion` (6) alongside `schemaRevision` (9).
 
 Key facts (authoritative source is `schema/schema.sql`):
 

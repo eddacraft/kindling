@@ -41,6 +41,22 @@ kindling is Rust-canonical. A release is a **GitHub Release** plus a
 See the [branching strategy](branching-strategy.md) for the branch model that
 this runbook assumes.
 
+## v0.5.0 release gates
+
+The [KINTEG-015 release plan](../../plans/modules/06-downstream-integration-surface.aps.md#kinteg-015e-release-prep-and-050-publication)
+requires the complete `generic-event@1` capability, including KINTEG-015c and
+KINTEG-015d, before releasing from `main`. Check the release commit against
+that plan before promoting the `Unreleased` notes or cutting the tag.
+
+- Record the ext4 performance gate and the APFS benchmark report in
+  `ENGINEERING-HISTORY.md`. Run the crash suite with `test-failpoints`.
+- Package the workspace and run the commit, restart and lookup round-trip
+  against the packaged crates before publication. Repeat the round-trip after
+  installing from crates.io.
+- Check the [documentation and upgrade notes](../../plans/specs/2026-11-18-generic-event-keyed-append-design.md#documentation-and-release-notes)
+  against the completed capability, including daemon restart, bundle
+  compatibility and the macOS durability caveat.
+
 ## 1. Preflight (required)
 
 Run from the repo root with a clean working tree on the latest `main`:
@@ -75,7 +91,16 @@ Sanity assertions before promoting:
 - `CHANGELOG.md` has user-facing notes for this release and
   `ENGINEERING-HISTORY.md` has the matching technical history.
 - `python3 scripts/check-release-docs.py --release-version X.Y.Z` succeeds.
+- If Claude Code hooks or commands changed, check the matching plugin versions
+  in `.claude-plugin/marketplace.json` and
+  `plugins/kindling-claude-code/.claude-plugin/plugin.json`. Verify the plugin
+  upgrade with the candidate binary. For v0.5.0, exercise `SessionEnd` and
+  compaction or resume using the installed plugin.
 - README install instructions (the install script, `cargo install eddacraft-kindling`, Homebrew) still work.
+- Compare the hosted [CLI reference](https://docs.eddacraft.ai/kindling/reference/cli)
+  and [installation guide](https://docs.eddacraft.ai/kindling/quickstart/install)
+  with the release candidate. Coordinate the hosted documentation update with
+  publication so its commands, defaults and upgrade steps match the downloadable binary.
 
 ## 2. Stabilise the release
 
