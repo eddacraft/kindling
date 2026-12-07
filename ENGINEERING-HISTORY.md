@@ -15,6 +15,40 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Daemon instance signal (KINTEG-016; maintainer decision in #451, design
+  council plan-56f99c9d).** Server: `serve_with_state` mints the id once it
+  holds the PID lock, 16 bytes from `getrandom` as 32 lowercase hex
+  characters, never derived from the TCP bearer secret, the pid or the time.
+  If the RNG fails the daemon serves with no id and sends no header. The
+  outermost router layer (`map_response`) adds `X-Kindling-Instance` to every
+  response the router writes, including 400, 401, 404, 405, 413, the draining
+  503 and 5xx; responses hyper writes itself for malformed requests carry
+  none. `Readiness::Ready` carries the id, so `ServeHandle::instance_id()` is
+  `None` until ready and for a daemon that lost the lock race. `kindling
+  serve` logs `daemon ready instance=… pid=… transport=…` and `daemon exit …`
+  to stderr. `DAEMON_INSTANCE_HEADER` lives in `kindling-types`. Health and
+  `Capability` are unchanged, so there is no bindings drift. Client: a
+  `DaemonTracker` (a mutex over the last instance and a `u64` generation) is
+  shared through an `Arc` by every clone and recorded in `exchange` when the
+  response head arrives, so a failed body read and the keyed status-only
+  fallback still record; a transport failure with no head records nothing.
+  The header must be exactly one value of 1 to 64 RFC 9110 token characters;
+  anything else is unknown, and an unknown identity always raises the
+  generation (the council recorded a dissent on this rule). `RawResponse`
+  carries its observation, so `generic_event_support_observed()` returns its
+  own response's observation even while a clone records. Runtime: the cache
+  holds `{limits, generation}` and is valid only while the generation is
+  current; an answer older than the cached one never replaces it, and a
+  support check during which another identity was recorded (its answer moved
+  the generation by more than one) is not cached, since it may come from a
+  daemon that was replaced while it was in flight; the start
+  probe now calls `generic_event_support_observed()` and seeds the cache.
+  `settings_applied`'s own-daemon ground compares the answering instance with
+  the embedded slot's `ServeHandle::instance_id()`; `holds_running_daemon` is
+  removed. Runtime tests count health calls and generic-event sends through a
+  counting UDS proxy in front of real daemons and a scripted daemon, and each
+  fails on the slice 2b runtime. The embedded-restart case is a unit test
+  that stops the slot's daemon without closing the slot. Resolves ISS-007.
 - **`generic-event@1` advertised (KINTEG-015d slice 4, council plan-551b78ef).**
   `GET /v1/health` always includes the `generic-event` v1 entry, with the
   fixed limits and the quota from `ServeOptions` (absent when none is set).

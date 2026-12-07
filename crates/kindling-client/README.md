@@ -80,6 +80,20 @@ pages and WAL, in backups and in earlier export bundles.
 daemon advertises `generic-event@1`; a 0.4 daemon advertises nothing, and the
 call returns `None`.
 
+## Which daemon answered
+
+Every 0.5 daemon response carries an `X-Kindling-Instance` header naming the
+daemon lifetime that sent it. The client records it when the response head
+arrives, in one record shared by every clone. `Client::daemon_observation()`
+returns a `DaemonObservation`: the last `DaemonInstance` seen and a generation
+that rises whenever a different daemon answers, or one that sends no valid
+header (an unknown identity never equals another). A request that got no
+response records nothing. `Client::generic_event_support_observed()` returns
+the support answer with the observation of that same response, so an answer
+can be tied to the daemon that gave it even while other requests record newer
+ones. Instance ids are opaque: compare them for equality only. Knowing which
+daemon answered says nothing about its settings or capabilities.
+
 ## Timeouts
 
 Each call is bounded. `ClientConfig::connect_timeout` (default 1 s) covers reaching or auto-spawning the daemon. The request timeout (default 30 s) covers the exchange after that. A daemon that accepts the connection but never answers makes the call fail with `ClientError::Http` instead of hanging, and `SpooledClient` spools the observation. On a latency-sensitive path, set a tighter budget:

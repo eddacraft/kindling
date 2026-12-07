@@ -22,7 +22,7 @@ pub mod summary;
 
 pub use capability::{
     build_capability, kind_registry, supported_kind_names, Capability, CapabilityFeature,
-    KindRegistryEntry, OBSERVATION_REQUIRED_FIELDS,
+    KindRegistryEntry, DAEMON_INSTANCE_HEADER, OBSERVATION_REQUIRED_FIELDS,
 };
 pub use capsule::{Capsule, CapsuleInput, CapsuleStatus, CapsuleType, CLAUDE_CODE_SESSION_INTENT};
 pub use common::{Id, ScopeIds, Timestamp, ValidationError};

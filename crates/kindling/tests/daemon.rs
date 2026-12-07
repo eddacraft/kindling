@@ -511,6 +511,62 @@ impl Drop for ChildGuard {
     }
 }
 
+/// KINTEG-016: `serve` writes its instance id to stderr once it is ready and
+/// again when it exits, so an operator can match responses to the process.
+#[cfg(unix)]
+#[test]
+fn serve_logs_its_instance_id_at_ready_and_exit() {
+    use std::io::Read;
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("k.sock");
+    let mut child = ChildGuard::new(
+        Command::new(env!("CARGO_BIN_EXE_kindling"))
+            .arg("serve")
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--kindling-home")
+            .arg(home.path())
+            .args(["--idle-timeout", "1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let pid = child.as_mut().id();
+    let status = wait_with_timeout(child.as_mut(), Duration::from_secs(10));
+    assert!(status.is_some_and(|s| s.success()), "{status:?}");
+    let mut err = String::new();
+    child
+        .as_mut()
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+
+    let field = |line: &str, name: &str| {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .map(str::to_string)
+    };
+    let ready = err
+        .lines()
+        .find(|line| line.contains("daemon ready"))
+        .unwrap_or_else(|| panic!("no ready line: {err}"));
+    let exit = err
+        .lines()
+        .find(|line| line.contains("daemon exit"))
+        .unwrap_or_else(|| panic!("no exit line: {err}"));
+    let id = field(ready, "instance").unwrap();
+    assert_eq!(id.len(), 32, "{ready}");
+    assert_eq!(field(exit, "instance").as_deref(), Some(id.as_str()));
+    for line in [ready, exit] {
+        assert_eq!(field(line, "pid"), Some(pid.to_string()), "{line}");
+        assert_eq!(field(line, "transport").as_deref(), Some("uds"), "{line}");
+    }
+}
+
 /// Wait for a child to exit within `timeout`, returning its status (or `None`
 /// on timeout, after killing it).
 fn wait_with_timeout(

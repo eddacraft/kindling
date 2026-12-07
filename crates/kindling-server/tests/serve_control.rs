@@ -293,3 +293,88 @@ async fn serve_options_reach_every_project_the_daemon_serves() {
         .unwrap();
     assert!(result.is_ok(), "{result:?}");
 }
+
+fn instance_header(response: &support::TestResponse) -> Option<&str> {
+    response
+        .headers
+        .get(kindling_types::DAEMON_INSTANCE_HEADER)
+        .map(|value| value.to_str().unwrap())
+}
+
+/// KINTEG-016: each serve call, even two in one process on the same home, has
+/// its own instance id. The handle reports it only once the daemon is ready,
+/// and every response carries it. Health does not.
+#[tokio::test]
+async fn each_serve_call_has_its_own_instance_id_on_every_response() {
+    let home = tempfile::tempdir().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let config = config(home.path());
+        let socket = config.socket_path.clone();
+        let (control, handle) = serve_control();
+        assert_eq!(
+            handle.instance_id(),
+            None,
+            "no id before the daemon is ready"
+        );
+        let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
+        assert!(tokio::time::timeout(Duration::from_secs(5), handle.ready())
+            .await
+            .unwrap());
+        let id = handle.instance_id().expect("a ready daemon has an id");
+        assert_eq!(id.len(), 32, "{id}");
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{id}"
+        );
+
+        {
+            let mut client = Client::connect(&socket).await;
+            let health = client.send("GET", "/v1/health", None, None).await;
+            assert_eq!(instance_header(&health), Some(id.as_str()));
+            assert!(health.json().get("instanceId").is_none());
+            let missing = client.send("GET", "/v1/no-such-route", None, None).await;
+            assert_eq!(missing.status, hyper::StatusCode::NOT_FOUND);
+            assert_eq!(instance_header(&missing), Some(id.as_str()));
+        }
+
+        handle.shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), serve)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        seen.push(id);
+    }
+    assert_ne!(seen[0], seen[1], "a new serve call is a new daemon");
+}
+
+/// KINTEG-016: the id is never the loopback-TCP bearer secret, which health
+/// and 401 responses would otherwise leak to an unauthenticated caller.
+#[tokio::test]
+async fn the_instance_id_is_not_the_tcp_secret() {
+    let home = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        transport: kindling_server::Transport::Tcp,
+        ..config(home.path())
+    };
+    let (control, handle) = serve_control();
+    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
+    assert!(tokio::time::timeout(Duration::from_secs(5), handle.ready())
+        .await
+        .unwrap());
+    let id = handle.instance_id().unwrap();
+    let secret = std::fs::read_to_string(home.path().join("kindling.token")).unwrap();
+    let secret = secret.trim();
+    assert!(!secret.is_empty());
+    assert_ne!(id, secret);
+    assert!(!secret.contains(&id) && !id.contains(secret));
+
+    handle.shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(10), serve)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}

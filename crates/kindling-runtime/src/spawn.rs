@@ -9,8 +9,8 @@
 //! - [`SpawnStrategy::Embedded`] starts an in-process
 //!   [`serve_with_options`] on a tokio task (the `cold_spawn_starts_daemon`
 //!   pattern). The spawned [`JoinHandle`] and the daemon's [`ServeHandle`] are
-//!   captured so the [`Runtime`](crate::Runtime) can tell whether its own
-//!   daemon is running and stop it on [`shutdown`](crate::Runtime::shutdown).
+//!   captured so the [`Runtime`](crate::Runtime) knows its own daemon's
+//!   instance id and can stop it on [`shutdown`](crate::Runtime::shutdown).
 //! - [`SpawnStrategy::AttachOnly`] errors when a spawn is required — it never
 //!   starts a daemon.
 //! - [`SpawnStrategy::External`] execs the real `kindling` binary on `PATH`.
@@ -98,16 +98,17 @@ impl ServerHandleSlot {
         Ok(())
     }
 
-    /// Whether a daemon this runtime started is running and holds the PID
-    /// lock and listener. A daemon that lost the lock race or idled out does
-    /// not count, however recently the spawner fired.
-    pub(crate) fn holds_running_daemon(&self) -> bool {
-        self.0.lock().ok().is_some_and(|guard| {
-            guard
-                .daemon
-                .as_ref()
-                .is_some_and(|d| !d.task.is_finished() && d.handle.is_ready())
-        })
+    /// The instance id of the latest daemon this runtime started, once it
+    /// holds the PID lock and listens (KINTEG-016). A daemon that lost the
+    /// lock race never gets one, however recently the spawner fired. A
+    /// response carrying this id came from this runtime's own daemon.
+    pub(crate) fn instance_id(&self) -> Option<String> {
+        self.0
+            .lock()
+            .ok()?
+            .daemon
+            .as_ref()
+            .and_then(|d| d.handle.instance_id())
     }
 
     /// Close the slot, ask the stored daemon to stop, and wait up to
@@ -152,6 +153,17 @@ impl ServerHandleSlot {
     fn abort(&self) {
         if let Some(daemon) = self.take() {
             daemon.task.abort();
+        }
+    }
+
+    /// Stop the stored daemon and wait for it, leaving the slot open, so the
+    /// next request that finds no daemon starts a new one: an in-process
+    /// restart, as after an idle-out.
+    #[cfg(test)]
+    pub(crate) async fn stop_for_restart(&self) {
+        if let Some(EmbeddedDaemon { task, handle }) = self.take() {
+            handle.shutdown();
+            let _ = task.await;
         }
     }
 
@@ -407,11 +419,11 @@ mod tests {
     }
 
     /// The spawner fired, but its daemon lost the PID lock to another owner:
-    /// it is not a running daemon of this runtime, so its settings do not
-    /// count as applied. A daemon that holds the lock does count.
+    /// it never answers as this runtime's daemon, so it has no instance id.
+    /// A daemon that holds the lock has one.
     #[cfg(unix)]
     #[tokio::test]
-    async fn only_a_daemon_holding_the_lock_counts_as_running() {
+    async fn only_a_daemon_holding_the_lock_has_an_instance_id() {
         let home = tempfile::tempdir().unwrap();
         let server_config = temp_server_config(home.path());
         let flag = SpawnFlag::new();
@@ -437,8 +449,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(flag.fired());
-        assert!(
-            !slot.holds_running_daemon(),
+        assert_eq!(
+            slot.instance_id(),
+            None,
             "a daemon that lost the PID lock is not this runtime's daemon"
         );
         drop(other_owner);
@@ -447,14 +460,15 @@ mod tests {
         slot.start_serve(server_config, ServeOptions::default())
             .unwrap();
         for _ in 0..400 {
-            if slot.holds_running_daemon() {
+            if slot.instance_id().is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(slot.holds_running_daemon());
+        let instance = slot.instance_id().expect("the lock holder has an id");
+        assert_eq!(instance.len(), 32);
         assert!(slot.shutdown(Duration::from_secs(10)).await.is_ok());
-        assert!(!slot.holds_running_daemon());
+        assert_eq!(slot.instance_id(), None);
     }
 
     /// Controlled failure: the embedded spawner runs and the daemon answers,

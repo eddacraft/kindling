@@ -90,6 +90,7 @@ pub struct Client {
 /// A decoded HTTP response.
 pub struct TestResponse {
     pub status: StatusCode,
+    pub headers: hyper::HeaderMap,
     pub body: Bytes,
 }
 
@@ -140,13 +141,18 @@ impl Client {
 
         let resp: Response<_> = self.sender.send_request(req).await.expect("send_request");
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp
             .into_body()
             .collect()
             .await
             .expect("collect body")
             .to_bytes();
-        TestResponse { status, body }
+        TestResponse {
+            status,
+            headers,
+            body,
+        }
     }
 
     /// Send a request with optional project header, arbitrary extra headers,
@@ -175,13 +181,18 @@ impl Client {
 
         let resp: Response<_> = self.sender.send_request(req).await.expect("send_request");
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp
             .into_body()
             .collect()
             .await
             .expect("collect body")
             .to_bytes();
-        TestResponse { status, body }
+        TestResponse {
+            status,
+            headers,
+            body,
+        }
     }
 
     /// Path of the socket this client is connected to (for fresh connections).

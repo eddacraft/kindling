@@ -5,6 +5,8 @@
 //!
 //! [`serve_with_options`]: crate::serve_with_options
 
+use std::sync::Arc;
+
 use tokio::sync::watch;
 
 /// Keyed generic-event limits for a daemon. They apply to every project the
@@ -28,10 +30,11 @@ pub struct ServeOptions {
     pub generic_events: GenericEventServerSettings,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Readiness {
     Pending,
-    Ready,
+    /// Ready, with the instance id the daemon labels its responses with.
+    Ready(Option<Arc<str>>),
 }
 
 /// The daemon's side of one serve call: it reports readiness and observes a
@@ -43,6 +46,8 @@ enum Readiness {
 pub struct ServeControl {
     shutdown: watch::Receiver<bool>,
     ready: watch::Sender<Readiness>,
+    /// Set by serve once it holds the PID lock (KINTEG-016).
+    instance: Option<Arc<str>>,
 }
 
 /// The caller's side of one serve call.
@@ -60,6 +65,7 @@ pub fn serve_control() -> (ServeControl, ServeHandle) {
         ServeControl {
             shutdown: shutdown_rx,
             ready: ready_tx,
+            instance: None,
         },
         ServeHandle {
             shutdown: shutdown_tx,
@@ -75,9 +81,15 @@ impl Default for ServeControl {
 }
 
 impl ServeControl {
+    /// Record the instance id this serve call labels its responses with.
+    pub(crate) fn assign_instance(&mut self, instance: Arc<str>) {
+        self.instance = Some(instance);
+    }
+
     /// Record that the daemon holds its ownership lock and listener.
     pub(crate) fn mark_ready(&self) {
-        self.ready.send_replace(Readiness::Ready);
+        self.ready
+            .send_replace(Readiness::Ready(self.instance.clone()));
     }
 
     /// A future that resolves once shutdown is requested. It never resolves if
@@ -112,7 +124,17 @@ impl ServeHandle {
     /// without waiting. It stays `true` after serve returns: pair it with the
     /// serve task's own state to know the daemon is still running.
     pub fn is_ready(&self) -> bool {
-        *self.ready.borrow() == Readiness::Ready
+        matches!(*self.ready.borrow(), Readiness::Ready(_))
+    }
+
+    /// The id this daemon sends in the `X-Kindling-Instance` header of every
+    /// response (KINTEG-016). `None` until the daemon is ready, so only a
+    /// daemon that holds its lock has one. Each serve call has a new id.
+    pub fn instance_id(&self) -> Option<String> {
+        match &*self.ready.borrow() {
+            Readiness::Ready(instance) => instance.as_deref().map(str::to_string),
+            Readiness::Pending => None,
+        }
     }
 
     /// Wait until the daemon holds its ownership lock and listener. Returns
@@ -122,7 +144,7 @@ impl ServeHandle {
         let mut ready = self.ready.clone();
         // Bound so the borrowed `Ref` from `wait_for` is dropped before `ready`.
         let reached = ready
-            .wait_for(|state| *state == Readiness::Ready)
+            .wait_for(|state| matches!(state, Readiness::Ready(_)))
             .await
             .is_ok();
         reached

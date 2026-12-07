@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::transport::{self, AttemptFailure, OutgoingRequest, RawResponse};
 use crate::{
-    Client, ClientError, CommitFailure, ConflictKind, GenericEvent, GenericEventForget,
-    GenericEventLimits, GenericEventLookup, GenericEventReceipt, RejectReason,
+    Client, ClientError, CommitFailure, ConflictKind, DaemonObservation, GenericEvent,
+    GenericEventForget, GenericEventLimits, GenericEventLookup, GenericEventReceipt, RejectReason,
 };
 
 const EVENTS: &str = "/v1/generic-events";
@@ -124,9 +124,22 @@ impl Client {
     /// A missing feature or unrecognised limits shape yields `None`. Append
     /// and lookup do not call this method implicitly.
     pub async fn generic_event_support(&self) -> Result<Option<GenericEventLimits>, ClientError> {
-        Ok(self
-            .health()
-            .await?
+        Ok(self.generic_event_support_observed().await?.0)
+    }
+
+    /// [`generic_event_support`](Self::generic_event_support), with the
+    /// [`DaemonObservation`] recorded from the same health response
+    /// (KINTEG-016).
+    ///
+    /// The observation names the daemon instance whose answer this is, and the
+    /// tracker generation at that response, even if another request on a clone
+    /// of this client records a newer one meanwhile. Use it to tie the answer
+    /// to the daemon that gave it.
+    pub async fn generic_event_support_observed(
+        &self,
+    ) -> Result<(Option<GenericEventLimits>, DaemonObservation), ClientError> {
+        let (health, observation) = self.health_observed().await?;
+        let limits = health
             .features
             .into_iter()
             .filter(|entry| {
@@ -134,7 +147,8 @@ impl Client {
                     && entry.version == GENERIC_EVENT_FEATURE_VERSION
             })
             .filter_map(|entry| entry.limits)
-            .find_map(|limits| serde_json::from_value(limits).ok()))
+            .find_map(|limits| serde_json::from_value(limits).ok());
+        Ok((limits, observation))
     }
 
     /// Append a generic event, with one identical re-append after an ambiguous
@@ -292,6 +306,7 @@ impl Client {
     ) -> Result<RawResponse, AttemptFailure> {
         transport::request_attempt(
             self.config(),
+            &self.tracker,
             opts.attempt_timeout,
             OutgoingRequest {
                 method: "POST",

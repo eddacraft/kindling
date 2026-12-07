@@ -149,6 +149,23 @@ fn generate_tcp_secret() -> String {
     hex
 }
 
+/// A fresh daemon instance id (KINTEG-016): 16 bytes from the OS RNG as 32
+/// lowercase hex characters, independent of the TCP bearer secret, the pid
+/// and the time. `None` if the RNG fails: the daemon then serves without an
+/// id and its responses carry no instance header, which clients read as an
+/// unknown identity. Serving on matters more than the signal, and an id
+/// derived from anything else could repeat across daemons.
+pub(crate) fn mint_instance_id() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
 /// Constant-time byte comparison so a bearer-token check does not leak the
 /// secret through timing. Unequal lengths fail, but the loop still runs over
 /// the presented value to keep the work data-independent.
@@ -185,6 +202,10 @@ fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
 /// is never treated as authorization.
 pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
     let activity = Arc::clone(state.activity());
+    // A minted id is always hex, so this only fails for a hand-set test value.
+    let instance = state
+        .instance_id()
+        .and_then(|id| axum::http::HeaderValue::from_str(id).ok());
     Router::new()
         .route("/v1/health", axum::routing::get(handlers::health))
         .merge(generic_events::routes())
@@ -257,6 +278,25 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
                 }
             },
         ))
+        // Daemon identity (KINTEG-016). Added last so it runs outermost and
+        // labels every response the router writes, including the bearer
+        // gate's 401, the drain's 503, the 404 fallback and 405.
+        .layer(axum::middleware::map_response(
+            move |mut response: axum::response::Response| {
+                let instance = instance.clone();
+                async move {
+                    if let Some(value) = instance {
+                        response.headers_mut().insert(
+                            axum::http::HeaderName::from_static(
+                                kindling_types::DAEMON_INSTANCE_HEADER,
+                            ),
+                            value,
+                        );
+                    }
+                    response
+                }
+            },
+        ))
         .with_state(state)
 }
 
@@ -297,9 +337,16 @@ pub const CONNECTION_DRAIN: Duration = Duration::from_secs(5);
 async fn serve_with_state(
     config: ServerConfig,
     state: AppState,
-    control: ServeControl,
+    mut control: ServeControl,
 ) -> Result<(), ServerError> {
     let _pid_guard = acquire_pid_lock(&config.pid_path)?;
+    // One id per serve call, minted once this call owns the lock, so a daemon
+    // that loses the lock race never has one (KINTEG-016).
+    let instance: Option<Arc<str>> = mint_instance_id().map(Arc::from);
+    let state = state.set_instance_id(instance.clone());
+    if let Some(instance) = instance {
+        control.assign_instance(instance);
+    }
 
     // The loopback-TCP transport has no per-user boundary (any local process can
     // connect to 127.0.0.1:<port>), so it requires a per-daemon bearer secret;
@@ -1028,4 +1075,137 @@ mod tests {
             .unwrap();
         assert_eq!(notes, 3);
     }
+}
+
+/// KINTEG-016: the instance header is on every response the router writes.
+#[cfg(test)]
+mod instance_header_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use kindling_types::DAEMON_INSTANCE_HEADER;
+    use tower::ServiceExt;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const PROJECT: &str = "/tmp/kindling-instance-header/project";
+
+    fn request(method: &str, path: &str, project: Option<&str>, body: String) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json");
+        if let Some(project) = project {
+            builder = builder.header(PROJECT_HEADER, project);
+        }
+        builder.body(Body::from(body)).unwrap()
+    }
+
+    async fn send(router: &Router, req: Request<Body>) -> (StatusCode, Option<String>) {
+        let response = router.clone().oneshot(req).await.unwrap();
+        let instance = response
+            .headers()
+            .get(DAEMON_INSTANCE_HEADER)
+            .map(|value| value.to_str().unwrap().to_string());
+        (response.status(), instance)
+    }
+
+    #[tokio::test]
+    async fn every_response_class_carries_the_instance_header() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf()).with_instance_id(ID);
+        let router = build_router(state.clone(), None);
+        let oversized = format!("{{\"payload\":\"{}\"}}", "A".repeat(BODY_LIMIT_PROBE));
+        let cases = [
+            (
+                StatusCode::OK,
+                request("GET", "/v1/health", None, String::new()),
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                request("GET", "/v1/capsules/open?sessionId=s", None, String::new()),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                request("GET", "/v1/no-such-route", None, String::new()),
+            ),
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                request("GET", "/v1/generic-events", Some(PROJECT), String::new()),
+            ),
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                request("POST", "/v1/generic-events", Some(PROJECT), oversized),
+            ),
+        ];
+        for (expected, req) in cases {
+            let (status, instance) = send(&router, req).await;
+            assert_eq!(status, expected);
+            assert_eq!(instance.as_deref(), Some(ID), "{expected}");
+        }
+
+        // 5xx: the project database cannot be created under a file.
+        let file = home.path().join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        let broken = build_router(AppState::new(file).with_instance_id(ID), None);
+        let (status, instance) = send(
+            &broken,
+            request(
+                "GET",
+                "/v1/capsules/open?sessionId=s",
+                Some(PROJECT),
+                String::new(),
+            ),
+        )
+        .await;
+        assert!(status.is_server_error(), "{status}");
+        assert_eq!(instance.as_deref(), Some(ID));
+
+        // 401 from the TCP bearer gate.
+        let tcp = build_router(state.clone(), Some(Arc::from("secret")));
+        let (status, instance) = send(
+            &tcp,
+            request(
+                "GET",
+                "/v1/capsules/open?sessionId=s",
+                Some(PROJECT),
+                String::new(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(instance.as_deref(), Some(ID));
+
+        // 503 once serve has closed admission during a drain.
+        state.activity().close();
+        let (status, instance) =
+            send(&router, request("GET", "/v1/health", None, String::new())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(instance.as_deref(), Some(ID));
+    }
+
+    /// A daemon without an id (its OS RNG failed) sends no header at all,
+    /// rather than an empty or derived one.
+    #[tokio::test]
+    async fn a_daemon_without_an_id_sends_no_instance_header() {
+        let home = tempfile::tempdir().unwrap();
+        let state = AppState::new(home.path().to_path_buf()).set_instance_id(None);
+        let router = build_router(state, None);
+        let (status, instance) =
+            send(&router, request("GET", "/v1/health", None, String::new())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(instance, None);
+    }
+
+    #[test]
+    fn a_minted_id_is_32_lowercase_hex_characters_and_never_repeats() {
+        let first = mint_instance_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_ne!(first, mint_instance_id().unwrap());
+    }
+
+    /// Larger than the generic-event body limit.
+    const BODY_LIMIT_PROBE: usize = 512 * 1024;
 }
