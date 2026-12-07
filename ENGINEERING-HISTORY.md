@@ -360,6 +360,49 @@ at each release; older distribution approaches may now be superseded.
     requires binary 0.5.0 or later; a `kindling status` hint naming the
     legacy hash (discuss-first); a macOS CI job; linked worktrees sharing a
     project through `git-common-dir`; bind mounts; `kindling project link`.
+- **The thin TypeScript client and the VS Code extension use the shared project-root rule (#344, 344b).**
+  `resolveProjectRoot(cwd)` in `packages/kindling/src/config.ts` mirrors
+  `kindling_client::resolve_project_root` by rule, not by code. Steps 1 and 2
+  are unchanged. Step 3 was lexical `path.resolve(cwd)`; it is now
+  `realpathSync.native(path.resolve(cwd))`, falling back to the lexical path
+  on any error, as in the plugin. `.native` is required for the same reason
+  as there: the JS `realpathSync` does not expand 8.3 names or normalise the
+  drive case, so it would diverge from the Rust resolver on Windows. The
+  containment check already appended a separator only when the root lacked
+  one, so the filesystem-root (`/`, `C:\`) bug fixed in the plugin was not
+  present here; a test now pins it.
+  - **VS Code.** `WorkspaceCapture` maps a file to its workspace folder
+    (`resolveWorkspaceRoot`, unchanged), then the folder to a project root
+    through an injectable `resolveRoot` (default `resolveProjectRoot`),
+    cached per folder in a `Map` and exposed as `rootFor(folder)`. Clients,
+    session capsules and the observation `repoId` are keyed by the root, so
+    two folders of one repository share one client and one capsule instead
+    of opening a second capsule for the same session id in the same
+    database. The extension passes `rootFor` results for activation, Log
+    Selection, Search Memory and Status. A file outside every folder is
+    skipped before any folder is resolved. Cost: one synchronous
+    `git rev-parse` per folder per window, on the extension host thread.
+  - **Windows.** Step 2 is never post-processed, so a git workspace's root is
+    git's `C:/repo` form, where the extension used VS Code's `fsPath`
+    (`c:\repo`). Every Windows git workspace therefore moves once to the
+    database the hooks already used. This is reasoned from the rule, not
+    tested on Windows.
+  - **Tests.** `packages/kindling/test/config.spec.ts` reads
+    `crates/kindling-client/tests/fixtures/project-root-vectors.json` by
+    relative repository path: the POSIX normalise rows run through
+    `resolveProjectRoot` itself (absent, non-git paths land on step 3), the
+    Win32 rows through `path.win32.resolve`, and no result may start with a
+    verbatim prefix. It adds a symlinked non-git directory (failed before:
+    it returned the link path), a real non-git directory, `..` resolved
+    lexically before a symlink, a missing path, and a filesystem-root
+    override. `workspace.spec.ts` covers a subfolder workspace, one
+    resolution per folder, two folders sharing a root, the outside-file
+    skip, search by root, and the real resolver on a temp git subfolder and
+    a symlinked folder (all failed before).
+  - **Not changed:** VS Code search still filters on `{ repoId: root }`
+    (follow-up: search the whole project database, as the CLI does after
+    #343); the OpenCode and PocketFlow adapters take a caller-built
+    `Kindling` whose default `projectRoot` picks up the new rule.
 - **Hook captures carry the project root, and hook recall reads the whole project database (#343).**
   The hook mapping ported Node's `mapping.ts`, which stored the raw `cwd` as
   `scopeIds.repoId`, while database routing, the session capsule, pins and

@@ -1,12 +1,17 @@
 /**
  * Unit tests for per-document workspace routing.
  *
- * These tests do not require a running daemon or a VS Code host.
+ * These tests do not require a running daemon or a VS Code host. The
+ * real-resolver cases use temp directories, a temp git repository and a
+ * symlink.
  */
 
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 
 import type { Capsule, Kindling, Observation } from '@eddacraft/kindling';
 
@@ -253,4 +258,165 @@ describe('DEACTIVATE_CLOSE_SIGNALS', () => {
     expect(DEACTIVATE_CLOSE_SIGNALS).not.toHaveProperty('summaryContent');
     expect(DEACTIVATE_CLOSE_SIGNALS).not.toHaveProperty('summaryConfidence');
   });
+});
+
+describe('WorkspaceCapture project-root resolution (#344)', () => {
+  const repo = resolve('/work/repo');
+  const sub = join(repo, 'packages', 'web');
+  const other = join(repo, 'packages', 'api');
+
+  let clients: Map<string, Kindling>;
+  let resolveRoot: ReturnType<typeof vi.fn<(folder: string) => string>>;
+  let capture: WorkspaceCapture;
+
+  beforeEach(() => {
+    clients = new Map();
+    resolveRoot = vi.fn((folder: string) =>
+      folder.startsWith(repo) ? repo : `${folder}-resolved`,
+    );
+    capture = new WorkspaceCapture({
+      sessionId: 's1',
+      resolveRoot,
+      createKindling: (projectRoot) => {
+        const kindling = createMockKindling();
+        clients.set(projectRoot ?? '', kindling);
+        return kindling;
+      },
+    });
+  });
+
+  it('sends a save in a subfolder workspace to the client for the resolved root', async () => {
+    const saved = await capture.captureSave(join(sub, 'src', 'a.ts'), [sub], 1);
+
+    expect(saved.observation?.scopeIds.repoId).toBe(repo);
+    expect([...clients.keys()]).toEqual([repo]);
+    const client = clients.get(repo)!;
+    expect(client.appendObservation).toHaveBeenCalledOnce();
+    const capsuleArgs = vi.mocked(client.openCapsule).mock.calls[0]![0];
+    expect(capsuleArgs.scopeIds?.repoId).toBe(repo);
+  });
+
+  it('resolves each workspace folder once across several saves', async () => {
+    await capture.captureSave(join(sub, 'a.ts'), [sub]);
+    await capture.captureSave(join(sub, 'b.ts'), [sub]);
+    await capture.captureSave(join(sub, 'c.ts'), [sub]);
+    expect(capture.rootFor(sub)).toBe(repo);
+
+    expect(resolveRoot).toHaveBeenCalledTimes(1);
+    expect(resolveRoot).toHaveBeenCalledWith(sub);
+  });
+
+  it('shares one client and one session between folders that resolve to one root', async () => {
+    const folders = [sub, other];
+    await capture.captureSave(join(sub, 'a.ts'), folders);
+    await capture.captureSave(join(other, 'b.ts'), folders);
+
+    expect(clients.size).toBe(1);
+    const client = clients.get(repo)!;
+    expect(client.openCapsule).toHaveBeenCalledOnce();
+    expect(client.appendObservation).toHaveBeenCalledTimes(2);
+    expect(resolveRoot).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips a file outside every folder without resolving any folder', async () => {
+    const result = await capture.captureSave(resolve('/tmp/outside.ts'), [sub]);
+
+    expect(result).toEqual({ skipped: true, error: 'outside workspace' });
+    expect(resolveRoot).not.toHaveBeenCalled();
+    expect(clients.size).toBe(0);
+  });
+
+  it('searches with the resolved root as repoId', async () => {
+    await capture.search('tokenizer', capture.rootFor(sub));
+
+    const client = clients.get(repo)!;
+    const options = vi.mocked(client.retrieve).mock.calls[0]![0];
+    expect(options.scopeIds).toEqual({ repoId: repo });
+  });
+});
+
+describe('WorkspaceCapture with the real resolver (#344)', () => {
+  const temps: string[] = [];
+  const saved = {
+    KINDLING_REPO_ROOT: process.env.KINDLING_REPO_ROOT,
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+  };
+
+  beforeEach(() => {
+    delete process.env.KINDLING_REPO_ROOT;
+    delete process.env.GIT_DIR;
+    delete process.env.GIT_WORK_TREE;
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    for (const dir of temps.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function scratch(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    temps.push(dir);
+    return dir;
+  }
+
+  function gitEnv(): NodeJS.ProcessEnv {
+    const env = { ...process.env };
+    delete env.GIT_DIR;
+    delete env.GIT_WORK_TREE;
+    return env;
+  }
+
+  function captureWithClients(clients: Map<string, Kindling>): WorkspaceCapture {
+    return new WorkspaceCapture({
+      sessionId: 's1',
+      createKindling: (projectRoot) => {
+        const kindling = createMockKindling();
+        clients.set(projectRoot ?? '', kindling);
+        return kindling;
+      },
+    });
+  }
+
+  it('routes a git subfolder workspace to the git toplevel', async () => {
+    const repo = join(scratch('kindling-vscode-git-'), 'repo');
+    const sub = join(repo, 'packages', 'web');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo, env: gitEnv(), stdio: 'pipe' });
+    const toplevel = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: gitEnv(),
+    }).replace(/\r?\n$/, '');
+
+    const clients = new Map<string, Kindling>();
+    const capture = captureWithClients(clients);
+    const saved = await capture.captureSave(join(sub, 'index.ts'), [sub]);
+
+    expect(saved.observation?.scopeIds.repoId).toBe(toplevel);
+    expect([...clients.keys()]).toEqual([toplevel]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'routes a symlinked non-git workspace to its target realpath',
+    async () => {
+      const base = realpathSync.native(scratch('kindling-vscode-link-'));
+      const real = join(base, 'p');
+      const link = join(base, 'plink');
+      mkdirSync(real);
+      symlinkSync(real, link, 'dir');
+
+      const clients = new Map<string, Kindling>();
+      const capture = captureWithClients(clients);
+      const saved = await capture.captureSave(join(link, 'index.ts'), [link]);
+
+      expect(saved.observation?.scopeIds.repoId).toBe(real);
+      expect([...clients.keys()]).toEqual([real]);
+    },
+  );
 });
