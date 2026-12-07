@@ -348,8 +348,12 @@ impl Runtime {
 - **Feature checks:** client methods do not pre-check (bare 404/405 →
   `Unsupported`). The runtime checks before the first write and after any
   reconnect and pre-validates limits; a re-check during recovery → `Indeterminate`.
-  The client has no reconnect signal today; KINTEG-016 adds one
-  ([ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check)).
+  The client has no reconnect signal today; KINTEG-016 adds one, a per-daemon
+  `X-Kindling-Instance` response header with no `Capability` change (maintainer
+  decision in the #451 review;
+  [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check)).
+  A cached limit or unsupported answer never rejects an operation on its own:
+  the runtime revalidates first.
 - **Settings on attach:** `GenericEventSettings` applies only to a daemon the
   runtime starts. On attach, the runtime compares the advertised
   `projectQuotaBytes` with the requested one and reports `settings_applied:

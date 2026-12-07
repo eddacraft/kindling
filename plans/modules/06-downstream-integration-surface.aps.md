@@ -330,7 +330,7 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
 - **Options:**
   1. **Client-only spawn counter.** `Client` counts the times its spawner
      fired. No wire change, but it misses a daemon replaced from outside.
-  2. **Daemon instance id (recommended).** Each `serve` process makes a random
+  2. **Daemon instance id (chosen, with the change below).** Each `serve` process makes a random
      id at start. Every response carries it in an additive
      `X-Kindling-Instance` header, and health carries it as
      `instanceId`. `Client` records the last id it saw. The runtime re-checks
@@ -347,22 +347,50 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   runtime reports the change on its next support check instead of blocking.
   A failed re-check during recovery returns `Indeterminate`, as the spec
   already says.
-- **Expected Outcome:** The option is chosen by a design council and recorded in
-  the spec. `Client` exposes the signal. `Runtime` re-checks support and
-  `settings_applied` when it changes. Tests cover an own spawn, a replacement
+- **Decision (maintainer, #451 review, 2026-12-07):** option 2, without the
+  `Capability` change. The `X-Kindling-Instance` response header is the only
+  signal; `Capability` gets no `instanceId` field, so there is no Rust API break
+  and daemon identity stays separate from capabilities. Constraints:
+  - One id per daemon lifetime, not per OS process: an embedded daemon can
+    restart inside the same process.
+  - Detection is by the first response from a replacement daemon. A change
+    cannot be guaranteed to be detected before that first write.
+  - Concurrency: a delayed response from an old daemon must not overwrite newer
+    capability state. Capability results are tied to the daemon that answered.
+    When observations conflict, invalidate and revalidate; never infer order
+    from opaque ids.
+  - A missing header means unknown identity, not necessarily a 0.4 daemon.
+  - Identity is not settings proof: knowing which daemon answered does not show
+    the requested settings were applied.
+  - Cached capabilities must not prevent discovery: revalidate before rejecting
+    an operation only because of a cached unsupported answer or a restrictive
+    cached limit.
+  - No extra round trips in steady state: the header is passive lifecycle
+    detection.
+  - No extra write replay because the identity changed: the existing bounded
+    recovery protocol and receipt guarantees stay as they are.
+  - Daemon identity, capabilities, configuration assurance and operation
+    outcomes are distinct concerns; none is inferred from another alone.
+  - Stays in 0.5.0 scope, without growing into broader daemon lifecycle
+    management.
+- **Expected Outcome:** A design council works out the implementation and
+  validation of option 2 within these constraints (not the choice of option),
+  and the result is recorded in the spec. `Client` exposes the signal. `Runtime`
+  re-checks support and `settings_applied` when it changes. Tests cover an own spawn, a replacement
   from outside (0.5 to 0.5 with a different quota), a replacement by a 0.4-like
   daemon without the header, and a daemon that stays the same (no extra health
   call).
 - **Validation:** `cargo test -p kindling-client`, `cargo test -p
   kindling-server` (header present on every route, including errors and 404),
   `cargo test -p kindling-runtime --all-features`,
-  `cargo test -p kindling-types --features ts-rs` with no bindings drift,
+  `cargo test -p kindling-types --features ts-rs` with no bindings drift (no
+  `Capability` change),
   `cargo clippy --all-targets --all-features -- -D warnings`,
   `python3 scripts/check-release-docs.py`.
 - **Dependencies:** none upstream. KINTEG-015d's runtime facade depends on it.
 - **Repositories:** `eddacraft/kindling`
-- **Confidence:** medium. Option 2 touches the public wire and API surface
-  (the CONTRIBUTING "Discuss first" lane).
+- **Confidence:** medium. Option 2 adds a response header to the wire
+  (CONTRIBUTING "Discuss first"); the maintainer approved it in the #451 review.
 - **Status:** Draft
 
 ### KINTEG-015e: Release prep and 0.5.0 publication

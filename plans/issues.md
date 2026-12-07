@@ -76,7 +76,9 @@ cannot be met as written.
 **Impact:** Without a signal, the runtime's `settings_applied` and cached limits
 can go stale after a daemon is replaced. Receipts stay correct. Tracked as
 [KINTEG-016](./modules/06-downstream-integration-surface.aps.md#kinteg-016-daemon-instance-signal-for-the-runtimes-re-check-after-reconnect),
-which KINTEG-015d's runtime facade depends on.
+which KINTEG-015d's runtime facade depends on. The maintainer chose the
+per-daemon instance header, without a `Capability` change, in the #451 review
+(2026-12-07).
 
 ## Questions
 
