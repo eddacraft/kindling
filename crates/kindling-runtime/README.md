@@ -135,10 +135,16 @@ async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
   whether it supports `generic-event@1`. A daemon that does not (0.4.x)
   answers `Unsupported` and receives nothing. An event over the advertised
   limits is rejected without being sent. The runtime keeps the limits from a
-  supported answer and checks writes against them with no extra call; before
-  it rejects a write because of a kept limit, it asks the daemon again, so a
-  daemon that now allows the write receives it. Detecting a replacement
-  daemon that would refuse a write it had allowed is not done yet.
+  supported answer, including the start-up probe's, for the daemon instance
+  that gave it, and checks writes against them with no extra call. Every
+  daemon response names its instance (`X-Kindling-Instance`); once a
+  different daemon has answered, the next keyed write asks again, once. A
+  replacement is noticed from its first response, usually that of a write,
+  whose result is returned unchanged. Before the runtime rejects a write
+  because of a kept limit, it also asks again, so a daemon that now allows
+  the write receives it. A daemon that sends no instance header (0.4.x)
+  costs one health call per keyed write, and a switch between two such
+  daemons cannot be seen.
 - **No spool.** These methods never use the spool: a failure is returned, never
   buffered.
 - **Settings.** `RuntimeConfig::generic_events` (`GenericEventSettings`) sets
@@ -146,9 +152,11 @@ async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
   starts (`SpawnStrategy::Embedded`), for every project that daemon serves. A
   daemon started by `SpawnStrategy::External` does not receive them. A runtime that attaches to a daemon
   started elsewhere cannot change them. `runtime.generic_event_support()`
-  returns the daemon's limits and `settings_applied`: true while the runtime's
-  own embedded daemon is running, or when the daemon advertises the requested
-  quota and no floor was requested (a floor cannot be compared).
+  returns the daemon's limits and `settings_applied`: true when the answer came
+  from the runtime's own embedded daemon (its instance id matches), or when
+  the daemon advertises the requested quota and no floor was requested (a
+  floor cannot be compared). Which daemon answered says nothing else about
+  its settings.
 
 ## Shutdown
 
