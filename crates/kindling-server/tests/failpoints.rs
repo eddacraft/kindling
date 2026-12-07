@@ -1,5 +1,5 @@
 //! Failpoint crash suite (KINTEG-015d): a daemon process that dies at a named
-//! point in the keyed append, and what a client sees across the restart.
+//! point in the keyed append, and what a caller sees across the restart.
 //!
 //! Build with `--features test-failpoints`. The test binary re-executes
 //! itself as the daemon: [`child_daemon`] serves when
@@ -8,21 +8,27 @@
 //! [`kindling_service::FAILPOINT_EXIT_CODE`] at that point. The daemon uses
 //! its platform transport: a Unix socket, or loopback TCP on Windows.
 //!
+//! The requests are plain HTTP/1 written here, not `kindling-client`: a
+//! versioned dev-dependency on the client would form a publish cycle with the
+//! client's own dev-dependency on this crate. A request the daemon dies
+//! during gets no response, which `kindling-client` reports as
+//! `Indeterminate` (its own tests cover that mapping).
+//!
 //! These tests prove receipt, replay and recovery behaviour across a process
 //! crash, not power-loss durability.
 
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kindling_client::{
-    AppendEventError, Client, ClientConfig, GenericEvent, GenericEventLookup, GenericEventOptions,
-    ScopeIds, Spawner, Transport,
-};
-use kindling_server::{serve, ServerConfig};
+use kindling_server::{serve, ServerConfig, PROJECT_HEADER};
+use serde_json::{json, Value};
 
 const PROJECT: &str = "/tmp/kindling-failpoints/project";
 const CHILD_HOME: &str = "KINDLING_FAILPOINT_CHILD_HOME";
+const APPEND: &str = "/v1/generic-events";
+const LOOKUP: &str = "/v1/generic-events/lookup";
 
 fn server_config(home: &Path) -> ServerConfig {
     ServerConfig {
@@ -85,7 +91,6 @@ impl Daemon {
             if let Some(status) = self.child.try_wait().unwrap() {
                 let mut stderr = String::new();
                 if let Some(mut pipe) = self.child.stderr.take() {
-                    use std::io::Read;
                     let _ = pipe.read_to_string(&mut stderr);
                 }
                 return (status.code(), stderr);
@@ -103,47 +108,117 @@ impl Drop for Daemon {
     }
 }
 
-fn client(home: &Path) -> Client {
-    Client::with_config(ClientConfig {
-        socket_path: home.join("kindling.sock"),
-        port_path: home.join("kindling.port"),
-        project_root: PROJECT.to_string(),
-        expected_schema_version: kindling_client::EXPECTED_SCHEMA_VERSION,
-        connect_timeout: Duration::from_millis(500),
-        poll_interval: Duration::from_millis(10),
-        // The test owns the daemon: the client must never start one.
-        spawn: Spawner::custom(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                "the failpoint test starts its own daemon",
-            ))
-        }),
-        transport: Transport::default(),
-        spawn_log_path: None,
+/// What one request got back.
+#[derive(Debug)]
+enum Reply {
+    /// A complete response: status and JSON body (`Null` when empty).
+    Answered(u16, Value),
+    /// The connection could not be made.
+    Unreachable,
+    /// The request went out and the connection ended with no response.
+    NoResponse,
+}
+
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+/// Connect over the daemon's platform transport. Returns the stream and the
+/// bearer token TCP requires.
+fn connect(home: &Path) -> Option<(Box<dyn Stream>, Option<String>)> {
+    #[cfg(unix)]
+    {
+        let stream = std::os::unix::net::UnixStream::connect(home.join("kindling.sock")).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Some((Box::new(stream), None))
+    }
+    #[cfg(not(unix))]
+    {
+        let port: u16 = std::fs::read_to_string(home.join("kindling.port"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let token = std::fs::read_to_string(home.join("kindling.token")).ok()?;
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Some((Box::new(stream), Some(token.trim().to_string())))
+    }
+}
+
+fn request(home: &Path, method: &str, path: &str, body: Option<&Value>) -> Reply {
+    let Some((mut stream, token)) = connect(home) else {
+        return Reply::Unreachable;
+    };
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         {PROJECT_HEADER}: {PROJECT}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        head.push_str(&format!("authorization: Bearer {token}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body.as_bytes()).is_err() {
+        return Reply::Unreachable;
+    }
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Reply::NoResponse;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("malformed status line: {head}"));
+    let body = &raw[split + 4..];
+    let json = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(body).unwrap_or_else(|err| panic!("non-JSON body ({err}): {body:?}"))
+    };
+    Reply::Answered(status, json)
+}
+
+fn wait_until_serving(home: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(
+        request(home, "GET", "/v1/health", None),
+        Reply::Answered(200, _)
+    ) {
+        assert!(Instant::now() < deadline, "the daemon child never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn envelope() -> Value {
+    json!({
+        "envelopeVersion": 1,
+        "schemaName": "example.audit",
+        "schemaVersion": 1,
+        "key": "crash-1",
+        "scopeIds": {},
+        "payload": "eyJrIjoidiJ9"
     })
 }
 
-async fn wait_until_serving(client: &Client) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while client.health().await.is_err() {
-        assert!(Instant::now() < deadline, "the daemon child never answered");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+fn lookup(home: &Path) -> Value {
+    match request(
+        home,
+        "POST",
+        LOOKUP,
+        Some(&json!({ "schemaName": "example.audit", "key": "crash-1" })),
+    ) {
+        Reply::Answered(200, body) => body,
+        other => panic!("lookup failed: {other:?}"),
     }
-}
-
-fn event() -> GenericEvent {
-    GenericEvent {
-        envelope_version: 1,
-        schema_name: "example.audit".into(),
-        schema_version: 1,
-        key: "crash-1".into(),
-        scope_ids: ScopeIds::default(),
-        payload: br#"{"step":"crash"}"#.to_vec(),
-    }
-}
-
-fn opts() -> GenericEventOptions {
-    GenericEventOptions::default().with_attempt_timeout(Duration::from_secs(5))
 }
 
 fn row_count(home: &Path) -> i64 {
@@ -156,17 +231,17 @@ fn row_count(home: &Path) -> i64 {
         .unwrap()
 }
 
-/// Crash the daemon at `failpoint` during one append. Returns what the
-/// client saw; asserts the child died at that failpoint.
-async fn append_through_a_crash(home: &Path, failpoint: &str) -> AppendEventError {
+/// Crash the daemon at `failpoint` during one append. Asserts the request got
+/// no response and the child died at that failpoint.
+fn append_through_a_crash(home: &Path, failpoint: &str) {
     let daemon = Daemon::start(home, Some(failpoint));
-    let client = client(home);
-    wait_until_serving(&client).await;
+    wait_until_serving(home);
 
-    let seen = client
-        .append_generic_event(&event(), &opts())
-        .await
-        .expect_err("the daemon died before it could reply");
+    let seen = request(home, "POST", APPEND, Some(&envelope()));
+    assert!(
+        matches!(seen, Reply::NoResponse),
+        "the daemon must die before it replies: {seen:?}"
+    );
 
     let (code, stderr) = daemon.wait_for_exit(Duration::from_secs(10));
     assert_eq!(
@@ -178,61 +253,41 @@ async fn append_through_a_crash(home: &Path, failpoint: &str) -> AppendEventErro
         stderr.contains(&format!("failpoint {failpoint}")),
         "the child must name the failpoint it died at; stderr: {stderr}"
     );
-    seen
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_crash_before_the_insert_leaves_nothing_and_the_retry_inserts() {
+#[test]
+fn a_crash_before_the_insert_leaves_nothing_and_the_retry_inserts() {
     let home = tempfile::tempdir().unwrap();
-    let seen = append_through_a_crash(home.path(), "keyed_before_commit").await;
-    assert!(
-        matches!(seen, AppendEventError::Indeterminate { .. }),
-        "a transport failure after send is indeterminate: {seen:?}"
-    );
+    append_through_a_crash(home.path(), "keyed_before_commit");
 
     let _daemon = Daemon::start(home.path(), None);
-    let client = client(home.path());
-    wait_until_serving(&client).await;
-    assert_eq!(
-        client
-            .lookup_generic_event("example.audit", "crash-1", &opts())
-            .await
-            .unwrap(),
-        GenericEventLookup::NotFound
-    );
-    let receipt = client
-        .append_generic_event(&event(), &opts())
-        .await
-        .expect("the retry inserts");
-    assert_eq!(receipt.key, "crash-1");
+    wait_until_serving(home.path());
+    assert_eq!(lookup(home.path()), json!({ "state": "notFound" }));
+    match request(home.path(), "POST", APPEND, Some(&envelope())) {
+        Reply::Answered(201, receipt) => assert_eq!(receipt["key"], "crash-1"),
+        other => panic!("the retry must insert (201): {other:?}"),
+    }
     assert_eq!(row_count(home.path()), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_crash_after_the_commit_keeps_the_row_and_the_retry_replays_it() {
+#[test]
+fn a_crash_after_the_commit_keeps_the_row_and_the_retry_replays_it() {
     let home = tempfile::tempdir().unwrap();
-    let seen = append_through_a_crash(home.path(), "keyed_after_commit").await;
-    assert!(
-        matches!(seen, AppendEventError::Indeterminate { .. }),
-        "a transport failure after send is indeterminate: {seen:?}"
-    );
+    append_through_a_crash(home.path(), "keyed_after_commit");
 
     let _daemon = Daemon::start(home.path(), None);
-    let client = client(home.path());
-    wait_until_serving(&client).await;
-    let found = match client
-        .lookup_generic_event("example.audit", "crash-1", &opts())
-        .await
-        .unwrap()
-    {
-        GenericEventLookup::Found { receipt, .. } => receipt,
-        other => panic!("the committed row must survive the crash: {other:?}"),
-    };
-    let replay = client
-        .append_generic_event(&event(), &opts())
-        .await
-        .expect("the retry replays");
-    assert_eq!(replay.event_id, found.event_id);
-    assert_eq!(replay.digest, found.digest);
+    wait_until_serving(home.path());
+    let found = lookup(home.path());
+    assert_eq!(
+        found["state"], "found",
+        "the committed row must survive the crash: {found}"
+    );
+    match request(home.path(), "POST", APPEND, Some(&envelope())) {
+        Reply::Answered(200, replay) => {
+            assert_eq!(replay["eventId"], found["receipt"]["eventId"]);
+            assert_eq!(replay["digest"], found["receipt"]["digest"]);
+        }
+        other => panic!("the retry must replay (200): {other:?}"),
+    }
     assert_eq!(row_count(home.path()), 1);
 }

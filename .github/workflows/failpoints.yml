@@ -61,7 +61,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Temp dirs under the runner's work directory. macOS's default TMPDIR
+      # lives under /var, a symlink to /private/var, and the store refuses a
+      # database path with a symlink in any component (SQLITE_OPEN_NOFOLLOW),
+      # so every server test that opens a project fails there. Remove this
+      # once the store accepts symlinked parent directories.
       - run: cargo test -p kindling-store -p kindling-server --features test-failpoints
+        env:
+          TMPDIR: ${{ runner.temp }}
 
   windows-tcp:
     name: failpoints (windows tcp)

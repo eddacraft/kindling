@@ -24,16 +24,24 @@ at each release; older distribution approaches may now be superseded.
   reply. A replay or conflict never reaches the second point. `kindling-server`
   forwards the feature and gains the `failpoints` test target, which re-runs
   its own test binary as the daemon child (a Unix socket, or loopback TCP on
-  Windows) and checks the death, the client's `Indeterminate` result, and the
-  state after a restart: nothing then a fresh insert, or the committed row then
+  Windows) and checks the death, that the request got no response (which
+  `kindling-client` reports as `Indeterminate`), and the state after a
+  restart: nothing then a fresh insert, or the committed row then
   a replay with the same event id and digest, one row either way. Disabling
   the failpoint makes both tests fail. The suite command is the spec's
   `cargo test -p kindling-store -p kindling-server --features test-failpoints`;
   the new `failpoints` workflow runs it on Linux and macOS and the server
   target on Windows, for pull requests and pushes that touch the store,
   service, server, types, schema or Cargo files, and by dispatch for the 015e
-  release check. The server's `kindling-client` dev-dependency is path-only so
-  packaging drops it and it cannot form a publish cycle. The ignored
+  release check. The target speaks plain HTTP/1 rather than using
+  `kindling-client`: the publish-readiness check requires every intra-workspace
+  dependency to be pinned, and a pinned client dev-dependency would form a
+  publish cycle with the client's dev-dependency on the server. The macOS job
+  runs with `TMPDIR` under the runner's work directory: the store refuses a
+  database path with a symlink in any component (`SQLITE_OPEN_NOFOLLOW`), and
+  macOS's default temp directory sits under the `/var` symlink, so every server
+  test that opens a project failed there. That store behaviour is a separate
+  bug in released 0.4.x, found by this job. The ignored
   `kindling-client` `crash_loop` test drives a release `kindling serve` with
   keyed appends and SIGKILLs it at seeded random moments; after each restart
   every acknowledged receipt must be `Found` unchanged, an append cut off by
