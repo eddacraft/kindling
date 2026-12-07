@@ -1,0 +1,928 @@
+#![cfg(feature = "spool")]
+//! Cross-process spool lock, drain budget, dead-letter and loss counters
+//! (#346, slice 346b).
+//!
+//! The multi-process cases re-run this test binary as a child: `child_role`
+//! is a no-op test unless `SPOOL_LOCK_ROLE` is set, in which case it plays
+//! that role and prints one `RESULT <json>` line (or `READY` for a holder).
+//!
+//! Tests that need a daemon use a mock daemon on a Unix socket and are
+//! `cfg(unix)`. The rest use no daemon at all and also run on Windows.
+
+#[path = "spool_support.rs"]
+mod support;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use kindling_client::spool::{AppendOutcome, SpoolConfig, SpoolEntry, SpooledClient};
+use kindling_client::{Client, ClientConfig, Spawner};
+use kindling_types::{ObservationInput, ObservationKind, ScopeIds};
+use serde_json::{json, Value};
+
+const PROJECT: &str = "/tmp/kindling-spool-lock-test/project";
+
+const ROLE_ENV: &str = "SPOOL_LOCK_ROLE";
+const PATH_ENV: &str = "SPOOL_LOCK_PATH";
+const SOCKET_ENV: &str = "SPOOL_LOCK_SOCKET";
+const COUNT_ENV: &str = "SPOOL_LOCK_COUNT";
+const TAG_ENV: &str = "SPOOL_LOCK_TAG";
+const PIDFILE_ENV: &str = "SPOOL_LOCK_PIDFILE";
+
+// --- helpers ----------------------------------------------------------------
+
+fn message_input(id: &str) -> ObservationInput {
+    ObservationInput {
+        id: Some(id.to_string()),
+        kind: ObservationKind::Message,
+        content: format!("content of {id}"),
+        provenance: None,
+        ts: None,
+        scope_ids: ScopeIds {
+            session_id: Some("s1".to_string()),
+            repo_id: Some(PROJECT.to_string()),
+            ..Default::default()
+        },
+        redacted: None,
+    }
+}
+
+fn entry(id: &str) -> SpoolEntry {
+    SpoolEntry {
+        input: message_input(id),
+        capsule_id: None,
+        validate: None,
+        spooled_at: None,
+    }
+}
+
+fn write_spool(path: &Path, ids: &[String]) {
+    let mut f = std::fs::File::create(path).unwrap();
+    for id in ids {
+        f.write_all(serde_json::to_string(&entry(id)).unwrap().as_bytes())
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+}
+
+/// Ids of the parseable entries in an NDJSON spool (or dead-letter) file.
+fn file_ids(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|v| v["input"]["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s: OsString = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Open a lock file the way the library does and take it, as another process
+/// would.
+fn hold_lock(path: &Path) -> std::fs::File {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    file.try_lock().expect("test takes the lock");
+    file
+}
+
+fn locked_config(spool: &Path) -> SpoolConfig {
+    SpoolConfig::new(spool).with_process_lock(true)
+}
+
+fn down_client(spool: &Path) -> Client {
+    support::down_client(with_suffix(spool, ".nope.sock"), PROJECT)
+}
+
+#[cfg(unix)]
+fn mock_client(socket: &Path) -> Client {
+    Client::with_config(ClientConfig {
+        socket_path: socket.to_path_buf(),
+        port_path: PathBuf::from("unused.port"),
+        project_root: PROJECT.to_string(),
+        expected_schema_version: support::schema_version_u32(),
+        connect_timeout: Duration::from_millis(500),
+        poll_interval: Duration::from_millis(10),
+        spawn: Spawner::custom(|| Err(std::io::Error::other("no spawn in tests"))),
+        transport: kindling_client::Transport::Uds,
+        spawn_log_path: None,
+    })
+}
+
+/// Count of each id in `ids`.
+fn tally(ids: &[String]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for id in ids {
+        *map.entry(id.clone()).or_insert(0) += 1;
+    }
+    map
+}
+
+// --- child processes --------------------------------------------------------
+
+fn child_command(role: &str, spool: &Path) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["child_role", "--exact", "--nocapture", "--test-threads=1"])
+        .env(ROLE_ENV, role)
+        .env(PATH_ENV, spool)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    cmd
+}
+
+/// Wait for a child and return its `RESULT` json.
+fn child_result(child: Child) -> Value {
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {stdout}");
+    let line = stdout
+        .lines()
+        .find_map(|l| l.split_once("RESULT ").map(|(_, json)| json))
+        .unwrap_or_else(|| panic!("child printed no RESULT: {stdout}"));
+    serde_json::from_str(line).unwrap()
+}
+
+fn run_child(role: &str, spool: &Path, envs: &[(&str, String)]) -> Value {
+    let mut cmd = child_command(role, spool);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    child_result(cmd.spawn().unwrap())
+}
+
+/// Read the child's stdout until it prints `READY`. Keep the returned reader
+/// alive while the child runs, so its stdout stays open.
+#[cfg(unix)]
+fn wait_ready(child: &mut Child) -> std::io::BufReader<std::process::ChildStdout> {
+    use std::io::{BufRead, BufReader};
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "child exited");
+        // libtest prints "test child_role ... " on the same line first.
+        if line.trim_end().ends_with("READY") {
+            return reader;
+        }
+    }
+}
+
+/// The entry point of every child process. A no-op unless `SPOOL_LOCK_ROLE`
+/// is set.
+#[test]
+fn child_role() {
+    let Ok(role) = std::env::var(ROLE_ENV) else {
+        return;
+    };
+    let spool = PathBuf::from(std::env::var(PATH_ENV).unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(play(&role, &spool));
+    println!("RESULT {result}");
+    std::io::stdout().flush().unwrap();
+    std::process::exit(0);
+}
+
+fn role_client(spool: &Path) -> Client {
+    match std::env::var(SOCKET_ENV) {
+        #[cfg(unix)]
+        Ok(socket) => mock_client(Path::new(&socket)),
+        _ => down_client(spool),
+    }
+}
+
+async fn play(role: &str, spool: &Path) -> Value {
+    let count: usize = std::env::var(COUNT_ENV)
+        .ok()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(1);
+    let tag = std::env::var(TAG_ENV).unwrap_or_else(|_| "x".to_string());
+    match role {
+        "append" => {
+            let client = SpooledClient::with_config(role_client(spool), locked_config(spool));
+            let (mut delivered, mut spooled, mut errors) = (0, 0, 0);
+            let started = Instant::now();
+            for i in 0..count {
+                match client
+                    .append_observation(message_input(&format!("{tag}-{i}")), None, None)
+                    .await
+                {
+                    Ok(AppendOutcome::Delivered(_)) => delivered += 1,
+                    Ok(AppendOutcome::Spooled) => spooled += 1,
+                    Err(_) => errors += 1,
+                }
+            }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let loss = client.loss_counters().await;
+            json!({
+                "delivered": delivered,
+                "spooled": spooled,
+                "errors": errors,
+                "elapsedMs": elapsed_ms,
+                "lost": loss.lost,
+            })
+        }
+        "flush" => {
+            let client = SpooledClient::with_config(role_client(spool), locked_config(spool));
+            match client.flush().await {
+                Ok(report) => json!({ "replayed": report.replayed, "remaining": report.remaining }),
+                Err(err) => json!({ "error": err.to_string() }),
+            }
+        }
+        "flush_spawns" => {
+            // A daemon spawn during a drain: the spawned process must not
+            // inherit the drain lock.
+            let pidfile = PathBuf::from(std::env::var(PIDFILE_ENV).unwrap());
+            let exe = std::env::current_exe().unwrap();
+            let spool_for_sleeper = spool.to_path_buf();
+            let config = ClientConfig {
+                socket_path: with_suffix(spool, ".nope.sock"),
+                port_path: with_suffix(spool, ".nope.port"),
+                project_root: PROJECT.to_string(),
+                expected_schema_version: support::schema_version_u32(),
+                connect_timeout: Duration::from_millis(200),
+                poll_interval: Duration::from_millis(10),
+                spawn: Spawner::custom(move || {
+                    let sleeper = Command::new(&exe)
+                        .args(["child_role", "--exact", "--nocapture", "--test-threads=1"])
+                        .env(ROLE_ENV, "sleeper")
+                        .env(PATH_ENV, &spool_for_sleeper)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    std::fs::write(&pidfile, sleeper.id().to_string())?;
+                    Ok(())
+                }),
+                transport: Default::default(),
+                spawn_log_path: None,
+            };
+            let client =
+                SpooledClient::with_config(Client::with_config(config), locked_config(spool));
+            let report = client.flush().await.expect("flush");
+            json!({ "replayed": report.replayed, "remaining": report.remaining })
+        }
+        "hold_locks" => {
+            let _lock = hold_lock(&with_suffix(spool, ".lock"));
+            let _drain = hold_lock(&with_suffix(spool, ".drain.lock"));
+            println!("READY");
+            std::io::stdout().flush().unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            json!({})
+        }
+        "sleeper" => {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            json!({})
+        }
+        other => panic!("unknown role {other}"),
+    }
+}
+
+// --- tests without a daemon (also run on Windows) ---------------------------
+
+/// N processes × M appends with no daemon: every line lands, none torn, no id
+/// repeated.
+#[test]
+fn concurrent_appends_without_a_daemon_keep_every_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    const PROCS: usize = 4;
+    const EACH: usize = 25;
+
+    let children: Vec<Child> = (0..PROCS)
+        .map(|p| {
+            child_command("append", &spool)
+                .env(COUNT_ENV, EACH.to_string())
+                .env(TAG_ENV, format!("p{p}"))
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let result = child_result(child);
+        assert_eq!(result["spooled"], json!(EACH), "{result}");
+    }
+
+    let raw = std::fs::read_to_string(&spool).unwrap();
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), PROCS * EACH);
+    let ids = file_ids(&spool);
+    assert_eq!(ids.len(), PROCS * EACH, "every line parses");
+    let tallies = tally(&ids);
+    assert_eq!(tallies.len(), PROCS * EACH, "no id repeated");
+}
+
+/// A `.lock` held by another process bounds the append at about 500 ms, and
+/// the event, which could not be written safely, is counted lost.
+#[test]
+fn held_lock_bounds_the_append_and_counts_it_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let _held = hold_lock(&with_suffix(&spool, ".lock"));
+
+    let result = run_child("append", &spool, &[]);
+    let elapsed = result["elapsedMs"].as_u64().unwrap();
+    assert_eq!(result["errors"], json!(1), "{result}");
+    assert_eq!(result["lost"], json!(1), "{result}");
+    assert!(
+        (450..2_000).contains(&elapsed),
+        "append waited {elapsed} ms for the lock"
+    );
+    assert!(file_ids(&spool).is_empty(), "nothing written unlocked");
+    assert_eq!(SpooledClient::loss_counters_from_path(&spool).lost, 1);
+}
+
+/// SIGKILL of a lock holder releases both locks: the next process appends and
+/// drains without waiting.
+#[cfg(unix)]
+#[test]
+fn killed_lock_holder_releases_its_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+
+    let mut holder = child_command("hold_locks", &spool).spawn().unwrap();
+    let _stdout = wait_ready(&mut holder);
+    holder.kill().unwrap(); // SIGKILL on unix
+    holder.wait().unwrap();
+
+    let result = run_child("append", &spool, &[]);
+    assert_eq!(result["spooled"], json!(1), "{result}");
+    assert!(result["elapsedMs"].as_u64().unwrap() < 450, "{result}");
+    assert!(with_suffix(&spool, ".drain.lock").exists());
+    hold_lock(&with_suffix(&spool, ".drain.lock"));
+}
+
+/// A daemon spawned during a drain does not inherit the drain lock (files are
+/// opened close-on-exec).
+#[test]
+fn spawned_process_does_not_inherit_the_drain_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let pidfile = dir.path().join("sleeper.pid");
+    write_spool(&spool, &["backlog-0".to_string()]);
+
+    let result = run_child(
+        "flush_spawns",
+        &spool,
+        &[(PIDFILE_ENV, pidfile.display().to_string())],
+    );
+    assert_eq!(result["remaining"], json!(1), "{result}");
+    let pid = std::fs::read_to_string(&pidfile).expect("the spawner ran");
+
+    // The drainer has exited; its spawned child is still running.
+    let drain_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(with_suffix(&spool, ".drain.lock"))
+        .expect("the drainer created the drain lock");
+    let free = drain_lock.try_lock();
+
+    let pid = pid.trim();
+    if cfg!(unix) {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    } else {
+        let _ = Command::new("taskkill").args(["/F", "/PID", pid]).status();
+    }
+    assert!(
+        free.is_ok(),
+        "spawned process holds the drain lock: {free:?}"
+    );
+}
+
+/// A lock path that cannot be opened fails open: the append is still spooled
+/// and the failure is recorded.
+#[tokio::test]
+async fn unopenable_lock_path_fails_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    std::fs::create_dir(with_suffix(&spool, ".lock")).unwrap();
+
+    let client = SpooledClient::with_config(down_client(&spool), locked_config(&spool));
+    let outcome = client
+        .append_observation(message_input("fail-open"), None, None)
+        .await
+        .expect("fail open: append still allowed");
+    assert!(matches!(outcome, AppendOutcome::Spooled));
+    assert_eq!(file_ids(&spool), vec!["fail-open".to_string()]);
+    let status = client.spool_status().await.unwrap();
+    let error = status.last_error.unwrap_or_default();
+    assert!(error.contains("lock"), "last_error: {error}");
+
+    // A drain never rewrites the spool without the lock.
+    client.flush().await.unwrap();
+    assert_eq!(file_ids(&spool), vec!["fail-open".to_string()]);
+}
+
+/// Loss counters add up across processes: one lost append (held lock) in one
+/// process, one quarantined line in another.
+#[test]
+fn loss_counters_add_up_across_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+
+    let held = hold_lock(&with_suffix(&spool, ".lock"));
+    let lost = run_child("append", &spool, &[(TAG_ENV, "lost".to_string())]);
+    assert_eq!(lost["lost"], json!(1), "{lost}");
+    drop(held);
+
+    write_spool(&spool, &["kept".to_string()]);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&spool)
+        .unwrap()
+        .write_all(b"{not json\n")
+        .unwrap();
+    let flushed = run_child("flush", &spool, &[]);
+    assert_eq!(flushed["remaining"], json!(1), "{flushed}");
+
+    let counters = SpooledClient::loss_counters_from_path(&spool);
+    assert_eq!(counters.lost, 1);
+    assert_eq!(counters.quarantined, 1);
+    assert_eq!(counters.dead_lettered, 0);
+}
+
+// --- tests with a mock daemon (unix sockets) --------------------------------
+
+#[cfg(unix)]
+mod mock {
+    use super::*;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default, Clone)]
+    pub struct Behaviour {
+        /// Added before answering each observation post.
+        pub delay: Duration,
+        /// Ids answered with this HTTP status instead of 201.
+        pub reject: HashMap<String, u16>,
+        /// Hold the first observation post until `release` is sent.
+        pub gate_first: bool,
+    }
+
+    pub struct MockDaemon {
+        pub socket: PathBuf,
+        /// Every observation id posted, in arrival order.
+        pub received: Arc<Mutex<Vec<String>>>,
+        /// Receives each posted id as it arrives.
+        pub posted: Receiver<String>,
+        release: Sender<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl MockDaemon {
+        pub fn start(behaviour: Behaviour) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("mock.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let (posted_tx, posted) = channel();
+            let (release, release_rx) = channel::<()>();
+            let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+            let shared = received.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    let behaviour = behaviour.clone();
+                    let shared = shared.clone();
+                    let posted_tx = posted_tx.clone();
+                    let release_rx = release_rx.clone();
+                    std::thread::spawn(move || {
+                        serve(stream, &behaviour, &shared, &posted_tx, &release_rx)
+                    });
+                }
+            });
+            Self {
+                socket,
+                received,
+                posted,
+                release,
+                _dir: dir,
+            }
+        }
+
+        pub fn release(&self) {
+            let _ = self.release.send(());
+        }
+
+        pub fn received(&self) -> Vec<String> {
+            self.received.lock().unwrap().clone()
+        }
+
+        pub fn wait_posted(&self) -> String {
+            self.posted
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a post reached the mock daemon")
+        }
+    }
+
+    fn serve(
+        mut stream: UnixStream,
+        behaviour: &Behaviour,
+        received: &Mutex<Vec<String>>,
+        posted: &Sender<String>,
+        release: &Mutex<Option<Receiver<()>>>,
+    ) {
+        let request = read_http_request(&mut stream);
+        let first_line = request.lines().next().unwrap_or("");
+        if first_line.starts_with("GET /v1/health") {
+            let body = format!(
+                r#"{{"version":"test","schemaVersion":{},"supportedKinds":[],"storagePath":"/tmp","kindRegistry":[],"projects":[]}}"#,
+                support::schema_version_u32()
+            );
+            write_http(&mut stream, "200 OK", &body);
+            return;
+        }
+        // An unknown or incomplete request is dropped, not answered with a
+        // 4xx: the client must see it as a connectivity failure, never as a
+        // rejection it would dead-letter.
+        if !first_line.starts_with("POST /v1/observations") {
+            return;
+        }
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+        let Some(id) = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+        else {
+            return;
+        };
+        received.lock().unwrap().push(id.clone());
+        let _ = posted.send(id.clone());
+        if behaviour.gate_first {
+            // Only the first post takes the receiver; it waits for release.
+            let gate = release.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
+        }
+        std::thread::sleep(behaviour.delay);
+        if let Some(status) = behaviour.reject.get(&id) {
+            write_http(
+                &mut stream,
+                &format!("{status} Rejected"),
+                r#"{"error":"rejected by mock"}"#,
+            );
+            return;
+        }
+        let body = format!(
+            r#"{{"id":"{id}","kind":"message","content":"x","provenance":{{}},"ts":1,"scopeIds":{{}},"redacted":false,"deduplicated":false,"redaction":{{"count":0,"classes":[]}}}}"#
+        );
+        write_http(&mut stream, "201 Created", &body);
+    }
+
+    fn read_http_request(stream: &mut UnixStream) -> String {
+        use std::io::Read;
+
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                // A signal (SIGCHLD from the child processes other tests
+                // spawn) is not the end of the request.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn write_http(stream: &mut UnixStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(unix)]
+use mock::{Behaviour, MockDaemon};
+
+#[cfg(unix)]
+fn socket_env(daemon: &MockDaemon) -> (&'static str, String) {
+    (SOCKET_ENV, daemon.socket.display().to_string())
+}
+
+#[cfg(unix)]
+fn backlog(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}-{i}")).collect()
+}
+
+/// An append storm while another process drains slowly: the drain leader
+/// replays the backlog once, the appenders deliver their own events directly,
+/// and every id reaches the daemon exactly once.
+#[cfg(unix)]
+#[test]
+fn append_storm_during_a_slow_drain_stores_each_id_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("backlog", 10);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        delay: Duration::from_millis(30),
+        ..Default::default()
+    });
+
+    let drainer = child_command("flush", &spool)
+        .env(SOCKET_ENV, &daemon.socket)
+        .spawn()
+        .unwrap();
+    daemon.wait_posted(); // the drain is under way
+
+    const PROCS: usize = 4;
+    const EACH: usize = 5;
+    let appenders: Vec<Child> = (0..PROCS)
+        .map(|p| {
+            child_command("append", &spool)
+                .env(SOCKET_ENV, &daemon.socket)
+                .env(COUNT_ENV, EACH.to_string())
+                .env(TAG_ENV, format!("storm{p}"))
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in appenders {
+        let result = child_result(child);
+        assert_eq!(result["errors"], json!(0), "{result}");
+    }
+    let drained = child_result(drainer);
+    assert_eq!(drained["replayed"], json!(10), "{drained}");
+
+    let received = tally(&daemon.received());
+    let mut expected: Vec<String> = old.clone();
+    for p in 0..PROCS {
+        expected.extend((0..EACH).map(|i| format!("storm{p}-{i}")));
+    }
+    for id in &expected {
+        assert_eq!(received.get(id), Some(&1), "{id} reached the daemon once");
+    }
+    assert_eq!(received.len(), expected.len());
+    assert!(file_ids(&spool).is_empty(), "spool drained");
+}
+
+/// Two drainers at once: the second finds the drain lock taken and skips, so
+/// each entry is replayed once.
+#[cfg(unix)]
+#[test]
+fn two_concurrent_drainers_replay_each_entry_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("two", 5);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        gate_first: true,
+        ..Default::default()
+    });
+
+    let first = child_command("flush", &spool)
+        .env(SOCKET_ENV, &daemon.socket)
+        .spawn()
+        .unwrap();
+    daemon.wait_posted(); // first drainer holds its first replay at the gate
+
+    let second = run_child("flush", &spool, &[socket_env(&daemon)]);
+    assert_eq!(second["replayed"], json!(0), "{second}");
+
+    daemon.release();
+    let first = child_result(first);
+    assert_eq!(first["replayed"], json!(5), "{first}");
+    assert_eq!(daemon.received(), old, "each entry replayed once, in order");
+    assert!(file_ids(&spool).is_empty());
+}
+
+/// With the drain lock held elsewhere and the daemon healthy, an append
+/// delivers its event directly instead of spooling it behind the backlog.
+#[cfg(unix)]
+#[test]
+fn drain_lock_loser_delivers_directly() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("held", 3);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour::default());
+    let _drain = hold_lock(&with_suffix(&spool, ".drain.lock"));
+
+    let result = run_child(
+        "append",
+        &spool,
+        &[socket_env(&daemon), (TAG_ENV, "direct".to_string())],
+    );
+    assert_eq!(result["delivered"], json!(1), "{result}");
+    assert_eq!(daemon.received(), vec!["direct-0".to_string()]);
+    assert_eq!(file_ids(&spool), old, "backlog untouched");
+}
+
+/// SIGKILL of a process in the middle of a drain releases the drain lock: the
+/// next drainer replays the backlog.
+#[cfg(unix)]
+#[test]
+fn killed_drainer_releases_the_drain_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("killed", 3);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        gate_first: true,
+        ..Default::default()
+    });
+
+    let mut drainer = child_command("flush", &spool)
+        .env(SOCKET_ENV, &daemon.socket)
+        .spawn()
+        .unwrap();
+    daemon.wait_posted();
+    drainer.kill().unwrap();
+    drainer.wait().unwrap();
+    daemon.release();
+
+    let result = run_child("flush", &spool, &[socket_env(&daemon)]);
+    assert_eq!(result["replayed"], json!(3), "{result}");
+    assert!(file_ids(&spool).is_empty());
+}
+
+/// The healthy path with an empty spool takes no lock and creates no file.
+#[cfg(unix)]
+#[tokio::test]
+async fn healthy_empty_spool_creates_no_lock_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let daemon = MockDaemon::start(Behaviour::default());
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let outcome = client
+        .append_observation(message_input("healthy"), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, AppendOutcome::Delivered(_)));
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        files.is_empty(),
+        "no spool, lock or sidecar file: {files:?}"
+    );
+}
+
+/// A drain budget bounds the opportunistic drain: the call returns within the
+/// budget plus one request, the new event is durable, and the spool shrinks.
+#[cfg(unix)]
+#[tokio::test]
+async fn drain_budget_bounds_the_append_and_keeps_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("slow", 20);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        delay: Duration::from_millis(100),
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(
+        mock_client(&daemon.socket),
+        locked_config(&spool).with_drain_budget(Duration::from_millis(300)),
+    );
+
+    let started = Instant::now();
+    let outcome = client
+        .append_observation(message_input("budget-new"), None, None)
+        .await
+        .expect("append");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1_000),
+        "append took {elapsed:?}"
+    );
+    assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+
+    let left = file_ids(&spool);
+    let delivered = daemon.received();
+    assert!(!delivered.is_empty(), "the drain made progress");
+    assert!(left.len() < old.len() + 1, "spool shrank: {}", left.len());
+    assert_eq!(left.last().map(String::as_str), Some("budget-new"));
+    assert_eq!(delivered.len() + left.len(), old.len() + 1);
+}
+
+/// A poison head entry (rejected by the daemon) moves to the dead-letter file
+/// after three failed attempts; later entries and each new event are still
+/// delivered or spooled, never failed.
+#[cfg(unix)]
+#[tokio::test]
+async fn poison_head_is_dead_lettered_after_three_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    write_spool(
+        &spool,
+        &[
+            "poison".to_string(),
+            "after-1".to_string(),
+            "after-2".to_string(),
+        ],
+    );
+    let daemon = MockDaemon::start(Behaviour {
+        reject: HashMap::from([("poison".to_string(), 500)]),
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    for i in 1..=2 {
+        let outcome = client
+            .append_observation(message_input(&format!("new-{i}")), None, None)
+            .await
+            .expect("a replay error never fails the append");
+        assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+    }
+    let outcome = client
+        .append_observation(message_input("new-3"), None, None)
+        .await
+        .expect("third append");
+    assert!(
+        matches!(outcome, AppendOutcome::Delivered(_)),
+        "{outcome:?}"
+    );
+
+    let received = daemon.received();
+    let delivered: Vec<&str> = received
+        .iter()
+        .map(String::as_str)
+        .filter(|id| *id != "poison")
+        .collect();
+    assert_eq!(delivered, ["after-1", "after-2", "new-1", "new-2", "new-3"]);
+    assert_eq!(received.iter().filter(|id| *id == "poison").count(), 3);
+    assert!(file_ids(&spool).is_empty());
+
+    let dead = with_suffix(&spool, ".dead.ndjson");
+    assert_eq!(file_ids(&dead), vec!["poison".to_string()]);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dead).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(client.loss_counters().await.dead_lettered, 1);
+    assert_eq!(
+        SpooledClient::loss_counters_from_path(&spool).dead_lettered,
+        1
+    );
+}
+
+/// A 4xx rejection is the entry's fault: it is dead-lettered at once.
+#[cfg(unix)]
+#[tokio::test]
+async fn client_error_rejection_is_dead_lettered_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    write_spool(&spool, &["bad".to_string(), "good".to_string()]);
+    let daemon = MockDaemon::start(Behaviour {
+        reject: HashMap::from([("bad".to_string(), 422)]),
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let outcome = client
+        .append_observation(message_input("fresh"), None, None)
+        .await
+        .expect("append");
+    assert!(
+        matches!(outcome, AppendOutcome::Delivered(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(daemon.received(), ["bad", "good", "fresh"]);
+    assert_eq!(
+        file_ids(&with_suffix(&spool, ".dead.ndjson")),
+        vec!["bad".to_string()]
+    );
+    assert!(file_ids(&spool).is_empty());
+}

@@ -232,6 +232,10 @@ jobs:
       # the runner's 8.3 temp path, a junction, drive-letter case (#344).
       - name: project-root resolution on Windows (#344)
         run: cargo test -p kindling-client --lib project
+      # Cross-process spool lock (LockFileEx) with real child processes. The
+      # mock-daemon cases are cfg(unix); the lock-only cases run here (#346).
+      - name: spool cross-process lock (#346)
+        run: cargo test -p kindling-client --features spool --test spool_process_lock
 
   # Exercises the thin TS client (@eddacraft/kindling) AND the live TS adapters
   # (opencode, pocketflow, vscode) against a REAL daemon. Their integration tests skip

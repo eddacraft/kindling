@@ -62,13 +62,51 @@
 //!
 //! # Concurrency
 //!
-//! A spool file is meant to have **one producer**: one [`SpooledClient`] per
-//! spool path, mirroring the daemon's single-writer rule. All read/append/rewrite
-//! file ops are serialized by an in-process [`tokio::sync::Mutex`]. There is no
-//! cross-process lock yet.
+//! By default a spool file is meant to have **one producer**: one
+//! [`SpooledClient`] per spool path, mirroring the daemon's single-writer rule.
+//! All read/append/rewrite file ops are serialized by an in-process
+//! [`tokio::sync::Mutex`].
 //!
-//! Without that lock the file ops are still written so a second writer on the
-//! same path loses nothing it appended:
+//! ## Cross-process lock (opt-in)
+//!
+//! [`SpoolConfig::with_process_lock`] lets several processes share one spool
+//! path (for example one short-lived process per hook). It adds two lock
+//! files next to the spool. Each is created on first use (mode `0600`), never
+//! deleted, and released by the OS if its holder dies:
+//!
+//! - `<spool>.lock` is a short mutex, held only around synchronous file work:
+//!   one append, the rewrite that commits a drain or a retention trim, and a
+//!   `.status.json` read-modify-write. It is never held across a daemon
+//!   request. It is taken by polling a non-blocking `try_lock` every 5 ms. An
+//!   append waits at most 500 ms; if the lock is still busy the observation
+//!   is not written (another process may be replacing the file, and the line
+//!   would be lost with it), the call returns an error, and the observation is
+//!   counted as lost. A sidecar update waits at most 100 ms and then writes
+//!   anyway.
+//! - `<spool>.drain.lock` elects one drain leader. It is tried once: a process
+//!   that finds it held skips the drain, and `append_observation` then sends
+//!   its observation straight to the daemon instead of queueing it behind a
+//!   backlog another process is already draining. The leader snapshots the
+//!   spool, replays without holding `.lock`, then commits under `.lock` by
+//!   removing only the ids it delivered.
+//!
+//! Within one process the in-process mutex is always taken before the lock
+//! file. With the lock on and the spool empty, the healthy path takes no lock
+//! and creates no file.
+//!
+//! If a lock file can't be opened or locked (`ENOLCK`, `ENOTSUP`, a read-only
+//! directory), the spool fails open to in-process locking: appends still
+//! happen, but the spool is never rewritten (drained or trimmed) without the
+//! lock, and the problem is recorded as `last_error`. Network filesystems are
+//! not supported.
+//!
+//! Lock files are opened close-on-exec, so a daemon spawned during a drain
+//! never inherits the drain lock.
+//!
+//! ## Without the lock
+//!
+//! Without the process lock the file ops are still written so a second writer
+//! on the same path loses nothing it appended:
 //!
 //! - An append is a single `write_all` of the whole line in append mode. If a
 //!   crash left a torn last line with no newline, the append starts with one, so
@@ -82,6 +120,43 @@
 //!
 //! Two clients can still replay the same entry twice when they flush at once;
 //! the daemon deduplicates it by id.
+//!
+//! # Drain budget
+//!
+//! [`SpoolConfig::with_drain_budget`] bounds each drain (the opportunistic one
+//! in `append_observation` and [`SpooledClient::flush`]). The budget is checked
+//! before each replay request, so a drain can run over it by at most one
+//! request (itself bounded by the client's request timeout). Progress is
+//! committed, and `append_observation` then spools its own observation behind
+//! the rest. The default is no budget.
+//!
+//! # Rejected entries
+//!
+//! When the daemon answers a replay with an error that isn't a connectivity
+//! failure, the entry's failure is counted in the `.status.json` sidecar
+//! (`replayFailures`, by observation id). A `4xx` (other than `408` and `429`),
+//! or a third failure of any other kind (`5xx`, an undecodable response), moves
+//! the entry to `<spool>.dead.ndjson` (mode `0600`, same format as the spool)
+//! and counts it in [`SpoolLossCounters::dead_lettered`]; the drain carries on
+//! with the next entry. Before that, the drain stops and keeps the entry at the
+//! head, so order is kept. A connectivity failure stops the drain without
+//! counting. A client-wide error (`SchemaMismatch`, `InvalidRequest`, `Io`) is
+//! not the entry's fault: it stops the drain uncounted.
+//!
+//! A rejected backlog entry never fails `append_observation`: the new
+//! observation is still delivered or spooled. [`SpooledClient::flush`] still
+//! returns the error for an entry it kept. Before 346b, any rejection failed
+//! both calls and left the entry at the head of the spool for ever.
+//!
+//! # Loss counters
+//!
+//! [`SpooledClient::loss_counters`] and
+//! [`SpooledClient::loss_counters_from_path`] report, from the sidecar, how
+//! many observations the spool could not keep: [`SpoolLossCounters::lost`]
+//! (neither delivered nor spooled), [`SpoolLossCounters::quarantined`]
+//! (malformed lines dropped) and [`SpoolLossCounters::dead_lettered`].
+//! `kindling spool status` shows them. Retention trimming is counted
+//! separately, in [`SpoolStatus::dropped_count`](crate::SpoolStatus).
 //!
 //! # Corruption
 //!
@@ -122,13 +197,15 @@
 //! the cap remain amortized rather than rewriting the spool for every row; the
 //! file can exceed the configured target by at most the newest appended entry.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 use crate::{AppendResult, Client, ClientError};
@@ -136,6 +213,17 @@ use kindling_types::{Id, ObservationInput};
 
 const PENDING_COUNT_UNKNOWN: usize = usize::MAX;
 const CONNECTIVITY_RETRY_BACKOFF_MS: i64 = 1_000;
+
+/// Poll interval while waiting for `<spool>.lock`.
+const LOCK_POLL: Duration = Duration::from_millis(5);
+/// Longest wait for `<spool>.lock` before an append gives up (and is counted
+/// lost) or a rewrite is skipped.
+const SPOOL_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// Longest wait for `<spool>.lock` before a sidecar update is written anyway.
+const SIDECAR_LOCK_WAIT: Duration = Duration::from_millis(100);
+/// Failed replays of one entry (non-connectivity errors) before it is moved
+/// to the dead-letter file.
+const DEAD_LETTER_AFTER: u32 = 3;
 
 /// Live + on-disk spool observability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +247,19 @@ pub struct SpoolStatus {
     pub dropped_count: u64,
 }
 
+/// Counts of observations the spool could not keep or deliver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SpoolLossCounters {
+    /// Appends that reached neither the daemon nor the spool.
+    pub lost: u64,
+    /// Malformed spool lines dropped by a rewrite.
+    pub quarantined: u64,
+    /// Entries moved to the dead-letter file.
+    pub dead_lettered: u64,
+}
+
 /// Flush/error/replay counters for a spool file (in-memory + sidecar).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,6 +276,26 @@ struct SpoolRuntime {
     /// does not re-read the spool on its first outage append.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_retention_check_ms: Option<i64>,
+    /// Cumulative appends that reached neither the daemon nor the spool.
+    #[serde(default)]
+    lost: u64,
+    /// Cumulative entries moved to the dead-letter file.
+    #[serde(default)]
+    dead_lettered: u64,
+    /// Failed replays (non-connectivity errors) per entry key, for entries
+    /// still in the spool.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    replay_failures: BTreeMap<String, u32>,
+}
+
+impl SpoolRuntime {
+    fn loss_counters(&self) -> SpoolLossCounters {
+        SpoolLossCounters {
+            lost: self.lost,
+            quarantined: self.malformed_dropped,
+            dead_lettered: self.dead_lettered,
+        }
+    }
 }
 
 /// Counter increments this client has made but not yet written to the sidecar.
@@ -183,6 +304,8 @@ struct RuntimeDelta {
     replay_attempts: u64,
     dropped_count: u64,
     malformed_dropped: u64,
+    lost: u64,
+    dead_lettered: u64,
 }
 
 impl RuntimeDelta {
@@ -194,6 +317,8 @@ impl RuntimeDelta {
         merged.malformed_dropped = merged
             .malformed_dropped
             .saturating_add(self.malformed_dropped);
+        merged.lost = merged.lost.saturating_add(self.lost);
+        merged.dead_lettered = merged.dead_lettered.saturating_add(self.dead_lettered);
         merged
     }
 }
@@ -235,6 +360,11 @@ pub struct SpoolConfig {
     /// Rolling age cap in milliseconds; `None` = unbounded. Entries whose
     /// `spooled_at` is older than `now - max_age_ms` are trimmed from the front.
     pub max_age_ms: Option<i64>,
+    /// Coordinate with other processes on the same spool path through
+    /// `<spool>.lock` and `<spool>.drain.lock`. Off by default.
+    pub process_lock: bool,
+    /// Time budget for one drain; `None` (default) = unlimited.
+    pub drain_budget: Option<Duration>,
 }
 
 impl SpoolConfig {
@@ -244,7 +374,26 @@ impl SpoolConfig {
             spool_path: spool_path.into(),
             max_bytes: None,
             max_age_ms: None,
+            process_lock: false,
+            drain_budget: None,
         }
+    }
+
+    /// Coordinate with other processes on the same spool path through
+    /// `<spool>.lock` and `<spool>.drain.lock` (off by default). Turn it on
+    /// when more than one process writes or drains one spool. See
+    /// *Cross-process lock* in the [module docs](crate::spool).
+    pub fn with_process_lock(mut self, enabled: bool) -> Self {
+        self.process_lock = enabled;
+        self
+    }
+
+    /// Bound each drain by `budget`: no new replay request starts after it.
+    /// Progress is committed and the rest stays spooled. Default: no budget.
+    /// See *Drain budget* in the [module docs](crate::spool).
+    pub fn with_drain_budget(mut self, budget: Duration) -> Self {
+        self.drain_budget = Some(budget);
+        self
     }
 
     /// Set the rolling byte cap (high-water target; oldest entries trimmed first).
@@ -357,6 +506,14 @@ pub struct SpooledClient {
     retry_after_ms: AtomicI64,
     /// Last time the outage fast path checked age-based retention.
     last_retention_check_ms: AtomicI64,
+    /// Lock-file paths when the cross-process lock is on
+    /// ([`SpoolConfig::with_process_lock`]).
+    locks: Option<LockPaths>,
+    /// In-process drain leader when the cross-process lock is on (tried, never
+    /// awaited). Taken before `.drain.lock`.
+    drain_lock: Mutex<()>,
+    /// Time budget for one drain. See [`SpoolConfig::with_drain_budget`].
+    drain_budget: Option<Duration>,
 }
 
 impl SpooledClient {
@@ -377,7 +534,14 @@ impl SpooledClient {
             .last_retention_check_ms
             .filter(|&t| t <= now_ms())
             .unwrap_or(0);
+        let locks = config.process_lock.then(|| LockPaths {
+            lock: with_suffix(&config.spool_path, ".lock"),
+            drain: with_suffix(&config.spool_path, ".drain.lock"),
+        });
         Self {
+            locks,
+            drain_lock: Mutex::new(()),
+            drain_budget: config.drain_budget,
             client,
             spool_path: config.spool_path,
             max_bytes: config.max_bytes,
@@ -407,12 +571,25 @@ impl SpooledClient {
     ///
     /// 1. If the spool already has buffered entries, opportunistically
     ///    [`flush`](Self::flush) them **first** so the daemon observes them in
-    ///    append order ahead of this new one.
+    ///    append order ahead of this new one. If the drain stops with entries
+    ///    left (an outage, the drain budget, or a rejected entry that is kept),
+    ///    the new observation is spooled behind them. With the process lock on,
+    ///    if another drain is already running, the new observation is sent
+    ///    directly instead.
     /// 2. Try the daemon. On success → [`AppendOutcome::Delivered`].
     /// 3. On a *connectivity* failure (`Unavailable` / `Http`) → buffer to the
     ///    spool and return [`AppendOutcome::Spooled`] (never an error).
     /// 4. On any other client error → propagate as [`SpoolError::Client`]; the
     ///    observation is **not** spooled.
+    ///
+    /// The daemon rejecting a *backlog* entry does not fail this call (see
+    /// *Rejected entries* in the module docs). A client-wide error found while
+    /// draining (`SchemaMismatch`, `InvalidRequest`, `Io`) still propagates,
+    /// since the new observation would fail the same way.
+    ///
+    /// If the observation can be neither delivered nor spooled (a spool I/O
+    /// error, or `<spool>.lock` busy for 500 ms), the error is returned and
+    /// the observation is counted in [`SpoolLossCounters::lost`].
     pub async fn append_observation(
         &self,
         mut input: ObservationInput,
@@ -428,7 +605,7 @@ impl SpooledClient {
         // ordering is preserved (backlog lands before this new observation).
         // If the drain can't reach the daemon, this new entry will spool behind
         // it below, still in order.
-        if self.pending_count()? > 0 {
+        if self.has_backlog()? {
             if self.connectivity_retry_deferred() {
                 self.maintain_retention_if_due().await?;
                 return self.spool_observation(input, capsule_id, validate).await;
@@ -442,12 +619,19 @@ impl SpooledClient {
                 }
                 Err(err) => return Err(SpoolError::Client(err)),
             }
-            // Best-effort: a connectivity failure here is fine — we proceed and
-            // (most likely) spool the new entry behind the backlog. A
-            // *propagating* client error from a backlog entry must surface.
-            let report = self.flush().await?;
-            if report.remaining > 0 {
-                return self.spool_observation(input, capsule_id, validate).await;
+            // A connectivity failure or the drain budget leaves a backlog, and
+            // the new entry spools behind it, in order. A rejected backlog
+            // entry is the entry's problem, not this observation's; only a
+            // client-wide error surfaces. If another drain is running, the
+            // daemon is up: deliver directly rather than queue behind it.
+            let drain = self.drain().await?;
+            if !drain.skipped {
+                if let Some(DrainStop::ClientWide(err)) = drain.stop {
+                    return Err(SpoolError::Client(err));
+                }
+                if drain.report.remaining > 0 {
+                    return self.spool_observation(input, capsule_id, validate).await;
+                }
             }
         }
 
@@ -469,9 +653,19 @@ impl SpooledClient {
     ///
     /// Replays each buffered entry via the client. Stops at the first
     /// *connectivity* failure (`Unavailable` / `Http`), keeping that entry and
-    /// the remainder. A non-connectivity client error also stops the drain and
-    /// is propagated, but the *un-replayed remainder (including the rejected
-    /// entry) is preserved* — data is never silently dropped.
+    /// the remainder, and stops before the next replay once the drain budget
+    /// ([`SpoolConfig::with_drain_budget`]) is spent.
+    ///
+    /// When the daemon rejects an entry, the failure is counted for that entry.
+    /// A `4xx` rejection, or a third failure, moves the entry to the dead-letter
+    /// file and the drain carries on. Otherwise the drain stops, the entry and
+    /// the remainder are kept, and the error is returned. A client-wide error
+    /// (`SchemaMismatch`, `InvalidRequest`, `Io`) stops the drain uncounted and
+    /// is returned. See *Rejected entries* in the module docs.
+    ///
+    /// With the process lock on, a flush that finds another drain running
+    /// (in this process or another) does nothing and returns `replayed: 0` and
+    /// the current pending count.
     ///
     /// After replaying, the spool is re-read and only the entries this flush
     /// delivered are removed (matched by observation id). Anything another writer
@@ -483,26 +677,86 @@ impl SpooledClient {
     /// remainder is **trimmed** (oldest first) before the rewrite — see the
     /// crate-level *Retention* docs.
     pub async fn flush(&self) -> Result<FlushReport, SpoolError> {
-        let _guard = self.file_lock.lock().await;
+        let drain = self.drain().await?;
+        match drain.stop {
+            Some(DrainStop::Rejected(err) | DrainStop::ClientWide(err)) => {
+                Err(SpoolError::Client(err))
+            }
+            None => Ok(drain.report),
+        }
+    }
 
+    /// Run one drain, unless another is already running (process lock only).
+    async fn drain(&self) -> Result<Drain, SpoolError> {
+        let Some(locks) = &self.locks else {
+            // In-process only: hold the file mutex for the whole drain.
+            let guard = self.file_lock.lock().await;
+            return self.drain_as_leader(Some(guard)).await;
+        };
+        // The in-process leader first, then the cross-process one. Each is
+        // tried once: a drain already running is left to finish.
+        let Ok(_leader) = self.drain_lock.try_lock() else {
+            return self.skipped_drain();
+        };
+        let _drain_file = match try_lock_file(&locks.drain) {
+            FileLock::Held(file) => file,
+            FileLock::Busy => return self.skipped_drain(),
+            FileLock::Unavailable(message) => {
+                // Fail open: appends still work, but a drain rewrites the
+                // spool, and that never happens without the lock.
+                self.record_error(message, SIDECAR_LOCK_WAIT).await;
+                return self.skipped_drain();
+            }
+        };
+        self.drain_as_leader(None).await
+    }
+
+    fn skipped_drain(&self) -> Result<Drain, SpoolError> {
+        Ok(Drain {
+            report: FlushReport {
+                replayed: 0,
+                remaining: self.pending_count()?,
+            },
+            stop: None,
+            skipped: true,
+        })
+    }
+
+    /// Replay a snapshot of the spool, then commit by id.
+    ///
+    /// `held` is the in-process file mutex when there is no process lock: it
+    /// is held for the whole drain. With the process lock, the snapshot and
+    /// replay run unlocked (this process holds the drain lock) and only the
+    /// commit takes the spool lock.
+    async fn drain_as_leader(&self, held: Option<MutexGuard<'_, ()>>) -> Result<Drain, SpoolError> {
         let snapshot = read_spool(&self.spool_path)?;
         if snapshot.entries.is_empty() && snapshot.malformed == 0 {
             self.pending_count.store(0, Ordering::Release);
-            return Ok(FlushReport {
-                replayed: 0,
-                remaining: 0,
+            return Ok(Drain {
+                report: FlushReport {
+                    replayed: 0,
+                    remaining: 0,
+                },
+                stop: None,
+                skipped: false,
             });
         }
 
+        let deadline = self.drain_budget.map(|budget| Instant::now() + budget);
         let mut replayed = 0usize;
         let mut replay_attempts = 0u64;
-        let mut propagate: Option<ClientError> = None;
-        // Entries delivered by this flush, keyed for the commit below.
-        let mut delivered: HashMap<String, usize> = HashMap::new();
+        let mut dead_lettered = 0u64;
+        let mut stop: Option<DrainStop> = None;
+        // Entries delivered or dead-lettered by this drain, keyed for the
+        // commit below.
+        let mut done: HashMap<String, usize> = HashMap::new();
 
         for entry in &snapshot.entries {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             replay_attempts = replay_attempts.saturating_add(1);
-            match self
+            let err = match self
                 .client
                 .append_observation(
                     entry.input.clone(),
@@ -513,86 +767,170 @@ impl SpooledClient {
             {
                 Ok(_) => {
                     replayed += 1;
-                    *delivered.entry(entry_key(entry)).or_insert(0) += 1;
+                    *done.entry(entry_key(entry)).or_insert(0) += 1;
+                    continue;
                 }
-                Err(err) if is_connectivity_error(&err) => {
-                    self.record_connectivity_error(&err).await;
+                Err(err) => err,
+            };
+            if is_connectivity_error(&err) {
+                self.record_connectivity_error(&err).await;
+                break;
+            }
+            let failures = match rejection_kind(&err) {
+                Rejection::ClientWide => {
+                    stop = Some(DrainStop::ClientWide(err));
                     break;
                 }
-                Err(err) => {
-                    // Non-connectivity rejection: stop, keep this entry + the
-                    // remainder, and propagate after rewriting the spool. The
-                    // entry is not marked delivered, so it stays buffered.
-                    propagate = Some(err);
+                Rejection::Final => DEAD_LETTER_AFTER,
+                Rejection::Counted => self.count_replay_failure(entry_key(entry)).await,
+            };
+            if failures < DEAD_LETTER_AFTER {
+                // Keep the entry at the head, in order, for the next drain.
+                stop = Some(DrainStop::Rejected(err));
+                break;
+            }
+            match append_entry(&self.dead_letter_path(), entry) {
+                Ok(()) => {
+                    dead_lettered += 1;
+                    *done.entry(entry_key(entry)).or_insert(0) += 1;
+                }
+                Err(write_err) => {
+                    self.record_error(
+                        format!("spool dead-letter write failed: {write_err}"),
+                        SIDECAR_LOCK_WAIT,
+                    )
+                    .await;
+                    stop = Some(DrainStop::Rejected(err));
                     break;
                 }
             }
         }
-        if replay_attempts > 0 {
-            self.update_runtime(|_, delta| {
-                delta.replay_attempts = delta.replay_attempts.saturating_add(replay_attempts);
-            })
-            .await;
-        }
 
-        // Commit by id against a fresh read: remove only what this flush
-        // delivered, keeping anything appended since the snapshot verbatim and
-        // in order.
-        let current = read_spool(&self.spool_path)?;
-        let malformed = current.malformed;
-        let mut remainder: Vec<SpoolEntry> = current
-            .entries
-            .into_iter()
-            .filter(|entry| match delivered.get_mut(&entry_key(entry)) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    false
-                }
-                _ => true,
-            })
-            .collect();
-
-        // Apply the retention cap to the retained remainder, then rewrite.
-        // Trimming only the oldest leading prefix keeps the survivors a
-        // contiguous, in-order tail — drain always replays front-to-back, so an
-        // entry is never dropped while a strictly newer one is kept ahead of it.
-        // This is intentional, bounded retention loss under a sustained outage
-        // (the oldest un-drained entries are shed once they exceed the cap) —
-        // distinct from the "never silently drop on a reachable daemon"
-        // guarantee above.
-        let dropped = if self.max_bytes.is_some() || self.max_age_ms.is_some() {
-            let before = remainder.len();
-            remainder = trim_entries(remainder, self.max_bytes, self.max_age_ms, now_ms());
-            before - remainder.len()
-        } else {
-            0
+        // Commit by id against a fresh read, under the spool lock: remove only
+        // what this drain delivered or dead-lettered, keeping anything
+        // appended since the snapshot verbatim and in order.
+        let guard = match held {
+            Some(inproc) => SpoolGuard {
+                _inproc: inproc,
+                file: None,
+            },
+            None => self.lock_spool().await,
         };
-        rewrite_spool(&self.spool_path, &remainder)?;
-        self.pending_count.store(remainder.len(), Ordering::Release);
+        let commit = if guard.may_rewrite() {
+            let current = read_spool(&self.spool_path)?;
+            let malformed = current.malformed;
+            let mut remainder: Vec<SpoolEntry> = current
+                .entries
+                .into_iter()
+                .filter(|entry| match done.get_mut(&entry_key(entry)) {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        false
+                    }
+                    _ => true,
+                })
+                .collect();
 
-        if dropped > 0 || malformed > 0 {
-            self.update_runtime(|_, delta| {
+            // Apply the retention cap to the retained remainder, then rewrite.
+            // Trimming only the oldest leading prefix keeps the survivors a
+            // contiguous, in-order tail — drain always replays front-to-back,
+            // so an entry is never dropped while a strictly newer one is kept
+            // ahead of it. This is intentional, bounded retention loss under a
+            // sustained outage (the oldest un-drained entries are shed once
+            // they exceed the cap) — distinct from the "never silently drop on
+            // a reachable daemon" guarantee above.
+            let dropped = if self.max_bytes.is_some() || self.max_age_ms.is_some() {
+                let before = remainder.len();
+                remainder = trim_entries(remainder, self.max_bytes, self.max_age_ms, now_ms());
+                before - remainder.len()
+            } else {
+                0
+            };
+            rewrite_spool(&self.spool_path, &remainder)?;
+            let keys: HashSet<String> = remainder.iter().map(entry_key).collect();
+            Some((remainder.len(), dropped, malformed, keys))
+        } else {
+            None
+        };
+        let lock_problem = guard.problem();
+        drop(guard);
+
+        let (remaining, dropped, malformed, keys) = match commit {
+            Some(commit) => commit,
+            // Without the lock the spool is not rewritten: what this drain
+            // delivered stays and is replayed later (the daemon deduplicates
+            // it by id).
+            None => (
+                read_spool(&self.spool_path)?.entries.len(),
+                0,
+                0,
+                HashSet::new(),
+            ),
+        };
+        self.pending_count.store(remaining, Ordering::Release);
+
+        if replay_attempts > 0 || dropped > 0 || malformed > 0 || lock_problem.is_some() {
+            let pruned = lock_problem.is_none();
+            self.update_runtime(SIDECAR_LOCK_WAIT, |rt, delta| {
+                delta.replay_attempts = delta.replay_attempts.saturating_add(replay_attempts);
                 delta.dropped_count = delta.dropped_count.saturating_add(dropped as u64);
                 delta.malformed_dropped = delta.malformed_dropped.saturating_add(malformed as u64);
+                delta.dead_lettered = delta.dead_lettered.saturating_add(dead_lettered);
+                if pruned {
+                    // Forget failure counts of entries no longer spooled.
+                    rt.replay_failures.retain(|key, _| keys.contains(key));
+                }
+                if let Some(problem) = lock_problem {
+                    rt.last_error = Some(format!("spool not rewritten after drain: {problem}"));
+                }
             })
             .await;
-        }
-
-        if let Some(err) = propagate {
-            return Err(SpoolError::Client(err));
         }
 
         // A prefix of successes followed by a connectivity failure is not a
         // successful flush: keep the error and retry deadline so opportunistic
         // appends stay on backoff while undelivered entries remain.
-        if replayed > 0 && remainder.is_empty() {
+        if stop.is_none() && replayed > 0 && remaining == 0 {
             self.record_successful_flush().await;
         }
 
-        Ok(FlushReport {
-            replayed,
-            remaining: remainder.len(),
+        Ok(Drain {
+            report: FlushReport {
+                replayed,
+                remaining,
+            },
+            stop,
+            skipped: false,
         })
+    }
+
+    /// Count one more failed replay of the entry with `key`; returns the total.
+    async fn count_replay_failure(&self, key: String) -> u32 {
+        self.update_runtime(SIDECAR_LOCK_WAIT, |rt, _| {
+            let failures = rt.replay_failures.entry(key).or_insert(0);
+            *failures = failures.saturating_add(1);
+            *failures
+        })
+        .await
+    }
+
+    /// `<spool>.dead.ndjson`, where rejected entries are moved.
+    fn dead_letter_path(&self) -> PathBuf {
+        with_suffix(&self.spool_path, ".dead.ndjson")
+    }
+
+    /// Exclusive access to the spool file: the in-process mutex, then (with
+    /// the process lock) `<spool>.lock`, waiting up to 500 ms for it.
+    async fn lock_spool(&self) -> SpoolGuard<'_> {
+        let inproc = self.file_lock.lock().await;
+        let file = match &self.locks {
+            Some(locks) => Some(lock_file_within(&locks.lock, SPOOL_LOCK_WAIT).await),
+            None => None,
+        };
+        SpoolGuard {
+            _inproc: inproc,
+            file,
+        }
     }
 
     /// Read-modify-write the `.status.json` sidecar.
@@ -602,11 +940,24 @@ impl SpooledClient {
     /// written as fresh state + delta, so increments from another client on the
     /// same path are kept rather than overwritten by a stale snapshot. If the
     /// write fails, the delta is kept for the next write.
-    async fn update_runtime(&self, change: impl FnOnce(&mut SpoolRuntime, &mut RuntimeDelta)) {
+    ///
+    /// With the process lock on, the read-modify-write holds `<spool>.lock`,
+    /// waiting up to `wait` for it. If the lock stays busy or can't be taken,
+    /// the sidecar is written anyway: a concurrent increment from another
+    /// process may then be missed, but a wedged lock never hides a count.
+    async fn update_runtime<R>(
+        &self,
+        wait: Duration,
+        change: impl FnOnce(&mut SpoolRuntime, &mut RuntimeDelta) -> R,
+    ) -> R {
         let mut state = self.runtime.lock().await;
+        let _file = match &self.locks {
+            Some(locks) => Some(lock_file_within(&locks.lock, wait).await),
+            None => None,
+        };
         let mut fresh =
             try_load_runtime_sidecar(&self.spool_path).unwrap_or_else(|| state.base.clone());
-        change(&mut fresh, &mut state.delta);
+        let out = change(&mut fresh, &mut state.delta);
         let merged = state.delta.applied_to(&fresh);
         if persist_runtime_sidecar(&self.spool_path, &merged) {
             state.base = merged;
@@ -614,6 +965,12 @@ impl SpooledClient {
         } else {
             state.base = fresh;
         }
+        out
+    }
+
+    async fn record_error(&self, message: String, wait: Duration) {
+        self.update_runtime(wait, |rt, _| rt.last_error = Some(message))
+            .await;
     }
 
     /// The sidecar as on disk now, plus this client's unwritten increments.
@@ -630,14 +987,12 @@ impl SpooledClient {
             now_ms().saturating_add(CONNECTIVITY_RETRY_BACKOFF_MS),
             Ordering::Release,
         );
-        let message = err.to_string();
-        self.update_runtime(|rt, _| rt.last_error = Some(message))
-            .await;
+        self.record_error(err.to_string(), SIDECAR_LOCK_WAIT).await;
     }
 
     async fn record_successful_flush(&self) {
         self.retry_after_ms.store(0, Ordering::Release);
-        self.update_runtime(|rt, _| {
+        self.update_runtime(SIDECAR_LOCK_WAIT, |rt, _| {
             rt.last_flush_time_ms = Some(now_ms());
             rt.last_error = None;
         })
@@ -646,9 +1001,12 @@ impl SpooledClient {
 
     /// Count of pending (un-replayed) spool entries. Malformed lines are not
     /// counted and never make this fail.
+    ///
+    /// With the process lock on, other processes may change the spool, so the
+    /// file is read on every call instead of using the cached count.
     pub fn pending_count(&self) -> Result<usize, SpoolError> {
         let cached = self.pending_count.load(Ordering::Acquire);
-        if cached != PENDING_COUNT_UNKNOWN {
+        if self.locks.is_none() && cached != PENDING_COUNT_UNKNOWN {
             return Ok(cached);
         }
 
@@ -693,37 +1051,51 @@ impl SpooledClient {
         })
     }
 
-    /// Append one entry to the spool file, serialized by the file lock.
-    ///
-    /// Creates the parent directory (0700) and the file (0600) if missing. The
-    /// line is written with a single `write_all` in append mode; if the file
-    /// does not end in a newline (a torn write), one is written first so the new
-    /// entry starts on its own line.
-    async fn append_to_spool(&self, entry: &SpoolEntry) -> Result<(), SpoolError> {
-        use std::io::{Read, Seek, SeekFrom, Write};
+    /// Loss counters for this spool: the sidecar on disk plus this client's
+    /// unwritten increments. See [`SpoolLossCounters`].
+    pub async fn loss_counters(&self) -> SpoolLossCounters {
+        self.current_runtime().await.loss_counters()
+    }
 
-        let _guard = self.file_lock.lock().await;
-        let line = serde_json::to_string(entry)?;
-        ensure_parent_dir(&self.spool_path)?;
-        let mut file = private_file_options()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(&self.spool_path)?;
+    /// Passive loss counters from a spool's `.status.json` sidecar
+    /// (best-effort: a missing or corrupt sidecar reads as zeros).
+    pub fn loss_counters_from_path(spool_path: impl AsRef<Path>) -> SpoolLossCounters {
+        load_runtime_sidecar(spool_path.as_ref()).loss_counters()
+    }
 
-        let mut buf = Vec::with_capacity(line.len() + 2);
-        if file.metadata()?.len() > 0 {
-            let mut last = [0u8; 1];
-            file.seek(SeekFrom::End(-1))?;
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                buf.push(b'\n');
-            }
+    /// Whether the spool has anything to drain. With the process lock on,
+    /// this checks the file's size, since another process may have spooled
+    /// entries since this client last looked; an empty or missing spool takes
+    /// no lock and creates no file.
+    fn has_backlog(&self) -> Result<bool, SpoolError> {
+        if self.locks.is_none() {
+            return Ok(self.pending_count()? > 0);
         }
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-        file.write_all(&buf)?;
-        file.flush()?;
+        match std::fs::metadata(&self.spool_path) {
+            Ok(metadata) => Ok(metadata.len() > 0),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(SpoolError::Io(err)),
+        }
+    }
+
+    /// Append one entry to the spool file under the spool lock.
+    ///
+    /// Returns the lock problem when it failed open (the lock file can't be
+    /// opened or locked): the entry is still appended. A lock busy for 500 ms
+    /// is an error and nothing is written, since another process may be
+    /// rewriting the file and the append would be lost with the old file.
+    async fn append_to_spool(&self, entry: &SpoolEntry) -> Result<Option<String>, SpoolError> {
+        let guard = self.lock_spool().await;
+        if let Some(FileLock::Busy) = guard.file {
+            return Err(SpoolError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "spool lock busy for {} ms; observation not spooled",
+                    SPOOL_LOCK_WAIT.as_millis()
+                ),
+            )));
+        }
+        append_entry(&self.spool_path, entry)?;
         // Leave the "unknown" sentinel alone (a re-read resolves it); wrapping
         // it to 0 would hide the backlog. Appends and flushes update a known
         // count only under the file lock, so a load + store cannot race.
@@ -731,7 +1103,7 @@ impl SpooledClient {
         if pending != PENDING_COUNT_UNKNOWN {
             self.pending_count.store(pending + 1, Ordering::Release);
         }
-        Ok(())
+        Ok(guard.problem())
     }
 
     async fn spool_observation(
@@ -746,8 +1118,31 @@ impl SpooledClient {
             validate,
             spooled_at: Some(now_ms()),
         };
-        self.append_to_spool(&entry).await?;
-        Ok(AppendOutcome::Spooled)
+        match self.append_to_spool(&entry).await {
+            Ok(None) => Ok(AppendOutcome::Spooled),
+            Ok(Some(problem)) => {
+                self.record_error(problem, SIDECAR_LOCK_WAIT).await;
+                Ok(AppendOutcome::Spooled)
+            }
+            Err(err) => {
+                // Neither delivered nor spooled: count it. When the spool lock
+                // is what failed, don't wait for it again to record that.
+                let busy =
+                    matches!(&err, SpoolError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut);
+                let wait = if busy {
+                    Duration::ZERO
+                } else {
+                    SIDECAR_LOCK_WAIT
+                };
+                let message = format!("observation lost: {err}");
+                self.update_runtime(wait, |rt, delta| {
+                    delta.lost = delta.lost.saturating_add(1);
+                    rt.last_error = Some(message);
+                })
+                .await;
+                Err(err)
+            }
+        }
     }
 
     fn connectivity_retry_deferred(&self) -> bool {
@@ -777,7 +1172,11 @@ impl SpooledClient {
             return Ok(());
         }
 
-        let _guard = self.file_lock.lock().await;
+        let guard = self.lock_spool().await;
+        if !guard.may_rewrite() {
+            // A trim rewrites the spool; without the lock, skip it this time.
+            return Ok(());
+        }
         let SpoolRead { entries, malformed } = read_spool(&self.spool_path)?;
         let current_bytes: u64 = entries.iter().map(entry_size).sum();
         let byte_target = self.max_bytes.map(|max_bytes| {
@@ -796,8 +1195,9 @@ impl SpooledClient {
             rewrite_spool(&self.spool_path, &remainder)?;
             self.pending_count.store(remainder.len(), Ordering::Release);
         }
+        drop(guard);
         self.last_retention_check_ms.store(now, Ordering::Release);
-        self.update_runtime(|rt, delta| {
+        self.update_runtime(SIDECAR_LOCK_WAIT, |rt, delta| {
             delta.dropped_count = delta.dropped_count.saturating_add(dropped as u64);
             delta.malformed_dropped = delta
                 .malformed_dropped
@@ -807,6 +1207,188 @@ impl SpooledClient {
         .await;
         Ok(())
     }
+}
+
+/// The result of one drain.
+struct Drain {
+    report: FlushReport,
+    /// Why the drain stopped early with an error, if it did.
+    stop: Option<DrainStop>,
+    /// Another drain was running (process lock only), so this one did nothing.
+    skipped: bool,
+}
+
+/// An error that stopped a drain.
+enum DrainStop {
+    /// The daemon rejected an entry, which stays at the head of the spool
+    /// (fewer than [`DEAD_LETTER_AFTER`] failures so far).
+    Rejected(ClientError),
+    /// An error that is not one entry's fault (`SchemaMismatch`,
+    /// `InvalidRequest`, `Io`): every entry, and a new observation, would fail
+    /// the same way.
+    ClientWide(ClientError),
+}
+
+/// How a non-connectivity replay error is handled.
+enum Rejection {
+    /// Not the entry's fault: stop the drain, count nothing.
+    ClientWide,
+    /// Count a failure; dead-letter on the third.
+    Counted,
+    /// The daemon called the request itself bad (`4xx`): dead-letter now.
+    Final,
+}
+
+fn rejection_kind(err: &ClientError) -> Rejection {
+    match err {
+        // 408 and 429 are about timing, not the entry.
+        ClientError::Api { status, .. }
+            if (400..500).contains(status) && *status != 408 && *status != 429 =>
+        {
+            Rejection::Final
+        }
+        ClientError::Api { .. } | ClientError::Decode(_) => Rejection::Counted,
+        _ => Rejection::ClientWide,
+    }
+}
+
+/// Lock-file paths for the cross-process lock.
+#[derive(Debug)]
+struct LockPaths {
+    /// `<spool>.lock`: held around each synchronous spool or sidecar
+    /// read-modify-write.
+    lock: PathBuf,
+    /// `<spool>.drain.lock`: held by the one process draining.
+    drain: PathBuf,
+}
+
+/// The outcome of trying to take a lock file.
+enum FileLock {
+    /// Taken. Released when the file is closed, including when the process
+    /// dies. Opened close-on-exec (Rust's default), so a spawned process
+    /// never inherits it.
+    Held(#[allow(dead_code)] File),
+    /// Held by someone else.
+    Busy,
+    /// The lock file can't be opened or locked (for example `ENOLCK` or
+    /// `ENOTSUP` on a network filesystem). The caller fails open.
+    Unavailable(String),
+}
+
+/// Exclusive access to the spool file: the in-process mutex, then the lock
+/// file when the process lock is on (`file` is `None` when it is off).
+struct SpoolGuard<'a> {
+    _inproc: MutexGuard<'a, ()>,
+    file: Option<FileLock>,
+}
+
+impl SpoolGuard<'_> {
+    /// Whether the spool may be rewritten: never without the lock.
+    fn may_rewrite(&self) -> bool {
+        matches!(self.file, None | Some(FileLock::Held(_)))
+    }
+
+    /// Why the lock is not held, if it is not.
+    fn problem(&self) -> Option<String> {
+        match &self.file {
+            Some(FileLock::Busy) => Some(format!(
+                "spool lock busy for {} ms",
+                SPOOL_LOCK_WAIT.as_millis()
+            )),
+            Some(FileLock::Unavailable(message)) => Some(message.clone()),
+            None | Some(FileLock::Held(_)) => None,
+        }
+    }
+}
+
+/// Open (creating if needed, never truncating) a lock file, private to the
+/// user. Lock files are never deleted, so every process locks the same inode.
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    ensure_parent_dir(path)?;
+    private_file_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn lock_unavailable(path: &Path, err: std::io::Error) -> FileLock {
+    FileLock::Unavailable(format!("spool lock {} unavailable: {err}", path.display()))
+}
+
+/// Try a lock file once.
+fn try_lock_file(path: &Path) -> FileLock {
+    let file = match open_lock_file(path) {
+        Ok(file) => file,
+        Err(err) => return lock_unavailable(path, err),
+    };
+    match file.try_lock() {
+        Ok(()) => FileLock::Held(file),
+        Err(TryLockError::WouldBlock) => FileLock::Busy,
+        Err(TryLockError::Error(err)) => lock_unavailable(path, err),
+    }
+}
+
+/// Take a lock file, polling `try_lock` every 5 ms for up to `wait`. Never
+/// blocks the thread in a blocking lock call.
+async fn lock_file_within(path: &Path, wait: Duration) -> FileLock {
+    let file = match open_lock_file(path) {
+        Ok(file) => file,
+        Err(err) => return lock_unavailable(path, err),
+    };
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return FileLock::Held(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(LOCK_POLL).await;
+            }
+            Err(TryLockError::WouldBlock) => return FileLock::Busy,
+            Err(TryLockError::Error(err)) => return lock_unavailable(path, err),
+        }
+    }
+}
+
+/// `path` with `suffix` appended to its last component (`spool.ndjson` →
+/// `spool.ndjson.lock`).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Append one entry to an NDJSON file (the spool or its dead-letter file).
+///
+/// Creates the parent directory (0700) and the file (0600) if missing. The
+/// line is written with a single `write_all` in append mode; if the file does
+/// not end in a newline (a torn write), one is written first so the new entry
+/// starts on its own line.
+fn append_entry(path: &Path, entry: &SpoolEntry) -> Result<(), SpoolError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let line = serde_json::to_string(entry)?;
+    ensure_parent_dir(path)?;
+    let mut file = private_file_options()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)?;
+
+    let mut buf = Vec::with_capacity(line.len() + 2);
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            buf.push(b'\n');
+        }
+    }
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    file.write_all(&buf)?;
+    file.flush()?;
+    Ok(())
 }
 
 fn initial_pending_count(spool_path: &Path) -> usize {

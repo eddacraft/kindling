@@ -917,6 +917,95 @@ at each release; older distribution approaches may now be superseded.
     modes, temp cleanup after a failed sidecar write, an append during a gated
     replay against a mock daemon, counter merge across two clients, and
     persisted retention-check time. All seven fail on the previous code.
+- **Cross-process spool lock, drain budget, dead-letter and loss counters
+  in `kindling-client` (#346, slice 346b).** The second of three slices for
+  #346 (council decision 2026-12-07: Q1 and amendments 3, 4 and 7). Hook
+  wiring is 346c. Changes in `crates/kindling-client/src/spool.rs`:
+  - `SpoolConfig::with_process_lock(bool)`, off by default, so
+    `kindling-runtime` keeps in-process locking only. When on, the client
+    uses two lock files named by appending to the spool path's `OsString`
+    (not `with_extension`): `<spool>.lock` and `<spool>.drain.lock`. Both
+    are opened read+write+create with `truncate(false)` and mode `0600`
+    (the `kindling-server` `pid.rs` pattern), are never deleted, and the
+    data file is never locked. Locks use `File::try_lock` (stable since
+    Rust 1.89, the MSRV): `flock` on unix, `LockFileEx` on Windows.
+  - `<spool>.lock` is taken by polling `try_lock` every 5 ms through
+    `tokio::time::sleep` (`lock_file_within`), never a blocking `lock()`.
+    It is held only around synchronous work: an append (`append_entry`, the
+    346a single-write append), the commit rewrite, a retention-trim rewrite
+    and the sidecar read-modify-write. It is never held across a daemon
+    request, an awaited I/O call or a spawn. The order within a process is
+    always the tokio mutex, then the lock file (`lock_spool`), and the
+    commit drops the spool guard before its sidecar update, so `.lock` is
+    never taken twice by one task. An append waits up to 500 ms; on timeout
+    it writes nothing, returns `SpoolError::Io(TimedOut)` and adds one to
+    `lost`. Appending unlocked could race a commit's rename and lose the
+    line silently, so a counted, reported loss was chosen over a silent one.
+    A sidecar update waits up to 100 ms and then writes anyway (zero wait
+    when recording a loss caused by a busy lock), so a wedged lock never
+    hides a counter; the cost is a possible missed concurrent increment.
+  - Drain leadership: `drain()` tries the in-process `drain_lock` mutex,
+    then `<spool>.drain.lock`, each once. The loser returns a skipped drain;
+    `flush()` reports `replayed: 0` and the pending count, and
+    `append_observation` sends its own observation directly instead of
+    spooling it behind a backlog another process is draining. The leader
+    snapshots the spool unlocked, replays, then commits under `.lock` with
+    346a's re-read and remove-by-id. With the lock off, the drain still
+    holds the in-process file mutex throughout, as before.
+  - Fail open: a lock file that can't be opened, or a `try_lock` hard error
+    (`TryLockError::Error`, such as `ENOLCK` or `ENOTSUP`), is
+    `FileLock::Unavailable`. Appends still go ahead and the message is
+    recorded as `last_error`. A drain or trim, which rewrites the spool, is
+    skipped. Delivered entries left behind by a commit that could not lock
+    are replayed later and deduplicated by id.
+  - With the lock on, the backlog check is the spool file's size and
+    `pending_count()` re-reads the file, since other processes change it.
+    An empty spool on the healthy path takes no lock and creates no file.
+  - Amendment 4: `SpoolConfig::with_drain_budget(Duration)`, default `None`.
+    The deadline is checked before each replay request, progress is
+    committed, and `append_observation` then spools its own observation.
+    The budget applies to `flush()` as well.
+  - Amendment 3, poison head: a non-connectivity replay error is classified
+    by `rejection_kind`. `Api` `4xx` (except `408` and `429`) is final and
+    the entry is dead-lettered at once. Other `Api` statuses and `Decode`
+    are counted per entry key in a new sidecar map, `replayFailures`
+    (serde default, omitted when empty); the third failure dead-letters the
+    entry. Before that the drain stops with the entry kept at the head, so
+    order holds. `SchemaMismatch`, `InvalidRequest` and `Io` are client-wide
+    (every entry, and the new observation, would fail the same way): they
+    stop the drain without counting and still propagate from both calls.
+    Dead-lettered entries are appended to `<spool>.dead.ndjson` with
+    `append_entry` (single write, `0600`) and removed at commit like
+    delivered ones; failure counts of entries no longer in the spool are
+    pruned at commit. Connectivity errors stop the drain without counting.
+  - Behaviour change: `append_observation` used `self.flush().await?`, so
+    any rejection of a backlog entry failed every later append and the entry
+    never left the head of the spool. It now calls `drain()` and propagates
+    only client-wide errors. `flush()` keeps returning the error while it
+    keeps an entry.
+  - Amendment 7: new `#[non_exhaustive]` `SpoolLossCounters { lost,
+    quarantined, dead_lettered }` (`u64`, `Serialize`), with
+    `SpooledClient::loss_counters()` and
+    `SpooledClient::loss_counters_from_path()`. `quarantined` is 346a's
+    `malformedDropped`; `lost` and `deadLettered` are new sidecar fields
+    (serde default). `SpoolStatus` is unchanged. `kindling spool status`
+    prints them and flattens them into its `--json` object.
+  - Tests: new `crates/kindling-client/tests/spool_process_lock.rs` re-runs
+    its own test binary as child processes (`child_role`, selected by
+    `SPOOL_LOCK_ROLE`) and uses a Unix-socket mock daemon with latency,
+    per-id rejections and a gate. It covers N×M concurrent appends without
+    a daemon, an append storm during a slow drain, two concurrent drainers,
+    a held `.lock` (bounded append, counted lost), a held `.drain.lock`
+    (direct delivery), SIGKILL of a lock holder and of a drainer, a daemon
+    spawned mid-drain not inheriting the drain lock, an unopenable lock path
+    failing open, a healthy empty spool creating no files, the drain budget,
+    a poison head dead-lettered after three failures, a `4xx` dead-lettered
+    at once, and loss counters across processes. Ten fail on the 346a code
+    (with the new API stubbed); the CLOEXEC, SIGKILL, N×M and empty-spool
+    cases are regression guards. `tests/spool.rs` adds a real-daemon case
+    (default config) where an entry for a missing capsule is dead-lettered,
+    and `crates/kindling/tests/spool_cli.rs` checks the new JSON fields. The
+    lock-only cases also run in the `windows-tcp` CI job.
 - **`kindling wrap` bounds pipe draining after the child exits (#385).**
   `spawn_and_capture` in `crates/kindling/src/commands/wrap.rs` waited for
   the child and then joined both drain threads, which only return at EOF. A
