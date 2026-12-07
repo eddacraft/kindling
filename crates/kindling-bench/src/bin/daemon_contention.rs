@@ -38,6 +38,10 @@ type BoxError = Box<dyn Error + Send + Sync>;
 const PROJECT_ROOT: &str = "contention-project";
 const COMMON_WORD: &str = "build";
 const RARE_WORD: &str = "zebrafish";
+/// The rare word is seeded in every row whose index is a multiple of this.
+/// A corpus smaller than the stride seeds it in its last row instead, so the
+/// small retrieve always has a match.
+const RARE_STRIDE: usize = 2_000;
 
 #[derive(Debug, Clone)]
 struct Args {
@@ -84,7 +88,16 @@ impl Args {
                 other => return Err(format!("unknown flag {other}").into()),
             }
         }
-        Ok(args)
+        args.validate()
+    }
+
+    /// Reject settings that cannot exercise the reported workload: an empty
+    /// corpus has no rows for either the broad or the rare-term retrieve.
+    fn validate(self) -> Result<Self, BoxError> {
+        if self.rows == 0 {
+            return Err("--rows must be at least 1".into());
+        }
+        Ok(self)
     }
 }
 
@@ -352,7 +365,7 @@ fn seed_observation(index: usize, args: &Args) -> ObservationInput {
     if rng.next() % 100 < u64::from(args.common_percent) {
         words.push(COMMON_WORD.to_string());
     }
-    if index.is_multiple_of(2_000) {
+    if index.is_multiple_of(RARE_STRIDE.min(args.rows)) {
         words.push(RARE_WORD.to_string());
     }
     for _ in 0..20 {
@@ -460,5 +473,57 @@ mod tests {
             [100, 100, 50].map(Duration::from_millis).to_vec(),
             "only requests that start and finish inside the phase count"
         );
+    }
+
+    fn args_with_rows(rows: usize) -> Args {
+        Args {
+            kindling_bin: PathBuf::from("kindling"),
+            rows,
+            common_percent: 60,
+            readers: 2,
+            phase_secs: 10,
+            interval_ms: 20,
+            home_dir: None,
+        }
+    }
+
+    fn rare_rows(rows: usize) -> Vec<usize> {
+        let args = args_with_rows(rows);
+        (1..=rows)
+            .filter(|&index| {
+                seed_observation(index, &args)
+                    .content
+                    .split(' ')
+                    .any(|word| word == RARE_WORD)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_nonempty_corpus_seeds_a_rare_match() {
+        for rows in [1, 2, 1_999] {
+            assert_eq!(
+                rare_rows(rows),
+                [rows],
+                "a {rows}-row corpus seeds the rare word once, in its last row"
+            );
+        }
+        for rows in [2_000, 2_001, 3_999, 4_000] {
+            assert_eq!(rare_rows(rows).len(), rows / 2_000, "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn default_corpus_keeps_the_rare_word_every_2000_rows() {
+        let rare = rare_rows(120_000);
+        assert_eq!(rare.len(), 60);
+        assert!(rare.iter().all(|index| index % 2_000 == 0));
+    }
+
+    #[test]
+    fn an_empty_corpus_is_rejected() {
+        let err = args_with_rows(0).validate().unwrap_err().to_string();
+        assert!(err.contains("--rows"), "{err}");
+        assert!(args_with_rows(1).validate().is_ok());
     }
 }
