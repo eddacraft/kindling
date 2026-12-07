@@ -60,6 +60,90 @@ fn serve_binds_and_idle_shuts_down() {
     assert!(status.unwrap().success(), "serve exited non-zero");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_replays_and_reads_a_keyed_event_after_restart() {
+    use kindling_client::{
+        Client, ClientConfig, GenericEvent, GenericEventLookup, GenericEventOptions, ScopeIds,
+        Spawner, Transport, EXPECTED_SCHEMA_VERSION,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("keyed.sock");
+    let project = "/tmp/kindling-test/keyed-cli-daemon";
+    let start = || {
+        ChildGuard::new(
+            Command::new(env!("CARGO_BIN_EXE_kindling"))
+                .arg("serve")
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--kindling-home")
+                .arg(home.path())
+                .args(["--idle-timeout", "1", "--daemonize"])
+                .spawn()
+                .expect("spawn serve"),
+        )
+    };
+    let ready = || async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !socket.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("daemon bound its socket");
+    };
+    let client = Client::with_config(ClientConfig {
+        socket_path: socket.clone(),
+        port_path: home.path().join("kindling.port"),
+        project_root: project.into(),
+        expected_schema_version: EXPECTED_SCHEMA_VERSION,
+        connect_timeout: Duration::from_secs(1),
+        poll_interval: Duration::from_millis(10),
+        spawn: Spawner::Custom(std::sync::Arc::new(|| {
+            Err(std::io::Error::other("test daemon was not running"))
+        })),
+        transport: Transport::Uds,
+        spawn_log_path: Some(home.path().join("spawn.log")),
+    });
+    let event = GenericEvent {
+        envelope_version: 1,
+        schema_name: "example.audit".into(),
+        schema_version: 1,
+        key: "serve-restart".into(),
+        scope_ids: ScopeIds::default(),
+        payload: b"release rehearsal".to_vec(),
+    };
+    let options = GenericEventOptions::default();
+
+    let mut first = start();
+    ready().await;
+    let receipt = client.append_generic_event(&event, &options).await.unwrap();
+    assert_eq!(
+        receipt.scope.project_id,
+        kindling_store::project_id(project)
+    );
+    assert!(wait_with_timeout(first.as_mut(), Duration::from_secs(6))
+        .expect("daemon shut down")
+        .success());
+
+    let _second = start();
+    ready().await;
+    let replay = client.append_generic_event(&event, &options).await.unwrap();
+    assert_eq!(replay, receipt);
+    let found = client
+        .lookup_generic_event(&event.schema_name, &event.key, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        GenericEventLookup::Found {
+            receipt,
+            payload: event.payload,
+        }
+    );
+}
+
 /// `--via-daemon log` against a running daemon writes to the daemon's DB.
 #[tokio::test(flavor = "multi_thread")]
 async fn via_daemon_log_roundtrip() {

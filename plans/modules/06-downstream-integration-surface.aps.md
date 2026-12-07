@@ -4,7 +4,7 @@
 | ------ | ------ | ----------- |
 | KINTEG | @aneki | In Progress |
 
-**Last reviewed:** 2026-11-29.
+**Last reviewed:** 2026-12-07.
 
 ## Purpose
 
@@ -219,9 +219,8 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
 - **Dependencies:** KINTEG-015a (merged, #297)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Ready
-- **Note:** `main` stamps schema revision 8 since #319, not the 7 shown in the
-  spec's examples. See [ISS-006](../issues.md#iss-006-spec-examples-pin-schema-revision-7).
+- **Status:** Merged — [#326](https://github.com/eddacraft/kindling/pull/326)
+  (`8bc77b5`, 2026-12-01), pending the v0.5.0 release.
 
 ### KINTEG-015c: Daemon append and lookup routes, concurrency and client recovery
 
@@ -260,10 +259,12 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - `cargo test -p eddacraft-kindling`
   - `cargo clippy --all-targets --all-features -- -D warnings`
   - `python3 scripts/check-release-docs.py`
-- **Dependencies:** KINTEG-015b
+- **Dependencies:** KINTEG-015b (merged, #326)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Draft
+- **Status:** Merged — [#432](https://github.com/eddacraft/kindling/pull/432) (`5896683`)
+- **Note:** Build capability responses from the current schema revision (9 on
+  `main`). See [ISS-006](../issues.md#iss-006-spec-examples-pin-schema-revision-7).
 
 ### KINTEG-015d: Forget route, runtime facade, advertising and crash tests
 
@@ -295,10 +296,10 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - The forget tests in `cargo test -p kindling-server` and
     `cargo test -p kindling-client`.
   - `python3 scripts/check-release-docs.py`
-- **Dependencies:** KINTEG-015c
+- **Dependencies:** KINTEG-015c (merged, #432)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Draft
+- **Status:** Ready
 
 ### KINTEG-015e: Release prep and 0.5.0 publication
 

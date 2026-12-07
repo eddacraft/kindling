@@ -44,7 +44,7 @@ pub const PROJECT_HEADER: &str = "x-kindling-project";
 pub const SESSION_HEADER: &str = "x-kindling-session";
 
 /// Pull the project root from `X-Kindling-Project`, erroring 400 if missing.
-fn project_root(headers: &HeaderMap) -> Result<String, ApiError> {
+pub(crate) fn project_root(headers: &HeaderMap) -> Result<String, ApiError> {
     let value = headers
         .get(PROJECT_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -67,6 +67,8 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         state.kindling_home().display().to_string(),
     )
     .with_schema_revision(kindling_store::schema_revision());
+    #[cfg(feature = "test-advertise")]
+    let capability = capability.with_features(vec![crate::generic_events::capability_feature()]);
     let mut body = serde_json::to_value(capability).expect("capability serializes");
     if let Some(obj) = body.as_object_mut() {
         obj.insert("projects".to_string(), json!(state.known_project_ids()));

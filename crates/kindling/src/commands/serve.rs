@@ -8,13 +8,13 @@
 //! instead of `--port`/`--host`/`--no-cors`. The umbrella `kindling serve`
 //! dispatch is PORT-013; here we just wrap the server crate.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kindling_server::{serve, ServerConfig};
 
 use crate::cli::ServeArgs;
-use crate::{runtime, CliError, CliResult};
+use crate::{CliError, CliResult};
 
 pub fn run(args: ServeArgs) -> CliResult {
     let config = build_config(&args)?;
@@ -30,8 +30,17 @@ pub fn run(args: ServeArgs) -> CliResult {
         println!();
     }
 
-    runtime()?.block_on(async { serve(config).await })?;
+    serve_runtime()?.block_on(serve(config))?;
     Ok(())
+}
+
+fn serve_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let worker_threads =
+        std::thread::available_parallelism().map_or(2, |parallelism| parallelism.get().clamp(2, 4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
 }
 
 /// Resolve the daemon config from the verb's flags.
@@ -64,5 +73,3 @@ fn build_config(args: &ServeArgs) -> Result<ServerConfig, CliError> {
     config.idle_timeout = Duration::from_secs(args.idle_timeout);
     Ok(config)
 }
-
-use std::path::Path;

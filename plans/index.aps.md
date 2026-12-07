@@ -39,15 +39,15 @@ across seven modules. See the
 
 ## Modules
 
-| Module                                                                                        | Purpose                                                             | Status      | Active items | Delivered dependencies                                               |
-| --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ----------- | ------------ | -------------------------------------------------------------------- |
-| [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and deferred lifecycle closeout            | In Progress | 4            | Schema, Rust engine/client and PORT-011 delivered                    |
-| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Complete adapter fixtures; deliver generic-event@1 (KINTEG-015a–e)  | In Progress | 7            | KINTEG-001..006/008..014 delivered                                   |
-| [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Resolve current ownership/availability after TS retirement (GH-215) | Blocked     | 6            | Historical TS implementation removed; current Rust equivalent absent |
-| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth, distribution and docs                | In Progress | 12           | Rust runtime and C1/C3/C4 delivered                                  |
-| [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Roadmap, contributor opportunities and one-way projection           | In Progress | 5            | PUBDIR-001/002 live                                                  |
-| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)             | In Progress | 4            | #306 exact ranking; #311 literal queries; PERF-001..004 merged       |
-| [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Shared crypto reference proof, checkpoints and scoped confidentiality | Draft | 8 | External versioned capability and public-package gates not yet delivered |
+| Module                                                                                        | Purpose                                                               | Status      | Active items | Delivered dependencies                                                   |
+| --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ----------- | ------------ | ------------------------------------------------------------------------ |
+| [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and deferred lifecycle closeout              | In Progress | 4            | Schema, Rust engine/client and PORT-011 delivered                        |
+| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Complete adapter fixtures; deliver generic-event@1 (KINTEG-015a–e)    | In Progress | 7            | KINTEG-001..006/008..014 delivered                                       |
+| [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Resolve current ownership/availability after TS retirement (GH-215)   | Blocked     | 6            | Historical TS implementation removed; current Rust equivalent absent     |
+| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth, distribution and docs                  | In Progress | 12           | Rust runtime and C1/C3/C4 delivered                                      |
+| [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Roadmap, contributor opportunities and one-way projection             | In Progress | 5            | PUBDIR-001/002 live                                                      |
+| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Retrieval cost scales with scope, not store size (#316)               | In Progress | 4            | #306 exact ranking; #311 literal queries; PERF-001..004 merged           |
+| [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Shared crypto reference proof, checkpoints and scoped confidentiality | Draft       | 8            | External versioned capability and public-package gates not yet delivered |
 
 ## Next decisions and acceptance
 
@@ -57,12 +57,13 @@ across seven modules. See the
   publication checklist are not closed. Release workflow failures remain visible.
 - KINTEG-007 ships Claude Code fixtures only; its full OpenCode/PocketFlow fixture
   outcome is outstanding. The KINTEG-015 design is accepted (D-011, #282).
-  KINTEG-015a merged as #297 on 2026-11-20, so 015b is Ready; 015c–015e stay
-  Draft until their predecessor merges. All spec open questions are resolved.
+  KINTEG-015a–015c merged as #297, #326 and
+  [#432](https://github.com/eddacraft/kindling/pull/432). KINTEG-015d is Ready.
+  KINTEG-015e stays Draft until 015d merges.
   **The release freeze is in effect:** no release is cut from `main` until 015d
   merges (any 0.4.x patch comes from `release/0.4`), which also holds back the
   merged PERF work. generic-event@1 is not advertised until 015d; 0.4.x never
-  supports it. `main` is at schema revision 8 since #319 (ISS-006).
+  supports it. `main` is at schema revision 9 since #324 (ISS-006).
 - KINTENT-001..006 are Blocked on [GH-215](https://github.com/eddacraft/kindling/issues/215).
   Historical merges do not establish the feature in the supported Rust release.
 - PORT-020 preserves the deferred 1.0.0 decision. Current deprecation notices are
@@ -100,9 +101,7 @@ current modules and source own supported behaviour. Later defects such as
 [GH-186](https://github.com/eddacraft/kindling/issues/186) remain open independently
 of delivered-item archives. [issues.md](./issues.md) records planning discoveries.
 
-The installed APS CLI is 0.9.0, while this project pins 0.3.0 and retains a
-vendored CLI footprint. Non-strict lint is available; tooling migration is not
-part of this plan-only cleanup. KINTEG-015b is the only Ready item (D-011).
+KINTEG-015d is Ready for implementation (D-011).
 
 ## Decisions
 

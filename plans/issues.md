@@ -51,9 +51,9 @@ neither restores the feature nor treats historical merges as a shipped surface.
 
 **Context:** The KINTEG-015 design spec shows `"schemaRevision": 7` in its
 capability examples, because 015a introduced revision 7. PERF-001 (#319) then
-added `observation_meta` as revision 8, so `main` now reports 8
-(`schema/version.json`: `version` 8, `minReader` 6, `wireVersion` 6). 015b–015d
-add no DDL, so nothing in the design changes.
+added `observation_meta` in revision 8, and #324 repaired FTS triggers in
+revision 9. `schema/version.json` reports revision 9, with `minReader` and
+`wireVersion` both at 6. KINTEG-015b–015d add no DDL.
 
 **Impact:** Tests and docs written for 015c/015d should assert the current
 revision from `schema/version.json`, not a literal 7. The spec's examples can be
