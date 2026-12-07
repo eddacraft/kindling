@@ -1,8 +1,10 @@
+<!-- Archived: 2026-12-07 | Reason: Targets the retired Node.js/TypeScript engine (pre-D-005). -->
+
 # Batch Pin Resolution Implementation Plan
 
 > **Historical.** This plan targets the retired Node.js/TypeScript engine (pre-D-005).
 > It is kept for reference and does not describe the current Rust engine. See
-> [docs/architecture.md](../architecture.md) for the current design.
+> [docs/architecture.md](../../../docs/architecture.md) for the current design.
 
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 

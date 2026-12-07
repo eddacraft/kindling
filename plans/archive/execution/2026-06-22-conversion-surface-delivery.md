@@ -1,6 +1,8 @@
+<!-- Archived: 2026-12-07 | Reason: Completed delivery plan; remaining C0/C2/C12 acceptance lives in active module 08. -->
+
 # Conversion Surface Delivery Plan
 
-> Reconciled 2026-11-13. The [module](../modules/08-conversion-surface.aps.md)
+> Reconciled 2026-11-13. The [module](../../modules/08-conversion-surface.aps.md)
 > owns current status. C1/C3/C4 are Complete and archived; C0/C2/C12 retain
 > acceptance gaps. Original branch names and steps below are historical, not
 > instructions to replay already released work. D-010 retired npm; no publish.yml
@@ -440,7 +442,7 @@ PRs 2–5 can run in parallel after PR1. PR6–8 parallel after PR1. PR7 benefit
 
 ## APS linkage
 
-Track progress in [`plans/modules/08-conversion-surface.aps.md`](../modules/08-conversion-surface.aps.md). Mark work items `Ready` → `In Progress` → `Merged` per PR, then `Complete` only after release or internal-use evidence and acceptance.
+Track progress in [`plans/modules/08-conversion-surface.aps.md`](../../modules/08-conversion-surface.aps.md). Mark work items `Ready` → `In Progress` → `Merged` per PR, then `Complete` only after release or internal-use evidence and acceptance.
 
 ---
 
@@ -470,6 +472,6 @@ Track progress in [`plans/modules/08-conversion-surface.aps.md`](../modules/08-c
 
 ## Execution handoff
 
-Plan saved at `plans/execution/2026-06-22-conversion-surface-delivery.md`.
+Plan saved at `plans/archive/execution/2026-06-22-conversion-surface-delivery.md`.
 
 **Next step (2026-11-13):** Supply C0/C2/C12 acceptance receipts or approve the next Draft item in module 08. C1/C3/C4 are already released; do not replay their implementation.

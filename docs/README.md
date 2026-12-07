@@ -43,7 +43,8 @@ directory holds the in-repo developer and reference docs.
 - [adr/](adr/): architecture decision records, such as
   [0001 keep SQLite](adr/0001-keep-sqlite-over-duckdb.md).
 - `D-0xx` decisions are recorded in [plans/index.aps.md](../plans/index.aps.md#decisions).
-  Design specs are in [plans/specs/](../plans/specs/).
+  Current design specs are in [plans/specs/](../plans/specs/); superseded and
+  implemented designs are in [plans/archive/specs/](../plans/archive/specs/).
 
 Write an ADR here for a lasting technical choice: a storage engine, a transport,
 a wire format. Record roadmap and scope decisions as `D-0xx` entries in the APS
@@ -51,13 +52,13 @@ index.
 
 ## Historical and background
 
-These files are kept for context. They may describe the retired TypeScript
-engine.
+These files are retained for context. They do not describe current supported
+behaviour.
 
-- [plans/](plans/): Node-era implementation plans (Feb 2026).
-- [research/](research/): background research.
-- [superpowers/specs/](superpowers/specs/): early design specs, such as the
-  recall skill.
+- [../plans/archive/](../plans/archive/README.md): completed APS work,
+  execution and review records, reconciliation history, superseded specs,
+  brainstorms and Node-era implementation plans.
+- [archive/research/](archive/research/): early external pattern research.
 - [releases/](releases/): per-release notes. [CHANGELOG.md](../CHANGELOG.md) is
   the canonical record.
 - [third-party/](third-party/): notes on vendored code.

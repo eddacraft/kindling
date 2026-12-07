@@ -10,7 +10,7 @@
 
 Public visitors and non-Anvil users need a clear path to try, understand, and adopt kindling without Claude Code or anvil. The conversion implementation is released. Remaining gaps are release acceptance, CLI depth, distribution polish, and docs sync.
 
-Execution plan: [../execution/2026-06-22-conversion-surface-delivery.md](../execution/2026-06-22-conversion-surface-delivery.md).
+Execution plan: [../execution/2026-06-22-conversion-surface-delivery.md](../archive/execution/2026-06-22-conversion-surface-delivery.md).
 
 ## In Scope
 

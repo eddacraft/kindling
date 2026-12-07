@@ -1,7 +1,9 @@
+<!-- Archived: 2026-12-07 | Reason: Historical publication evidence; completed delivery is indexed in completed.aps.md. -->
+
 # Post-merge: feat/kinteg-009-spool-retention
 
 > Reconciled 2026-11-13: KINTEG-009 and KINTEG-003 are Complete; kindling-client 0.3.0 was published 2026-06-25 and both APIs are included in v0.4.0/v0.4.1. The old user-gated publication and KDS blockers below are historical.
-> Current item records: [completed index](../../completed.aps.md).
+> Current item records: [completed index](../../../completed.aps.md).
 > Original checklists below are retained as dated handoff evidence.
 
 **PR:** #126  

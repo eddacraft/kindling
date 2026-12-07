@@ -26,21 +26,21 @@ pnpm install && pnpm build && pnpm test         # TS packages (optional)
 
 ## Repository map
 
-| Path                              | What it is                                                                                     |
-| --------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `crates/`                         | The engine, as a Rust workspace. See [architecture.md § Crates](architecture.md#crates).       |
-| `schema/`                         | The canonical SQLite schema contract (`schema.sql`, `version.json`).                           |
-| `crates/kindling-types/bindings/` | Generated ts-rs TypeScript bindings. Committed and drift-checked.                              |
-| `crates/kindling-store/schema/`   | Vendored copy of `schema/`. Committed and drift-checked.                                       |
-| `packages/kindling/`              | Thin TS HTTP-over-UDS client. `src/generated/` is a copy of the bindings.                      |
-| `packages/kindling-adapter-*`     | OpenCode, PocketFlow, and VS Code adapters (private, not on npm).                              |
-| `plugins/kindling-claude-code/`   | Claude Code plugin: `hooks.json` (`kindling hook <type>`), plus `/kindling:memory-*` commands. |
-| `examples/`                       | Minimal adapter example.                                                                       |
-| `fixtures/`                       | Sample Claude Code hook payloads used by tests and examples.                                   |
-| `packaging/`, `install.sh`        | Homebrew tap and install script.                                                               |
-| `scripts/`                        | Release, publish, schema sync, and npm deprecation scripts.                                    |
-| `docs/`                           | Developer and user docs. See [docs/README.md](README.md).                                      |
-| `plans/`                          | APS plans: roadmap, modules, decisions (`D-0xx`), specs, reviews.                              |
+| Path                              | What it is                                                                                           |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `crates/`                         | The engine, as a Rust workspace. See [architecture.md § Crates](architecture.md#crates).             |
+| `schema/`                         | The canonical SQLite schema contract (`schema.sql`, `version.json`).                                 |
+| `crates/kindling-types/bindings/` | Generated ts-rs TypeScript bindings. Committed and drift-checked.                                    |
+| `crates/kindling-store/schema/`   | Vendored copy of `schema/`. Committed and drift-checked.                                             |
+| `packages/kindling/`              | Thin TS HTTP-over-UDS client. `src/generated/` is a copy of the bindings.                            |
+| `packages/kindling-adapter-*`     | OpenCode, PocketFlow, and VS Code adapters (private, not on npm).                                    |
+| `plugins/kindling-claude-code/`   | Claude Code plugin: `hooks.json` (`kindling hook <type>`), plus `/kindling:memory-*` commands.       |
+| `examples/`                       | Minimal adapter example.                                                                             |
+| `fixtures/`                       | Sample Claude Code hook payloads used by tests and examples.                                         |
+| `packaging/`, `install.sh`        | Homebrew tap and install script.                                                                     |
+| `scripts/`                        | Release, publish, schema sync, and npm deprecation scripts.                                          |
+| `docs/`                           | Developer and user docs. See [docs/README.md](README.md); historical research under `docs/archive/`. |
+| `plans/`                          | APS index, active modules, current specs and planning history under `plans/archive/`.                |
 
 ## Generated files and drift gates
 

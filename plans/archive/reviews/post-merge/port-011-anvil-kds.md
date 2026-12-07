@@ -1,7 +1,9 @@
+<!-- Archived: 2026-12-07 | Reason: Historical integration evidence; completed delivery is indexed in completed.aps.md. -->
+
 # Post-merge: PORT-011 (anvil KDS proof)
 
 > Reconciled 2026-11-13: PORT-011 is Complete: both anvil integration PRs are ancestors of published v0.9.0-beta. KINTEG-003/009 are published; the old pending-kindling blockers below are historical.
-> Current item records: [completed index](../../completed.aps.md).
+> Current item records: [completed index](../../../completed.aps.md).
 > Original checklists below are retained as dated handoff evidence.
 
 **Completed:** 2026-06-24  
@@ -12,7 +14,7 @@
 
 - [x] PORT-011 → **Merged** in `plans/modules/05-rust-port.aps.md`
 - [x] Index success criterion: anvil emits via `kindling-client` (opt-in daemon sink)
-- [x] `plans/reviews/post-merge/feat-kinteg-001-publish-readiness.md` PORT-011 checked
+- [x] `plans/archive/reviews/post-merge/feat-kinteg-001-publish-readiness.md` PORT-011 checked
 
 ## Anvil follow-on (not PORT-011 scope)
 

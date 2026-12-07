@@ -15,11 +15,16 @@ evidence and no outstanding acceptance for that item. Mixed modules retain their
 unfinished items. Later defects remain separately tracked; an archive receipt
 records delivery, not a claim that the implementation is defect-free.
 
-[The reconciliation report](./reconciliation/2026-11-13-aps-cleanup.md) records
-all 87 dispositions and delivery evidence. There are 44 Complete, 14 Superseded
-and 29 active items. Superseded work is listed separately and excluded from
+[The archived reconciliation report](./archive/reconciliation/2026-11-13-aps-cleanup.md)
+records the 2026-11-13 audit of 87 dispositions and delivery evidence. It recorded
+44 Complete, 14 Superseded and 29 active items at that time; the live index owns
+the current active set. Superseded work is listed separately and excluded from
 completed counts. No current supported intent-event implementation was found;
 KINTENT-001..006 remain blocked under GH-215.
+
+The [archive map](./archive/README.md) also indexes completed execution plans,
+post-merge reviews, superseded specs, brainstorms, Node-era plans and the
+historical maintenance log.
 
 ## Release evidence
 

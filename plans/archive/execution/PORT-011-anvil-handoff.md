@@ -1,3 +1,5 @@
+<!-- Archived: 2026-12-07 | Reason: Completed and released in anvil v0.9.0-beta; retained as handoff evidence. -->
+
 # PORT-011: anvil integration handoff
 
 **From:** kindling (eddacraft/kindling)  
@@ -6,7 +8,7 @@
 **Completed:** 2026-06-24 — anvil PR #2897 (KDS-001 + KDS-003) + #2906 (KDS-002).  
 **Status:** Complete — anvil PRs #2897/#2906 are included in published v0.9.0-beta (2026-07-12); ancestry rechecked 2026-11-13.
 
-> Historical handoff. Current delivery record: [PORT archive](../archive/modules/05-rust-port.aps.md).
+> Historical handoff. Current delivery record: [PORT archive](../modules/05-rust-port.aps.md).
 > KINTEG-003/009 are also published (crates.io 0.3.0 onward); the old blocker
 > and suggested implementation sequence below must not be replayed.
 
@@ -308,6 +310,6 @@ When anvil merges the parity test:
 
 1. anvil: mark KDS-001 + KDS-003 **Complete**; link PR in KDS module.
 2. kindling: mark PORT-011 **Merged** in `plans/modules/05-rust-port.aps.md` and
-   check the box in `plans/reviews/post-merge/feat-kinteg-001-publish-readiness.md`.
+   check the box in `plans/archive/reviews/post-merge/feat-kinteg-001-publish-readiness.md`.
 3. kindling: check index success criterion — “anvil emits observations directly
    via `kindling-client` — no TS bridge” — for the `command.invoked` path.
