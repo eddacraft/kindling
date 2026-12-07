@@ -3,6 +3,10 @@
 //! The installer is POSIX sh. These tests source it with stub `curl` and
 //! `cargo` on PATH so a failed archive download, a version pin, and a
 //! nonstandard Cargo root can be asserted without a real crates.io install.
+//!
+//! Unix-only: the installer is POSIX sh and the stubs need Unix permissions.
+
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

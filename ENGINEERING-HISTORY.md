@@ -669,6 +669,17 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **`kindling wrap` stops relaying when the downstream pipe closes (#399).**
+  `drain` in `crates/kindling/src/commands/wrap.rs` discarded the
+  `write_all` and `flush` results, so after the parent's stdout or stderr
+  closed it kept reading the child's pipe and the child never saw `EPIPE`.
+  It now captures each chunk first, then stops on the first relay error;
+  returning drops the reader, which closes the parent's end of the child's
+  pipe. The stream that failed stops being captured from that point; the
+  other stream keeps relaying. A unit test drives `drain` with a writer that
+  returns `BrokenPipe`, and a CLI test wraps `yes`, closes the reader after one
+  line and expects exit 141 within 10 s with the run recorded.
+
 - **Import validates summaries and rejects future `createdAt` (#366).**
   `KindlingService::import` passed each bundle summary straight to
   `Store::import_summary`, a plain `INSERT OR IGNORE`, so only the schema's

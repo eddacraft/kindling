@@ -86,7 +86,7 @@ impl Daemon {
         stdin_json: &str,
     ) -> (bool, String, String) {
         let exe = env!("CARGO_BIN_EXE_kindling");
-        let mut child = Command::new(exe)
+        let child = Command::new(exe)
             .arg("hook")
             .arg(hook_type)
             .env("KINDLING_SOCK", socket_path)
@@ -101,24 +101,9 @@ impl Daemon {
             .spawn()
             .expect("spawn kindling-hook");
 
-        {
-            let mut stdin = child.stdin.take().expect("child stdin");
-            // A hook may exit without reading stdin (an unknown hook type
-            // returns before the read), so the write can race its exit and
-            // fail with BrokenPipe. That is not a failure: the exit status
-            // and output collected below are what the tests assert (#327).
-            match stdin.write_all(stdin_json.as_bytes()).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                Err(e) => panic!("write stdin: {e:?}"),
-            }
-            // Drop closes stdin so the binary's read_to_end completes.
-        }
-
-        let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+        let output = output_within(child, stdin_json.as_bytes(), HOOK_TIMEOUT)
             .await
-            .unwrap_or_else(|_| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"))
-            .expect("await hook");
+            .unwrap_or_else(|| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         (output.status.success(), stdout, stderr)
@@ -129,6 +114,65 @@ impl Daemon {
         // ownership by aborting at test end.
         self.handle.abort();
     }
+}
+
+/// A child that never reads its stdin and never exits must not hang the
+/// harness: writing more than a pipe buffer to it blocks, so the write has to
+/// sit under the same deadline as the wait (#398).
+#[cfg(unix)]
+#[tokio::test]
+async fn output_within_bounds_a_stdin_write_the_child_never_reads() {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn sleep");
+    let input = vec![b'x'; 1 << 20];
+
+    let start = Instant::now();
+    let output = output_within(child, &input, Duration::from_millis(500)).await;
+    let elapsed = start.elapsed();
+
+    assert!(output.is_none(), "a child that never exits must time out");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the deadline must cover the stdin write: took {elapsed:?}"
+    );
+}
+
+/// Write `input` to `child`'s stdin, close it, and collect the child's output,
+/// all under one `limit`. Returns `None` on timeout; the child must be spawned
+/// with `kill_on_drop(true)`, so dropping it then kills it.
+///
+/// The write runs alongside the wait rather than before it: a child that
+/// doesn't read its stdin would otherwise block the write, outside any
+/// deadline, once the input fills the pipe (#398).
+async fn output_within(
+    mut child: tokio::process::Child,
+    input: &[u8],
+    limit: Duration,
+) -> Option<std::process::Output> {
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let feed = async move {
+        // A hook may exit without reading stdin (an unknown hook type returns
+        // before the read), so the write can race its exit and fail with
+        // BrokenPipe. That is not a failure: the exit status and output are
+        // what the tests assert (#327).
+        match stdin.write_all(input).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("write stdin: {e:?}"),
+        }
+        // Dropping stdin here closes it, so the child's read_to_end completes.
+    };
+    let run = async move {
+        let ((), output) = tokio::join!(feed, child.wait_with_output());
+        output.expect("await child")
+    };
+    tokio::time::timeout(limit, run).await.ok()
 }
 
 async fn wait_for_socket(socket_path: &Path) {
@@ -625,7 +669,7 @@ async fn run_hook_without_daemon(
     std::fs::write(&stub, "#!/bin/sh\ntouch \"$KINDLING_SPAWN_MARKER\"\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+    let child = Command::new(env!("CARGO_BIN_EXE_kindling"))
         .arg("hook")
         .arg(hook_type)
         .env("HOME", home)
@@ -639,14 +683,9 @@ async fn run_hook_without_daemon(
         .kill_on_drop(true)
         .spawn()
         .expect("spawn kindling hook");
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(stdin_json.as_bytes()).await.unwrap();
-    }
-    let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+    let output = output_within(child, stdin_json.as_bytes(), HOOK_TIMEOUT)
         .await
-        .expect("hook timed out")
-        .expect("await hook");
+        .expect("hook timed out");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -1104,11 +1143,13 @@ async fn capture_after_resume_attaches_to_the_new_capsule_not_the_closed_one() {
 /// `GET /v1/capsules/open` with a 500 and forwards every other request. The
 /// client opens one connection per request, so the request line of each
 /// connection decides.
+#[cfg(unix)]
 async fn start_capsule_lookup_failing_proxy(dir: &Path, upstream: PathBuf) -> PathBuf {
     start_capsule_lookup_proxy(dir, upstream, LookupFault::Error).await
 }
 
 /// How [`start_capsule_lookup_proxy`] breaks `GET /v1/capsules/open`.
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum LookupFault {
     /// Answer with a 500.
@@ -1119,6 +1160,7 @@ enum LookupFault {
 
 /// A proxy socket in front of the daemon that breaks `GET /v1/capsules/open`
 /// as `fault` says and forwards every other request.
+#[cfg(unix)]
 async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: LookupFault) -> PathBuf {
     use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
@@ -1164,6 +1206,7 @@ async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: Lookup
 
 /// When the capsule lookup fails, the hook logs a warning and still stores the
 /// observation, unattached.
+#[cfg(unix)]
 #[tokio::test]
 async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
     let daemon = Daemon::start().await;
@@ -1197,6 +1240,7 @@ async fn capture_stores_the_observation_when_the_capsule_lookup_fails() {
 /// A capsule lookup that never answers is abandoned after the lookup cap
 /// (#341's hook budget): the hook logs it, still stores the observation
 /// unattached, and does not spend a full request timeout on the lookup.
+#[cfg(unix)]
 #[tokio::test]
 async fn capture_abandons_a_stalled_capsule_lookup_and_still_stores() {
     let daemon = Daemon::start().await;
@@ -1590,6 +1634,7 @@ async fn session_start_wrong_typed_source_still_injects() {
 /// A Unix-socket proxy in front of the daemon that answers every request for
 /// `fail_path` with `500` and forwards everything else unchanged. The client
 /// opens one connection per request, so the first request line decides.
+#[cfg(unix)]
 fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDir, PathBuf) {
     use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
@@ -1643,6 +1688,7 @@ fn start_fault_proxy(daemon_socket: PathBuf, fail_path: &'static str) -> (TempDi
 /// After compaction and on resume the hook makes one context request, to
 /// `/v1/context/session-start`, and none to `/v1/context/pre-compact`: a proxy
 /// failing that path changes nothing, and nothing is logged.
+#[cfg(unix)]
 #[tokio::test]
 async fn session_start_compact_makes_no_pre_compact_request() {
     let daemon = Daemon::start().await;
@@ -2238,6 +2284,7 @@ async fn post_tool_use_sanitizes_command_assignments_urls_and_provenance_end_to_
 /// A daemon that accepts the connection and then never answers must not hold
 /// a capture hook past Claude Code's 5 s hook timeout (#341): the client's
 /// request deadline fires, the hook logs it, and the process still exits 0.
+#[cfg(unix)]
 #[tokio::test]
 async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
     /// The plugin's `timeout` for capture hooks (`hooks.json`).
@@ -2261,7 +2308,7 @@ async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
     .to_string();
 
     let start = Instant::now();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+    let child = Command::new(env!("CARGO_BIN_EXE_kindling"))
         .args(["hook", "post-tool-use"])
         .env("HOME", home.path())
         .env("KINDLING_SOCK", &socket_path)
@@ -2272,14 +2319,9 @@ async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn kindling hook");
-    {
-        let mut stdin = child.stdin.take().expect("child stdin");
-        stdin.write_all(ctx.as_bytes()).await.expect("write stdin");
-    }
-    let output = tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output())
+    let output = output_within(child, ctx.as_bytes(), HOOK_TIMEOUT)
         .await
-        .expect("hook hung on a stalled daemon: no request deadline")
-        .expect("await hook");
+        .expect("hook hung on a stalled daemon: no request deadline");
     let elapsed = start.elapsed();
 
     let stderr = String::from_utf8_lossy(&output.stderr);

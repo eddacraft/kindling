@@ -114,10 +114,12 @@ kindling demo                              # load sample memory (own DB; pass --
 kindling browse                            # open HTML viewer
 kindling tui                               # browse memory in the terminal
 kindling log "root cause: cache eviction"
+kindling wrap -- cargo test                 # capture a command and its output
 kindling search "authentication error"     # the whole project database
 kindling search "authentication error" --repo my-repo  # one repoId
 kindling search "src/cache.rs"             # words match as typed, all must match
 kindling search "auth* OR login" --advanced  # FTS5 syntax: prefix, OR, NOT, "phrases"
+kindling search "test" --kind command --after "1 week ago"
 kindling list capsules                     # capsules | pins | observations
 kindling status                            # database path and health
 kindling stats                             # counts by kind, capsules, pins, activity
@@ -202,7 +204,7 @@ substantial.
 | Tool                  | Version                                                                     | Needed for                                                                       |
 | --------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | **Git**               | any recent                                                                  | everything                                                                       |
-| **Rust via `rustup`** | pinned to 1.95.0 in [`rust-toolchain.toml`](rust-toolchain.toml); MSRV 1.89 | the engine crates and the `kindling` binary (most work)                          |
+| **Rust via `rustup`** | 1.100.1 (pinned in [`rust-toolchain.toml`](rust-toolchain.toml)); MSRV 1.89 | the engine crates and the `kindling` binary (most work)                          |
 | **C compiler**        | `cc`/`clang`/`gcc` (Xcode CLT on macOS, MSVC/MinGW on Windows)              | building the bundled SQLite (`rusqlite` with `bundled`); no system SQLite needed |
 | **Node.js**           | 24 (see [`.nvmrc`](.nvmrc))                                                 | the thin TS client, adapters, Claude Code plugin tests, and git hooks            |
 | **pnpm**              | 12.26.0 (see `package.json`; `corepack enable` works)                       | same as Node.js                                                                  |

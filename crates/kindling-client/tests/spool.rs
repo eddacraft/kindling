@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use kindling_client::spool::{AppendOutcome, SpoolConfig, SpoolEntry, SpoolError, SpooledClient};
 use kindling_client::{Client, ClientConfig, ClientError, Spawner, Transport};
-use kindling_types::{ObservationInput, ObservationKind, RetrieveOptions, ScopeIds};
+use kindling_types::{CapsuleType, ObservationInput, ObservationKind, RetrieveOptions, ScopeIds};
 use serde_json::Value;
 use support::{down_client, TestDaemon};
 use tempfile::TempDir;
@@ -35,6 +35,40 @@ fn message_input(content: &str) -> ObservationInput {
         },
         redacted: None,
     }
+}
+
+/// The capsule replay-order tests attach to. The daemon links each observation
+/// to its capsule at the next `seq` as the append arrives, and returns
+/// `observation_ids` in `seq` order, so the capsule records delivery order
+/// whatever `ts` or id each observation carries.
+const REPLAY_CAPSULE: &str = "spool-replay-order";
+
+/// Open the replay-order session capsule on the daemon behind `client`.
+async fn open_replay_capsule(client: &Client) {
+    client
+        .open_capsule(
+            CapsuleType::Session,
+            "spool replay order",
+            ScopeIds {
+                session_id: Some("s1".to_string()),
+                repo_id: Some(PROJECT.to_string()),
+                ..Default::default()
+            },
+            Some(REPLAY_CAPSULE.to_string()),
+        )
+        .await
+        .expect("open replay capsule");
+}
+
+/// Observation ids in the order the daemon attached them to the replay capsule.
+async fn delivery_order(client: &Client) -> Vec<String> {
+    let capsule = client
+        .get_open_capsule("s1")
+        .await
+        .expect("get open capsule")
+        .expect("replay capsule is open");
+    assert_eq!(capsule.id, REPLAY_CAPSULE);
+    capsule.observation_ids
 }
 
 fn spool_tempdir() -> (TempDir, PathBuf) {
@@ -267,17 +301,20 @@ async fn flush_replays_in_order() {
     let contents = ["flush alpha", "flush bravo", "flush charlie"];
     for c in contents {
         let outcome = down
-            .append_observation(message_input(c), None, None)
+            .append_observation(message_input(c), Some(REPLAY_CAPSULE.to_string()), None)
             .await
             .unwrap();
         assert!(matches!(outcome, AppendOutcome::Spooled));
     }
     assert_eq!(down.pending_count().unwrap(), 3);
     drop(down);
+    let spooled_ids = spool_ids(&spool_path);
+    assert_eq!(spooled_ids.len(), 3);
 
     // Bring the daemon up; build a live spooled client on the same spool file.
     let daemon = TestDaemon::start().await;
     let spooled = SpooledClient::new(daemon.client(PROJECT), spool_path.clone());
+    open_replay_capsule(spooled.client()).await;
 
     let report = spooled.flush().await.expect("flush");
     assert_eq!(report.replayed, 3);
@@ -298,6 +335,9 @@ async fn flush_replays_in_order() {
             "replayed observation {c:?} must be retrievable"
         );
     }
+
+    // The daemon received them in spool order.
+    assert_eq!(delivery_order(spooled.client()).await, spooled_ids);
 }
 
 /// 4. Opportunistic drain: a NEW successful append also drains the backlog;
@@ -310,24 +350,41 @@ async fn opportunistic_drain_on_successful_append() {
 
     // Spool one while down.
     let down = SpooledClient::new(down_client(socket, PROJECT), spool_path.clone());
-    down.append_observation(message_input("drain backlog first"), None, None)
-        .await
-        .unwrap();
+    down.append_observation(
+        message_input("drain backlog first"),
+        Some(REPLAY_CAPSULE.to_string()),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(down.pending_count().unwrap(), 1);
     drop(down);
+    let backlog_ids = spool_ids(&spool_path);
 
     // Daemon up: a NEW append should drain the backlog then deliver the new one.
     let daemon = TestDaemon::start().await;
     let spooled = SpooledClient::new(daemon.client(PROJECT), spool_path.clone());
+    open_replay_capsule(spooled.client()).await;
 
     let outcome = spooled
-        .append_observation(message_input("drain new one second"), None, None)
+        .append_observation(
+            message_input("drain new one second"),
+            Some(REPLAY_CAPSULE.to_string()),
+            None,
+        )
         .await
         .expect("append");
-    assert!(matches!(outcome, AppendOutcome::Delivered(_)));
+    let new_id = match outcome {
+        AppendOutcome::Delivered(result) => result.observation.id,
+        AppendOutcome::Spooled => panic!("daemon is up; expected Delivered"),
+    };
     assert_eq!(spooled.pending_count().unwrap(), 0, "backlog drained");
 
-    // Both landed; the backlog observation came first (lower ts or equal).
+    // The daemon received the backlog before the new append.
+    let expected: Vec<String> = backlog_ids.into_iter().chain([new_id]).collect();
+    assert_eq!(delivery_order(spooled.client()).await, expected);
+
+    // Both landed.
     let res = spooled
         .client()
         .retrieve(retrieve_opts("drain"))
@@ -852,6 +909,19 @@ fn write_spool(path: &PathBuf, entries: &[SpoolEntry]) {
         f.write_all(b"\n").unwrap();
     }
     f.flush().unwrap();
+}
+
+/// The observation id of each entry still buffered in the spool file, in order.
+fn spool_ids(path: &PathBuf) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            v["input"]["id"].as_str().unwrap().to_string()
+        })
+        .collect()
 }
 
 /// The `content` of each entry still buffered in the spool file, in order.

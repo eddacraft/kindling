@@ -1114,6 +1114,60 @@ fn wrap_relays_full_output_but_bounds_capture() {
     assert!(cap.len() < 3000, "capture must be bounded: {cap}");
     assert!(cap.ends_with("..."), "capture should be truncated: {cap}");
 }
+
+/// When the reader of `wrap`'s stdout goes away, `wrap` must stop relaying and
+/// close the child's pipe, so an endless producer ends the way it would in a
+/// plain pipeline (`yes | head -n 1`) instead of running forever (#399).
+#[cfg(unix)]
+#[test]
+fn wrap_stops_an_endless_producer_when_its_stdout_closes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let env = CliEnv::new();
+    let db = env.db();
+    let mut wrap = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .args(["wrap", "--db", &db, "--", "yes"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn kindling wrap");
+
+    let mut out = BufReader::new(wrap.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line, "y\n", "wrap relays the producer's output");
+    // The downstream reader exits, like `head -n 1` after its first line.
+    drop(out);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = wrap.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // Killing wrap closes the producer's pipe, so `yes` cannot outlive
+            // the test either.
+            let _ = wrap.kill();
+            let _ = wrap.wait();
+            panic!("wrap kept the producer running after its stdout closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // `yes` dies of SIGPIPE once wrap closes its pipe; wrap propagates that as
+    // 128 + 13, as a shell would.
+    assert_eq!(status.code(), Some(141));
+
+    // The run is still recorded, with the producer's exit status.
+    let search = env.run_db(&["search", "yes", "--json"]);
+    assert_success(&search);
+    let entity = &json_stdout(&search)["candidates"][0]["entity"];
+    assert_eq!(entity["content"], json!("yes"));
+    assert_eq!(entity["provenance"]["exitCode"], json!(141));
+}
 // --- C7: search filters (--kind, --after, --before) -------------------------
 
 #[test]

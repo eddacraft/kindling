@@ -10,7 +10,7 @@ use std::time::Duration;
 use kindling_client::{Client, ClientConfig, Spawner, Transport};
 use kindling_server::{serve, ServerConfig};
 use tempfile::TempDir;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 /// The store's canonical schema version, as `u32` (the client's type).
 pub fn schema_version_u32() -> u32 {
@@ -44,6 +44,37 @@ impl TestDaemon {
     pub fn client(&self, project_root: &str) -> Client {
         live_client(self.socket_path.clone(), project_root)
     }
+
+    /// A handle that observes the daemon task after the fixture is gone.
+    pub fn abort_handle(&self) -> AbortHandle {
+        self.handle.abort_handle()
+    }
+}
+
+/// Stop the daemon with the fixture. A dropped `JoinHandle` only detaches its
+/// task, which would keep serving until the test runtime shuts down. `drop`
+/// runs before the fields drop, so the task is cancelled before the temp home
+/// it uses is removed.
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Dropping the fixture must stop its daemon, not detach the task until the
+/// test runtime shuts down.
+#[tokio::test]
+async fn dropping_the_fixture_stops_its_daemon() {
+    let daemon = TestDaemon::start().await;
+    let task = daemon.abort_handle();
+    drop(daemon);
+    for _ in 0..100 {
+        if task.is_finished() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the daemon task outlived its fixture");
 }
 
 /// A client pointed at `socket_path`, with a spawner that panics if invoked

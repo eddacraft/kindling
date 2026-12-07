@@ -76,13 +76,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # Use the repo-pinned toolchain (rust-toolchain.toml -> 1.95.0) and add
+      # Use the repo-pinned toolchain (rust-toolchain.toml -> 1.100.1) and add
       # the cross target's std. dtolnay/rust-toolchain honours the toml channel
       # when we pass `@master` with an explicit target.
       - name: Install Rust toolchain + target
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: '1.95.0'
+          toolchain: '1.100.1'
           targets: ${{ matrix.target }}
 
       - name: Cache cargo + target
