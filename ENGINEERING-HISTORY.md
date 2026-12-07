@@ -15,6 +15,32 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Keyed append crash suite (KINTEG-015d slice 3, council plan-551b78ef).**
+  `kindling-service` gains a non-default `test-failpoints` feature (not
+  semver-covered, never enabled in a release) that ends the process with
+  `FAILPOINT_EXIT_CODE` (87) when `KINDLING_FAILPOINT` names the point it
+  reaches: `keyed_before_commit`, inside the write transaction just before the
+  insert, and `keyed_after_commit`, after a new row commits and before the
+  reply. A replay or conflict never reaches the second point. `kindling-server`
+  forwards the feature and gains the `failpoints` test target, which re-runs
+  its own test binary as the daemon child (a Unix socket, or loopback TCP on
+  Windows) and checks the death, the client's `Indeterminate` result, and the
+  state after a restart: nothing then a fresh insert, or the committed row then
+  a replay with the same event id and digest, one row either way. Disabling
+  the failpoint makes both tests fail. The suite command is the spec's
+  `cargo test -p kindling-store -p kindling-server --features test-failpoints`;
+  the new `failpoints` workflow runs it on Linux and macOS and the server
+  target on Windows, for pull requests and pushes that touch the store,
+  service, server, types, schema or Cargo files, and by dispatch for the 015e
+  release check. The server's `kindling-client` dev-dependency is path-only so
+  packaging drops it and it cannot form a publish cycle. The ignored
+  `kindling-client` `crash_loop` test drives a release `kindling serve` with
+  keyed appends and SIGKILLs it at seeded random moments; after each restart
+  every acknowledged receipt must be `Found` unchanged, an append cut off by
+  the kill must replay or insert on retry, and the row count must equal the
+  settled appends. The `crash-nightly` workflow runs it on Linux (200 kills;
+  not a required check). A local run of 15 kills kept all 7,329 receipts. This
+  is process-crash evidence, not a power-loss durability claim.
 - **Daemon settings entry point and drained shutdown (KINTEG-015d slice 2a,
   council plan-551b78ef).** `ServerConfig` keeps its public, exhaustive fields;
   serve-time settings live in the `#[non_exhaustive]` `ServeOptions` and

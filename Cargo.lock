@@ -1293,6 +1293,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "kindling-client",
  "kindling-service",
  "kindling-store",
  "kindling-types",

@@ -13,6 +13,12 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+# Crash-suite failpoints (KINTEG-015d): with KINDLING_FAILPOINT=<name> set, the
+# process ends at that point of the keyed append. Test builds only; never enable
+# in a release.
+test-failpoints = []
+
 [dependencies]
 kindling-types = { path = "../kindling-types", version = "0.4.1" }
 kindling-store = { path = "../kindling-store", version = "0.4.1" }

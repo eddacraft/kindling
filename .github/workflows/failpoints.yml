@@ -1,0 +1,73 @@
+name: failpoints
+
+# KINTEG-015d crash suite: a daemon that dies at a named point in the keyed
+# append (`keyed_before_commit`, `keyed_after_commit`), and what a client sees
+# across the restart. The service failpoints exist only with the non-default
+# `test-failpoints` feature. This proves receipt, replay and recovery across a
+# process crash, not power-loss durability.
+#
+# macOS runs it because its fsync and checkpoint behaviour differ from Linux
+# (spec open question 6); Windows runs the server suite over loopback TCP. The 015e release
+# check runs it by workflow_dispatch.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/kindling-store/**'
+      - 'crates/kindling-service/**'
+      - 'crates/kindling-server/**'
+      - 'crates/kindling-types/**'
+      - 'schema/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/failpoints.yml'
+      - '!**/*.md'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/kindling-store/**'
+      - 'crates/kindling-service/**'
+      - 'crates/kindling-server/**'
+      - 'crates/kindling-types/**'
+      - 'schema/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/failpoints.yml'
+      - '!**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: failpoints-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  unix:
+    name: failpoints (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p kindling-store -p kindling-server --features test-failpoints
+
+  windows-tcp:
+    name: failpoints (windows tcp)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p kindling-server --features test-failpoints --test failpoints

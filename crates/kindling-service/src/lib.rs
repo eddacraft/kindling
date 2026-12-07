@@ -46,6 +46,10 @@ pub use keyed::{
     GenericEventServiceSettings, KeyedAppend, KeyedError, LookupFailure, PreparedGenericEvent,
     StatvfsProbe, DEFAULT_KEYED_BUSY_TIMEOUT, DEFAULT_LOW_DISK_FLOOR_BYTES,
 };
+// Crash-suite failpoints (KINTEG-015d), test builds only.
+#[cfg(feature = "test-failpoints")]
+#[doc(hidden)]
+pub use keyed::FAILPOINT_EXIT_CODE;
 /// Retrieval errors carried by [`ServiceError::Provider`].
 pub use kindling_provider::ProviderError;
 // Statistics types are defined by the store; re-exported so service consumers

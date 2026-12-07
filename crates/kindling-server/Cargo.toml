@@ -16,6 +16,13 @@ rust-version.workspace = true
 [features]
 # Temporary capability gate for KINTEG-015c integration tests.
 test-advertise = []
+# Crash-suite failpoints, defined on kindling-service (KINTEG-015d). Test builds
+# only; never enable in a release.
+test-failpoints = ["kindling-service/test-failpoints"]
+
+[[test]]
+name = "failpoints"
+required-features = ["test-failpoints"]
 
 [dependencies]
 kindling-types = { path = "../kindling-types", version = "0.4.1" }
@@ -48,6 +55,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 [dev-dependencies]
 tempfile = "3"
+# The failpoint suite drives its daemon child through the real client. Path
+# only, with no version: cargo drops it when packaging, so it cannot form a
+# publish cycle with kindling-client's versioned dev-dependency on this crate
+# (scripts/publish.sh publishes the server first).
+kindling-client = { path = "../kindling-client" }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = [
     "client",
