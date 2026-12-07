@@ -26,12 +26,18 @@ at each release; older distribution approaches may now be superseded.
   embedded daemon can lose the lock race or idle out and be replaced
   (`ServeHandle::is_ready` was added for this). Writes check support first and
   cache the limits from a supported answer (an unsupported one is not cached),
-  then reject over-limit payloads, keys and schema names locally with the
-  daemon's error shapes. `Runtime::shutdown` closes the slot first, so a
-  cloned client's spawner refuses, then requests shutdown and waits up to the
-  configured bound; on expiry it aborts and joins the task and returns
-  `ShutdownTimedOut`. `Runtime::project_id` hashes the root as
-  `kindling-store` does (`sha2`, behind the `client` feature). The re-check
+  then reject over-limit schema names, keys and payloads locally, in the
+  daemon's order and with its error shapes. `Runtime::shutdown` closes the
+  embedded slot first, so a cloned client's spawner refuses, then requests
+  shutdown and waits up to the configured bound; on expiry it aborts and joins
+  the task and returns `ShutdownTimedOut`. `SpawnStrategy::External` keeps
+  `Spawner::Command`: its daemon is a detached process the runtime never owns,
+  so there is nothing for shutdown to close. `Runtime::project_id` trims the
+  root and hashes it as `kindling-store` does (`sha2`, behind the `client`
+  feature), because the daemon trims the project header. kindling-runtime's
+  `test-advertise` dev-dependency on kindling-server unifies into every
+  workspace test build, so CI now also runs `cargo test -p kindling-server` on
+  its own to keep the default-off assertions running. The re-check
   after a daemon replacement waits for KINTEG-016 (ISS-007): cached limits are
   kept for the runtime's life.
 - **Daemon settings entry point and drained shutdown (KINTEG-015d slice 2a,

@@ -368,13 +368,14 @@ pub enum GenericEventSupport {
 }
 
 /// The daemon's per-project id for `project_root`: the first 12 hex
-/// characters of its SHA-256, as `kindling-store` derives it.
+/// characters of its SHA-256, as `kindling-store` derives it. The daemon trims
+/// the project header before hashing it, so this trims too.
 #[cfg(feature = "client")]
 fn project_id_for(project_root: &str) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
 
-    let digest = Sha256::digest(project_root.as_bytes());
+    let digest = Sha256::digest(project_root.trim().as_bytes());
     let mut id = String::with_capacity(12);
     for byte in digest.iter().take(6) {
         let _ = write!(id, "{byte:02x}");
@@ -548,17 +549,18 @@ impl Runtime {
             WriteRefusal::Unsupported(detail) => AppendEventError::Unsupported { detail },
             WriteRefusal::Unavailable(message) => AppendEventError::Unavailable { message },
         })?;
+        // Same order as the daemon: the envelope, then the payload size.
+        if let Some((field, message)) = over_key_limits(&limits, &event.schema_name, &event.key) {
+            return Err(AppendEventError::RejectedPayload(
+                RejectReason::InvalidEnvelope { field, message },
+            ));
+        }
         let actual = event.payload.len() as u64;
         if actual > limits.max_payload_bytes {
             return Err(AppendEventError::RejectedPayload(RejectReason::TooLarge {
                 limit: limits.max_payload_bytes,
                 actual,
             }));
-        }
-        if let Some((field, message)) = over_key_limits(&limits, &event.schema_name, &event.key) {
-            return Err(AppendEventError::RejectedPayload(
-                RejectReason::InvalidEnvelope { field, message },
-            ));
         }
         self.client.append_generic_event(event, opts).await
     }
@@ -824,5 +826,16 @@ mod tests {
                 "{root:?}"
             );
         }
+    }
+
+    /// The daemon trims `X-Kindling-Project`, so surrounding whitespace must
+    /// not change the id the runtime reports.
+    #[cfg(feature = "client")]
+    #[test]
+    fn project_id_ignores_surrounding_whitespace_like_the_daemon() {
+        assert_eq!(
+            project_id_for(" /tmp/project \t"),
+            kindling_store::project_id("/tmp/project")
+        );
     }
 }

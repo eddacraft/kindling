@@ -105,6 +105,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+      # kindling-runtime's dev-dependency enables kindling-server's
+      # test-advertise feature for every workspace test build. Test the server
+      # on its own as well, so its default-off assertions still run.
+      - name: kindling-server tests without test-advertise
+        run: cargo test -p kindling-server
       # Guards #184: the runtime crate and its tests must build with only the
       # minimal feature set, not just the defaults.
       - name: kindling-runtime builds without default features

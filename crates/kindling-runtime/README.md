@@ -139,8 +139,9 @@ async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
 - **No spool.** These methods never use the spool: a failure is returned, never
   buffered.
 - **Settings.** `RuntimeConfig::generic_events` (`GenericEventSettings`) sets
-  the project quota and low-disk floor for a daemon the runtime starts, for
-  every project that daemon serves. A runtime that attaches to a daemon
+  the project quota and low-disk floor for the embedded daemon the runtime
+  starts (`SpawnStrategy::Embedded`), for every project that daemon serves. A
+  daemon started by `SpawnStrategy::External` does not receive them. A runtime that attaches to a daemon
   started elsewhere cannot change them. `runtime.generic_event_support()`
   returns the daemon's limits and `settings_applied`: true while the runtime's
   own embedded daemon is running, or when the daemon advertises the requested
@@ -149,8 +150,11 @@ async fn record(runtime: &Runtime) -> Result<(), Box<dyn std::error::Error>> {
 ## Shutdown
 
 `runtime.shutdown()` stops an embedded daemon the runtime started and leaves an
-attached one running. It first stops the runtime's spawner, so a clone of
-`runtime.client()` cannot start a daemon nobody owns. Then it asks the daemon to
+attached one running. With `SpawnStrategy::Embedded` it first stops the
+embedded spawner, so a clone of `runtime.client()` cannot start a daemon nobody
+owns. A daemon started by `SpawnStrategy::External` is a separate process the
+runtime never owned: `shutdown` does not stop it, and a clone of the client can
+still start one. Then it asks the daemon to
 stop and waits for in-flight requests and keyed work to finish, up to
 `RuntimeConfig::with_shutdown_timeout` (default 10 seconds,
 `DEFAULT_SHUTDOWN_TIMEOUT`). If the wait runs out, the daemon is aborted and
