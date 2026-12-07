@@ -706,6 +706,49 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Spool file robustness in `kindling-client` (#346, slice 346a).** The
+  first of three slices for #346 (council decision 2026-12-07); the
+  cross-process lock, drain budget, poison-head handling and hook wiring
+  follow in 346b and 346c. Changes in `crates/kindling-client/src/spool.rs`:
+  - `read_spool` reads bytes and returns `SpoolRead { entries, malformed }`.
+    A line that fails `serde_json::from_slice` is skipped and counted
+    wherever it is. Before, only the last line could fail; any other bad line
+    returned `SpoolError::Serde` from every read path, so the spool stayed
+    stuck until hand-edited, and invalid UTF-8 failed the whole read. Rewrites
+    drop the skipped lines and add their count to a new `malformedDropped`
+    sidecar field. No public status field was added.
+  - `append_to_spool` opens the file read+append, checks the last byte, and
+    writes `["\n"] + line + "\n"` in one `write_all`. Before, it made two
+    writes, so a crash between them, or an earlier torn tail, joined the next
+    entry to a fragment and lost it.
+  - `flush` commits by id. It records the keys it delivered (observation id,
+    or the serialized entry when the id is absent) as a multiset, re-reads
+    the spool after replay, and removes only those. Before, it rewrote
+    `entries[replayed..]` from its snapshot, deleting anything another
+    `SpooledClient` on the same path appended during replay. The in-process
+    lock is still held across replay; the drain-leader lock is 346b.
+  - The parent directory is created with `DirBuilder` (recursive, `0700` on
+    unix). The spool is created `0600`, temp files are created `0600` with
+    `create_new`, and `replace_file` removes the temp file if the write or
+    rename fails. Before, a failed sidecar rename left
+    `*.status.json.tmp-<uuid>` behind.
+  - Sidecar writes are read-modify-write: `update_runtime` re-reads the
+    sidecar, applies field changes to it, adds this client's unwritten counter
+    delta, and keeps the delta if the write fails. `spool_status` reads the
+    sidecar the same way. Before, each client persisted its construction-time
+    snapshot plus its own increments, so the last writer erased the other
+    client's counts. `lastRetentionCheckMs` is now kept in the sidecar and
+    loaded at construction, so a new process (one per hook) skips an age
+    check another process ran less than a second ago. A persisted time in the
+    future is ignored, so a clock stepped back cannot switch the check off. Old sidecars
+    still load; both new fields are `#[serde(default)]`.
+  - `append_to_spool` no longer wraps the "unknown" pending-count sentinel
+    (`usize::MAX`) to 0 when it adds one.
+  - Tests in `crates/kindling-client/tests/spool.rs`: torn tail then append,
+    a malformed middle line (outage and recovery), missing directory and
+    modes, temp cleanup after a failed sidecar write, an append during a gated
+    replay against a mock daemon, counter merge across two clients, and
+    persisted retention-check time. All seven fail on the previous code.
 - **`kindling wrap` bounds pipe draining after the child exits (#385).**
   `spawn_and_capture` in `crates/kindling/src/commands/wrap.rs` waited for
   the child and then joined both drain threads, which only return at EOF. A
