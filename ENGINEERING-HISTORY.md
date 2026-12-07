@@ -691,6 +691,24 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **`kindling wrap` bounds pipe draining after the child exits (#385).**
+  `spawn_and_capture` in `crates/kindling/src/commands/wrap.rs` waited for
+  the child and then joined both drain threads, which only return at EOF. A
+  background descendant that inherited the pipes kept them open after the
+  direct child exited, so the joins (and `wrap`) could block forever. Each
+  drain thread now reports on an `mpsc` channel when it finishes, and after
+  `child.wait()` a new `wait_for_drains` waits at most `DRAIN_GRACE` (2 s,
+  fixed; no flag or environment override, by maintainer decision) for both
+  reports. If both arrive, the threads are joined as before. Otherwise they
+  are left blocked in `read` and end with the process, the captures are read
+  as they stand under their mutexes, and the child's exit status is
+  unchanged. Trade-off: after `wrap` exits, a descendant still writing to the
+  inherited pipe gets `EPIPE`/`SIGPIPE`. CLI tests cover a descendant that
+  holds the pipes (`sleep 20 &`, exit 5: returns in about 2 s with exit code 5
+  and the pre-exit output captured) and one that writes within the grace
+  period (captured). Unit tests cover the timeout, completion and
+  dropped-sender paths.
+
 - **Provenance sanitizing keeps values whose keys collide (#402).**
   `sanitize_provenance_map` in `crates/kindling-service/src/filter/secrets.rs`
   inserted each sanitized key straight into the output map, so two distinct

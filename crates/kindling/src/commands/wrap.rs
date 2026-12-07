@@ -18,11 +18,21 @@
 //! A recording failure is reported on stderr and does not replace the child's
 //! exit code, so a script never retries a command whose side effects already
 //! completed.
+//!
+//! **Output after the command exits (#385).** A background process the command
+//! started inherits its stdout/stderr pipes and can hold them open long after
+//! the command itself has exited. `wrap` keeps relaying and capturing for up
+//! to [`DRAIN_GRACE`] after the direct child exits, then records what it has
+//! and exits with the child's code instead of waiting for the descendant.
+//! Once `wrap` has exited, a descendant that writes to the inherited pipe gets
+//! `EPIPE` (or `SIGPIPE`), as it would in a shell pipeline whose reader ended.
 
 use std::io::{Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use kindling_service::AppendObservationOptions;
 use kindling_types::{ObservationInput, ObservationKind};
@@ -40,6 +50,11 @@ const MAX_CAPTURE: usize = 2_000;
 /// boundary for any realistic output, while still bounding memory for chatty
 /// commands.
 const CAPTURE_BYTES: usize = 16 * 1024;
+
+/// How long `wrap` keeps draining the child's output pipes after the direct
+/// child exits. Output a background descendant writes after this is neither
+/// relayed nor captured (#385).
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 pub fn run(args: WrapArgs, via_daemon: bool) -> Result<i32, CliError> {
     // Default the repo scope to the enclosing git root so `search` finds it.
@@ -154,23 +169,59 @@ fn spawn_and_capture(argv: &[String], relay: bool) -> Result<(i32, String, Strin
     let cap_out = Arc::new(Mutex::new(Capture::new()));
     let cap_err = Arc::new(Mutex::new(Capture::new()));
 
+    // Each drain thread reports on `done` when its stream reaches EOF (or its
+    // relay fails), so the wait below can be bounded.
+    let (done_tx, done) = mpsc::channel::<()>();
     let t_out = thread::spawn({
         let cap = Arc::clone(&cap_out);
-        move || drain(child_out, out_target, cap)
+        let done_tx = done_tx.clone();
+        move || {
+            drain(child_out, out_target, cap);
+            let _ = done_tx.send(());
+        }
     });
     let t_err = thread::spawn({
         let cap = Arc::clone(&cap_err);
-        move || drain(child_err, err_target, cap)
+        move || {
+            drain(child_err, err_target, cap);
+            let _ = done_tx.send(());
+        }
     });
 
     let status = child.wait()?;
-    let _ = t_out.join();
-    let _ = t_err.join();
+    if wait_for_drains(&done, 2, DRAIN_GRACE) {
+        let _ = t_out.join();
+        let _ = t_err.join();
+    }
+    // Otherwise a descendant still holds a pipe open. The drain threads are
+    // left blocked on their reads and end with the process; the captures are
+    // read as they stand.
 
     let code = exit_status_code(status);
     let out = cap_out.lock().unwrap().finish();
     let err = cap_err.lock().unwrap().finish();
     Ok((code, out, err))
+}
+
+/// Wait until `expected` drain threads have reported on `done`, or `grace`
+/// has passed. Returns `true` when every drain finished, so its thread can be
+/// joined without blocking.
+///
+/// A drain thread that ends without reporting (it panicked) drops its sender;
+/// once every sender is gone no report can still arrive, so that also counts
+/// as finished.
+fn wait_for_drains(done: &mpsc::Receiver<()>, expected: usize, grace: Duration) -> bool {
+    let deadline = Instant::now() + grace;
+    let mut finished = 0;
+    while finished < expected {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done.recv_timeout(remaining) {
+            Ok(()) => finished += 1,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+        }
+    }
+    true
 }
 
 /// Drain a child stream: append every chunk to the bounded `capture` and relay
@@ -350,5 +401,32 @@ mod tests {
         );
         // The chunk that could not be relayed is still captured.
         assert_eq!(capture.lock().unwrap().finish(), "y");
+    }
+
+    #[test]
+    fn wait_for_drains_returns_once_every_drain_reports() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        assert!(wait_for_drains(&rx, 2, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn wait_for_drains_gives_up_after_the_grace_period() {
+        // One drain reported; the other is still blocked (its sender is
+        // alive), as when a descendant holds the pipe open.
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        let started = Instant::now();
+        assert!(!wait_for_drains(&rx, 2, Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(tx);
+    }
+
+    #[test]
+    fn wait_for_drains_treats_dropped_senders_as_finished() {
+        let (tx, rx) = mpsc::channel::<()>();
+        drop(tx);
+        assert!(wait_for_drains(&rx, 2, Duration::from_secs(5)));
     }
 }
