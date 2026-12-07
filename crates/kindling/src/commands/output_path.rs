@@ -3,9 +3,16 @@
 //! `export` and `browse` write to a caller-chosen path after reading the
 //! database. A destination that resolves to the database itself would
 //! truncate the SQLite file, so every write is checked first.
+//!
+//! File identity comes from the `same-file` crate on every platform: device
+//! and inode on Unix, volume serial number and file index on Windows. Before
+//! #431 the Windows build compared paths only, so a hard link to the database
+//! under another name passed the check and was truncated.
 
 use std::fs::OpenOptions;
 use std::path::Path;
+
+use same_file::Handle;
 
 use crate::{CliError, CliResult};
 
@@ -15,13 +22,17 @@ use crate::{CliError, CliResult};
 /// An output path that does not exist yet is always allowed.
 pub(crate) fn ensure_not_database(output: &Path, db: &Path) -> CliResult {
     if same_file(output, db) {
-        return Err(CliError::Invalid(format!(
-            "refusing to write to {}: it is the source database ({})",
-            output.display(),
-            db.display()
-        )));
+        return Err(refusal(output, db));
     }
     Ok(())
+}
+
+fn refusal(output: &Path, db: &Path) -> CliError {
+    CliError::Invalid(format!(
+        "refusing to write to {}: it is the source database ({})",
+        output.display(),
+        db.display()
+    ))
 }
 
 /// Whether `a` and `b` resolve to the same file.
@@ -37,74 +48,66 @@ fn same_file(a: &Path, b: &Path) -> bool {
         }
     }
 
-    // `metadata` follows symlinks, so a symlink to the database and a hard
-    // link to it both report the database's inode. Windows has no stable
-    // inode API here; the canonical check above covers symlinks and junctions.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (a.metadata(), b.metadata()) {
-            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
-                return true;
-            }
-        }
-    }
-
-    false
+    // File identity follows symlinks, so a symlink to the database and a
+    // hard link to it both report the database's identity. A path that
+    // cannot be opened (for example one that does not exist yet) is not the
+    // database; `open_output_verified` checks again once it is open.
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// Open `output` for writing, refusing to write through to the database.
 ///
-/// The file is opened first, without truncation, and the opened descriptor's
+/// The file is opened first, without truncation, and the opened handle's
 /// identity is compared with `db`. A symlink or hard link created after the
 /// pre-check is therefore still rejected before any truncation, closing the
 /// check-then-act race. The returned file is positioned at the start and
 /// truncated only after the check.
+///
+/// When the output is a regular file whose identity cannot be read, the write
+/// is refused: truncating a file that might be the database is never the safe
+/// default. Special files (`/dev/null`, `NUL`, FIFOs) are never truncated, so
+/// they are still allowed when their identity is unavailable.
 pub(crate) fn open_output_verified(output: &Path, db: &Path) -> Result<std::fs::File, CliError> {
     // Deliberately no `truncate` here: the identity check must run before the
     // file is truncated, so an alias to the database is rejected first.
     #[allow(clippy::suspicious_open_options)]
     let file = OpenOptions::new().write(true).create(true).open(output)?;
-    if same_file_handle(&file, db) {
-        return Err(CliError::Invalid(format!(
-            "refusing to write to {}: it is the source database ({})",
-            output.display(),
-            db.display()
-        )));
+    let is_regular = file.metadata()?.is_file();
+    match same_file_handle(&file, db) {
+        Some(false) => {}
+        Some(true) => return Err(refusal(output, db)),
+        None if is_regular => {
+            return Err(CliError::Invalid(format!(
+                "refusing to write to {}: cannot confirm it is not the source database ({})",
+                output.display(),
+                db.display()
+            )))
+        }
+        None => {}
     }
     // Truncate only regular files: `set_len` fails on `/dev/null`, FIFOs, and
     // other special files that `std::fs::write` accepts. A newly opened
     // non-append file is already positioned at offset 0.
-    if file.metadata()?.is_file() {
+    if is_regular {
         file.set_len(0)?;
     }
     Ok(file)
 }
 
-/// Whether the open file and `db` are the same file.
+/// Whether the open file and `db` are the same file, or `None` when either
+/// identity cannot be read.
 ///
-/// On Unix this compares `dev`/`ino` of the open descriptor and the database,
-/// which catches both symlink and hard-link aliases. Windows has no stable
-/// inode API here; the canonical-path pre-check covers symlinks and junctions.
-fn same_file_handle(file: &std::fs::File, db: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (file.metadata(), db.metadata()) {
-            (Ok(fm), Ok(dm)) => fm.dev() == dm.dev() && fm.ino() == dm.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (file, db);
-        false
-    }
+/// The comparison uses the open handle, not the output path, so it describes
+/// the file that would be truncated even if the path has been swapped since.
+fn same_file_handle(file: &std::fs::File, db: &Path) -> Option<bool> {
+    let opened = Handle::from_file(file.try_clone().ok()?).ok()?;
+    let database = Handle::from_path(db).ok()?;
+    Some(opened == database)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_not_database, open_output_verified, same_file};
+    use super::{ensure_not_database, open_output_verified, same_file, same_file_handle};
 
     #[test]
     fn identical_paths_are_the_same_file() {
@@ -123,7 +126,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_and_hard_link_alias_are_detected() {
+    fn symlink_alias_is_detected() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("kindling.db");
         std::fs::write(&db, b"db").unwrap();
@@ -132,6 +135,14 @@ mod tests {
         std::os::unix::fs::symlink(&db, &link).unwrap();
         assert!(same_file(&link, &db));
         assert!(ensure_not_database(&link, &db).is_err());
+    }
+
+    // Runs on every platform, Windows included (#431).
+    #[test]
+    fn hard_link_alias_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kindling.db");
+        std::fs::write(&db, b"db").unwrap();
 
         let hard = dir.path().join("hard.json");
         std::fs::hard_link(&db, &hard).unwrap();
@@ -139,7 +150,6 @@ mod tests {
         assert!(ensure_not_database(&hard, &db).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_output_is_allowed() {
         let dir = tempfile::tempdir().unwrap();
@@ -151,7 +161,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_output_verified_rejects_symlink_and_hard_link() {
+    fn open_output_verified_rejects_a_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("kindling.db");
         std::fs::write(&db, b"db").unwrap();
@@ -160,11 +170,40 @@ mod tests {
         std::os::unix::fs::symlink(&db, &link).unwrap();
         assert!(open_output_verified(&link, &db).is_err());
         assert_eq!(std::fs::read(&db).unwrap(), b"db");
+    }
+
+    // Runs on every platform, Windows included (#431). This is the
+    // check-then-act path: the pre-check is skipped, as when the alias is
+    // created after `ensure_not_database` ran.
+    #[test]
+    fn open_output_verified_rejects_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kindling.db");
+        std::fs::write(&db, b"db").unwrap();
 
         let hard = dir.path().join("hard.json");
         std::fs::hard_link(&db, &hard).unwrap();
         assert!(open_output_verified(&hard, &db).is_err());
         assert_eq!(std::fs::read(&db).unwrap(), b"db");
+    }
+
+    #[test]
+    fn same_file_handle_compares_the_opened_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kindling.db");
+        std::fs::write(&db, b"db").unwrap();
+        let hard = dir.path().join("hard.json");
+        std::fs::hard_link(&db, &hard).unwrap();
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, b"x").unwrap();
+
+        let opened = std::fs::OpenOptions::new().write(true).open(&hard).unwrap();
+        assert_eq!(same_file_handle(&opened, &db), Some(true));
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&other)
+            .unwrap();
+        assert_eq!(same_file_handle(&opened, &db), Some(false));
     }
 
     #[test]
@@ -182,6 +221,23 @@ mod tests {
 
         assert_eq!(std::fs::read(&out).unwrap(), b"{}");
         assert_eq!(std::fs::read(&db).unwrap(), b"db");
+    }
+
+    #[test]
+    fn open_output_verified_truncates_an_existing_file() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("kindling.db");
+        std::fs::write(&db, b"db").unwrap();
+        let out = dir.path().join("out.json");
+        std::fs::write(&out, b"previous longer content").unwrap();
+
+        let mut file = open_output_verified(&out, &db).unwrap();
+        file.write_all(b"{}").unwrap();
+        drop(file);
+
+        assert_eq!(std::fs::read(&out).unwrap(), b"{}");
     }
 
     #[cfg(unix)]

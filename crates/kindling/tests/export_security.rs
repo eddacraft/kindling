@@ -29,7 +29,8 @@ fn export_refuses_a_symlink_to_the_source_database() {
     assert!(stderr(&out).contains("source database"), "{}", stderr(&out));
 }
 
-#[cfg(unix)]
+// Runs on every platform: on Windows, opened-file identity (volume serial and
+// file index) is what tells a hard link from a distinct file (#431).
 #[test]
 fn export_refuses_a_hard_link_to_the_source_database() {
     let env = CliEnv::new();
@@ -81,7 +82,8 @@ fn browse_refuses_a_symlink_to_the_source_database() {
     assert!(stderr(&out).contains("source database"), "{}", stderr(&out));
 }
 
-#[cfg(unix)]
+// Runs on every platform: on Windows, opened-file identity (volume serial and
+// file index) is what tells a hard link from a distinct file (#431).
 #[test]
 fn browse_refuses_a_hard_link_to_the_source_database() {
     let env = CliEnv::new();

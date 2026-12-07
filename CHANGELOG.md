@@ -71,6 +71,8 @@ ended with v0.4.0.
 
 - Resolved Dependabot alerts in development tooling (`minimatch`, `@azure/msal-node`). None of these ship in kindling, its crates or the VSIX.
 
+- **On Windows, `kindling export` and `kindling browse --output` refuse a hard link to the source database (#431).** On Windows these commands compared paths only, so a hard link to the database under another name passed the check, and writing the output truncated the database. They now compare file identity (volume serial number and file index), as they already compared device and inode on Unix, both before opening the output and again on the opened file. A regular output file whose identity can't be read is now refused rather than truncated.
+
 ### Fixed
 
 - **`kindling wrap` ends with its command when the output reader goes away (#399).** Before, if whatever read `wrap`'s output stopped reading (as in `kindling wrap -- yes | head -n 1`), `wrap` ignored the failed write and kept reading from the command, so a command that writes without end ran forever. `wrap` now stops relaying that stream and closes the command's pipe, so the command ends as it would in a plain pipeline: usually killed by `SIGPIPE`, which `wrap` reports as exit code 141. The run is still recorded, with the output captured up to that point.
