@@ -206,7 +206,7 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
                     SpooledClient::with_config(client, capture_spool::hook_spool_config(path));
                 let sink = CaptureSink::Spooled {
                     spooled: &spooled,
-                    started,
+                    deadline: started + CAPTURE_DEADLINE,
                 };
                 capture(hook_type, &input, sink).await
             }
@@ -245,24 +245,27 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 /// capsule left open stays open for recovery (#358).
 const HOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Per-request timeout for the capture hooks, whose budget is 5 s.
-///
-/// A capture hook makes the session-capsule lookup (capped as a whole at
-/// [`CAPSULE_LOOKUP_TIMEOUT`]), then, through the hook spool, may replay a
-/// backlog for up to [`capture_spool::SPOOL_DRAIN_BUDGET`] (plus the one
-/// request in flight when it runs out) before it sends its own event. Every
-/// request after the lookup is bounded by the 1 s connect budget plus this
-/// timeout, and the first one to time out ends the hook's network work: the
-/// event is spooled. So a stalled daemon costs about 0.5 s + 2 s, a backlog
-/// replay at most 0.5 s + 1.5 s + 2 s = 4 s, and a daemon that restarts and
-/// then stalls mid-replay 5 s. The hook does not rely on Claude Code killing
-/// it.
+/// Per-request timeout for the capture hooks' calls to the daemon. Each
+/// request is also cut off at the hook's [`CAPTURE_DEADLINE`], whichever
+/// comes first.
 const CAPTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Wall-clock limit for a capture hook's direct append after the hook spool
-/// failed (see [`spooled_append`]): the fallback is skipped, or abandoned,
-/// past this point in the hook, so it never pushes the hook past 5 s.
-const CAPTURE_FALLBACK_DEADLINE: Duration = Duration::from_millis(4_500);
+/// The one deadline of a capture hook, measured from the hook's start
+/// (before it reads stdin). Claude Code kills a capture hook after 5 s; this
+/// leaves 500 ms for process start-up and exit, and for the file I/O the
+/// deadline does not bound.
+///
+/// Everything the hook does is bounded by it: the session-capsule lookup
+/// (also capped at [`CAPSULE_LOOKUP_TIMEOUT`]), the spooled append
+/// ([`SpooledClient::append_observation_with_deadline`]: network work stops
+/// 300 ms before the deadline, every lock wait is capped at the time left,
+/// and the event is then spooled), and the direct append after a spool
+/// failure. The exception is file I/O that no check interrupts: a drain
+/// reads the whole spool before replaying and re-reads and rewrites it
+/// after, and retention maintenance reads it. That grows with the spool and
+/// the host's load: with a large backlog (several MB) on a heavily loaded
+/// host it can push the hook past 5 s.
+const CAPTURE_DEADLINE: Duration = Duration::from_millis(4_500);
 
 /// Cap on a capture hook's session-capsule lookup, connect included. A local
 /// lookup takes milliseconds; past this the observation is appended
@@ -434,8 +437,8 @@ enum CaptureSink<'a> {
     /// daemon can't take is spooled and replayed by a later hook (#346).
     Spooled {
         spooled: &'a SpooledClient,
-        /// When the hook started, for [`CAPTURE_FALLBACK_DEADLINE`].
-        started: Instant,
+        /// The hook's [`CAPTURE_DEADLINE`].
+        deadline: Instant,
     },
 }
 
@@ -477,15 +480,21 @@ async fn capture(
         return Ok(None);
     };
     observation.ts.get_or_insert_with(now_ms);
-    let lookup = open_capsule_id(hook_type, input, client).await;
+    let lookup_limit = match &sink {
+        CaptureSink::Direct(_) => CAPSULE_LOOKUP_TIMEOUT,
+        CaptureSink::Spooled { deadline, .. } => {
+            CAPSULE_LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
+        }
+    };
+    let lookup = open_capsule_id(hook_type, input, client, lookup_limit).await;
     match sink {
         CaptureSink::Direct(client) => {
             client
                 .append_observation(observation, lookup.capsule_id, Some(true))
                 .await?;
         }
-        CaptureSink::Spooled { spooled, started } => {
-            spooled_append(hook_type, spooled, observation, lookup, started).await?;
+        CaptureSink::Spooled { spooled, deadline } => {
+            spooled_append(hook_type, spooled, observation, lookup, deadline).await?;
         }
     }
     Ok(None)
@@ -495,22 +504,23 @@ async fn capture(
 ///
 /// - Delivered: silent.
 /// - Spooled (the daemon is unreachable, stalled, or overloaded while a
-///   backlog drains): logs `[kindling] <Label> spooled: ...` with the pending
-///   count.
+///   backlog drains): logs `[kindling] <Label> spooled: ...`.
 /// - Rejected by the daemon: the error is returned, as with a direct append.
 /// - The spool itself failed (an I/O error): the event is sent directly
 ///   instead, so a broken spool never makes a hook worse than a plain
 ///   append. The direct attempt is skipped or cut off at
-///   [`CAPTURE_FALLBACK_DEADLINE`].
+///   `deadline`.
 ///
 /// When the capsule lookup already found the daemon unreachable, the event is
 /// spooled without a second attempt to reach (and start) the daemon.
+///
+/// Every step returns by `deadline` (see [`CAPTURE_DEADLINE`]).
 async fn spooled_append(
     hook_type: HookType,
     spooled: &SpooledClient,
     mut observation: ObservationInput,
     lookup: CapsuleLookup,
-    started: Instant,
+    deadline: Instant,
 ) -> Result<(), HookError> {
     let label = hook_type.log_label();
     // The id is fixed before the first attempt, so the spooled entry, its
@@ -523,24 +533,34 @@ async fn spooled_append(
     let result = match &lookup.outage {
         Some(cause) => {
             spooled
-                .spool_after_failure(observation.clone(), capsule_id.clone(), Some(true), cause)
+                .spool_after_failure_with_deadline(
+                    observation.clone(),
+                    capsule_id.clone(),
+                    Some(true),
+                    cause,
+                    deadline,
+                )
                 .await
         }
         None => {
             spooled
-                .append_observation(observation.clone(), capsule_id.clone(), Some(true))
+                .append_observation_with_deadline(
+                    observation.clone(),
+                    capsule_id.clone(),
+                    Some(true),
+                    deadline,
+                )
                 .await
         }
     };
     let err = match result {
         Ok(AppendOutcome::Delivered(_)) => return Ok(()),
         Ok(AppendOutcome::Spooled) => {
-            let pending = spooled
-                .pending_count()
-                .map_or_else(|_| "unknown".to_string(), |n| n.to_string());
+            // No pending count here: with the process lock, counting re-reads
+            // the whole spool, file I/O the hook's deadline doesn't bound.
             eprintln!(
-                "[kindling] {label} spooled: daemon unreachable ({pending} pending); \
-                 the next capture hook that reaches it replays the spool"
+                "[kindling] {label} spooled: daemon unreachable; the next capture hook \
+                 that reaches it replays the spool (`kindling spool status` shows the backlog)"
             );
             return Ok(());
         }
@@ -549,10 +569,10 @@ async fn spooled_append(
     };
 
     eprintln!("[kindling] {label} warning: the hook spool failed ({err}); sending directly");
-    let remaining = CAPTURE_FALLBACK_DEADLINE.saturating_sub(started.elapsed());
+    let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(HookError::Client(ClientError::Unavailable(format!(
-            "observation lost: the hook spool failed and the hook's {CAPTURE_FALLBACK_DEADLINE:?} \
+            "observation lost: the hook spool failed and the hook's {CAPTURE_DEADLINE:?} \
              budget is spent"
         ))));
     }
@@ -605,9 +625,15 @@ struct CapsuleLookup {
 /// cost the observation itself. A lookup that could not reach the daemon is
 /// reported as an outage, so the spooled path skips its own attempt.
 ///
-/// The lookup is capped at [`CAPSULE_LOOKUP_TIMEOUT`], so it and the append
-/// together stay inside Claude Code's capture-hook timeout.
-async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client) -> CapsuleLookup {
+/// The lookup is capped at `limit` ([`CAPSULE_LOOKUP_TIMEOUT`], or less when
+/// the hook's deadline is closer), so it and the append together stay inside
+/// Claude Code's capture-hook timeout.
+async fn open_capsule_id(
+    hook_type: HookType,
+    input: &HookInput,
+    client: &Client,
+    limit: Duration,
+) -> CapsuleLookup {
     let mut lookup = CapsuleLookup {
         capsule_id: None,
         outage: None,
@@ -615,23 +641,20 @@ async fn open_capsule_id(hook_type: HookType, input: &HookInput, client: &Client
     let Some(session_id) = input.session_key() else {
         return lookup;
     };
-    let error =
-        match tokio::time::timeout(CAPSULE_LOOKUP_TIMEOUT, client.get_open_capsule(session_id))
-            .await
-        {
-            Ok(Ok(capsule)) => {
-                lookup.capsule_id = capsule.map(|c| c.id);
-                return lookup;
+    let error = match tokio::time::timeout(limit, client.get_open_capsule(session_id)).await {
+        Ok(Ok(capsule)) => {
+            lookup.capsule_id = capsule.map(|c| c.id);
+            return lookup;
+        }
+        Ok(Err(e)) => {
+            let message = e.to_string();
+            if matches!(e, ClientError::Unavailable(_) | ClientError::Http(_)) {
+                lookup.outage = Some(e);
             }
-            Ok(Err(e)) => {
-                let message = e.to_string();
-                if matches!(e, ClientError::Unavailable(_) | ClientError::Http(_)) {
-                    lookup.outage = Some(e);
-                }
-                message
-            }
-            Err(_) => format!("timed out after {CAPSULE_LOOKUP_TIMEOUT:?}"),
-        };
+            message
+        }
+        Err(_) => format!("timed out after {limit:?}"),
+    };
     eprintln!(
         "[kindling] {} warning: looking up the session capsule: {error}",
         hook_type.log_label()
@@ -766,7 +789,12 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let lookup = runtime.block_on(open_capsule_id(HookType::PostToolUse, &input, &client));
+        let lookup = runtime.block_on(open_capsule_id(
+            HookType::PostToolUse,
+            &input,
+            &client,
+            CAPSULE_LOOKUP_TIMEOUT,
+        ));
         assert_eq!(lookup.capsule_id, None);
         // The failure is an outage, so the spooled path spools at once.
         assert!(
@@ -796,17 +824,27 @@ mod tests {
         }
     }
 
-    /// The capture budget: lookup, drain budget and one request (connect
-    /// included) fit in Claude Code's 5 s capture-hook timeout.
+    /// The capture deadline keeps a margin under Claude Code's 5 s
+    /// capture-hook timeout, and inside it a full lookup and drain still
+    /// leave the event's own request its whole timeout. (The bound itself
+    /// is tested where it is enforced: kindling-client's deadline tests and
+    /// the e2e stalled-health hook test.)
     #[test]
-    fn capture_budget_fits_claude_codes_timeout() {
-        let connect = ClientConfig::defaults().unwrap().connect_timeout;
-        let worst = CAPSULE_LOOKUP_TIMEOUT
-            + capture_spool::SPOOL_DRAIN_BUDGET
-            + connect
-            + CAPTURE_REQUEST_TIMEOUT;
-        assert!(worst <= Duration::from_secs(5), "{worst:?}");
-        assert!(CAPTURE_FALLBACK_DEADLINE < Duration::from_secs(5));
+    fn capture_deadline_leaves_a_margin_and_a_request_window() {
+        let claude_code_kills_at = Duration::from_secs(5);
+        let margin = claude_code_kills_at - CAPTURE_DEADLINE;
+        assert!(margin >= Duration::from_millis(500), "{margin:?}");
+
+        // kindling-client keeps 300 ms before the deadline for spooling.
+        let spool_reserve = Duration::from_millis(300);
+        let own_request_window = CAPTURE_DEADLINE
+            - CAPSULE_LOOKUP_TIMEOUT
+            - capture_spool::SPOOL_DRAIN_BUDGET
+            - spool_reserve;
+        assert!(
+            own_request_window >= CAPTURE_REQUEST_TIMEOUT,
+            "{own_request_window:?}"
+        );
     }
 
     #[test]

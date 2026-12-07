@@ -476,6 +476,8 @@ mod mock {
         pub reject: HashMap<String, u16>,
         /// Hold the first observation post until `release` is sent.
         pub gate_first: bool,
+        /// Never answer `GET /v1/health` (hold the connection for a minute).
+        pub stall_health: bool,
     }
 
     pub struct MockDaemon {
@@ -544,6 +546,10 @@ mod mock {
         let request = read_http_request(&mut stream);
         let first_line = request.lines().next().unwrap_or("");
         if first_line.starts_with("GET /v1/health") {
+            if behaviour.stall_health {
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
             let body = format!(
                 r#"{{"version":"test","schemaVersion":{},"supportedKinds":[],"storagePath":"/tmp","kindRegistry":[],"projects":[]}}"#,
                 support::schema_version_u32()
@@ -1049,4 +1055,124 @@ async fn spool_after_failure_makes_no_request() {
             .is_some_and(|e| e.contains("lookup found no daemon")),
         "{status:?}"
     );
+}
+
+// --- deadline-bound appends (#346 review F1) ---------------------------------
+
+/// How late a deadline-bound append may return: the file I/O after its last
+/// check, plus scheduling noise on a loaded CI host.
+#[cfg(unix)]
+const DEADLINE_SLACK: Duration = Duration::from_millis(250);
+
+/// Run a deadline-bound append, failing (not hanging) if it ignores the
+/// deadline. Returns the outcome and how long the call took.
+#[cfg(unix)]
+async fn append_by(
+    client: &SpooledClient,
+    id: &str,
+    within: Duration,
+) -> (
+    Result<AppendOutcome, kindling_client::spool::SpoolError>,
+    Duration,
+) {
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.append_observation_with_deadline(message_input(id), None, None, started + within),
+    )
+    .await
+    .expect("the append returned within 10 s");
+    (outcome, started.elapsed())
+}
+
+/// A daemon that never answers `/health` while a backlog waits: the append
+/// gives up on the probe in time to spool the event before its deadline,
+/// even though the client's own request timeout is 30 s.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_bounds_an_append_when_health_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("stalled", 2);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        stall_health: true,
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(
+        mock_client(&daemon.socket),
+        locked_config(&spool).with_drain_budget(Duration::from_millis(1_500)),
+    );
+
+    let within = Duration::from_secs(1);
+    let (outcome, elapsed) = append_by(&client, "after-stall", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    let mut expected = old.clone();
+    expected.push("after-stall".to_string());
+    assert_eq!(file_ids(&spool), expected);
+    assert!(daemon.received().is_empty());
+}
+
+/// Replays that never get an answer, with no drain budget configured: the
+/// deadline stops the drain, and the event is spooled behind the backlog.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_bounds_a_stalled_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("slow", 3);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        delay: Duration::from_secs(20),
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let within = Duration::from_secs(1);
+    let (outcome, elapsed) = append_by(&client, "behind-slow", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    let mut expected = old.clone();
+    expected.push("behind-slow".to_string());
+    assert_eq!(file_ids(&spool), expected, "nothing unconfirmed is removed");
+}
+
+/// Every lock wait is capped at the time left: with `<spool>.lock` held by
+/// another process and the daemon down, the append returns by its deadline
+/// (the event is counted lost) instead of waiting 100 ms + 500 ms.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_caps_the_lock_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    write_spool(&spool, &backlog("held", 1));
+    let _held = hold_lock(&with_suffix(&spool, ".lock"));
+    let client = SpooledClient::with_config(down_client(&spool), locked_config(&spool));
+
+    let within = Duration::from_millis(200);
+    let (outcome, elapsed) = append_by(&client, "lock-held", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(file_ids(&spool), ["held-0"]);
+}
+
+/// Too little time for a request: the event is spooled with no request,
+/// with or without a backlog.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_inside_the_reserve_spools_without_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let daemon = MockDaemon::start(Behaviour::default());
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let within = Duration::from_millis(100);
+    let (outcome, elapsed) = append_by(&client, "no-time", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    let (outcome, _) = append_by(&client, "no-time-2", within).await;
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    assert!(daemon.received().is_empty(), "no request was sent");
+    assert_eq!(file_ids(&spool), ["no-time", "no-time-2"]);
 }

@@ -982,12 +982,35 @@ at each release; older distribution approaches may now be superseded.
     project, `~/.kindling/projects/<project_id>/hook-spool.ndjson`. Other
     hooks still use a plain client. The public `hook::dispatch` signature is
     unchanged and still appends directly.
-  - Time budget: Claude Code kills a hook after 5 s. Capture hooks now use a
-    2 s request timeout (`CAPTURE_REQUEST_TIMEOUT`; other hooks keep 3 s), so
-    capsule lookup (0.5 s) + drain budget (1.5 s) + connect (1 s) + one
-    request (2 s) is at most 5 s, and 4 s once the daemon is up. A unit test
-    pins the sum. The council asked for a drain budget of about 2 s; 1.5 s is
-    what fits.
+  - Time budget: Claude Code kills a hook after 5 s. A first version summed
+    lookup (0.5 s) + drain budget (1.5 s) + connect (1 s) + one request
+    (2 s) to exactly 5 s, which review (F1) showed left out the health probe
+    before a drain, the commit after it, and the spool, retention and sidecar
+    lock waits (500 + 500 + 100 ms each). The fix is one deadline:
+    `CAPTURE_DEADLINE`, 4.5 s from hook start (before stdin is read), passed
+    to the new additive `SpooledClient::append_observation_with_deadline` and
+    `spool_after_failure_with_deadline`. The existing methods are unchanged.
+    With a deadline, every request (the health probe, each replay, the own
+    event) is cut off at the smaller of the client's request timeout (2 s for
+    capture hooks, `CAPTURE_REQUEST_TIMEOUT`; other hooks keep 3 s) and the
+    deadline less a 300 ms spool reserve; a cut-off request is treated as a
+    connectivity failure, so the event is spooled. The drain budget is
+    shortened to the same point. With less than 50 ms of network time left,
+    nothing is sent and the event is spooled. Every `<spool>.lock` wait
+    (append, retention, commit, sidecar) is capped at the time left, and
+    retention maintenance is skipped with less than 1 s left. The capsule
+    lookup is capped at min(0.5 s, time left), and the direct fallback after a
+    spool failure at the time left. Worst case: the hook returns 4.5 s after
+    it starts, plus process start-up and exit, plus the file I/O the deadline
+    does not bound: a drain parses the whole spool before replaying and
+    re-reads and rewrites it after its commit lock wait, and retention
+    maintenance (started only with 1 s or more left) parses it too. That
+    grows with the spool and the host's load, and with a full 8 MB backlog on
+    a heavily loaded host it can exceed the 500 ms margin (see Perf). The
+    hook no longer re-reads the spool to print a pending count after
+    spooling. In-process mutex waits are uncontended in a hook. The
+    council asked for a drain budget of about 2 s; 1.5 s leaves the own event
+    a full 2 s request inside the deadline (4.5 - 0.5 - 1.5 - 0.3 = 2.2 s).
   - Amendment 8: the hook stamps `ts` at capture (`capture()` in
     `hook/mod.rs`), so a late replay keeps the event's time. `mapping.rs` is
     unchanged. The hook also assigns a random v4 id to an event without a
@@ -1030,17 +1053,35 @@ at each release; older distribution approaches may now be superseded.
     `subagent_stop_wrong_typed_agent_field_still_captures` now warms the
     project before the hook runs, so the first capsule lookup does not race
     project creation.
+  - Deadline tests (review F1): four in `spool_process_lock.rs`, with a 30 s
+    client request timeout so only the deadline can bound the call: a daemon
+    that never answers `/health` with a backlog, replays that never get an
+    answer with no drain budget, a held `<spool>.lock` with the daemon down,
+    and a deadline inside the reserve (no request at all). Each returns
+    within its deadline plus 250 ms. All four failed with a stub that ignored
+    the deadline: two ran past 10 s, one took 610 ms against a 200 ms
+    deadline, and one delivered instead of spooling. An e2e test runs the
+    hook with a backlog against a proxy that never answers `/health`: it
+    returns in under 4.9 s with the event spooled behind the backlog. It
+    passed before the fix too, because the 2 s request timeout already
+    bounded that one probe; the unbounded sums need a slow connect or several
+    stalls, which the client tests cover. The zero-margin sum test is
+    replaced by one that checks the 500 ms margin and the own request's 2 s
+    window.
   - Perf (release build, shared host, `kindling hook post-tool-use`): healthy
     path over 200 runs p50 6.3 ms / p95 12.8 ms before, 6.6 ms / 14.8 ms
     after. Outage with an empty spool: p50 12.1 ms before (event lost),
     7.3 ms after (event spooled). Outage with an 8 MB spool (20,620
-    entries): p50 162 ms, p95 305 ms. The first two hooks after recovery
-    with that backlog took 2.3 s and 3.1 s: the drain stops at its budget,
-    but rewriting the large spool after it is not bounded by the budget.
+    entries): p50 162 ms, p95 305 ms, and about 72 ms once the hook stopped
+    re-reading the spool for its pending count. Hooks after recovery with
+    that backlog, on a 4-core host at load average 6 to 9: 2.2 to 3.9 s, and
+    once 5.5 s (load 9, while the healthy path's own max was 8.8 s). The
+    drain and requests end by the deadline; the rest is parsing and
+    rewriting the 8 MB file (review F2, not fixed here).
   - Later: capsule resolution by session id at replay, fsync, a
     cross-process outage fast path, SessionStart drain and surfaced counts,
     NFS segment mode, an MSRV CI job, masking for the kindling-runtime
-    spool, and bounding the spool rewrite after a drain.
+    spool, and bounding the spool rewrite after a drain (review F2).
 - **`kindling wrap` bounds pipe draining after the child exits (#385).**
   `spawn_and_capture` in `crates/kindling/src/commands/wrap.rs` waited for
   the child and then joined both drain threads, which only return at EOF. A

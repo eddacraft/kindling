@@ -1177,6 +1177,9 @@ enum LookupFault {
     Error,
     /// Hold the connection and never answer.
     Stall,
+    /// Answer the lookup normally, but hold `GET /v1/health` open and never
+    /// answer it.
+    StallHealth,
 }
 
 /// A proxy socket in front of the daemon that breaks `GET /v1/capsules/open`
@@ -1200,7 +1203,13 @@ async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: Lookup
                         Ok(n) => head.extend_from_slice(&buf[..n]),
                     }
                 }
-                if head.starts_with(b"GET /v1/capsules/open") {
+                if matches!(fault, LookupFault::StallHealth) && head.starts_with(b"GET /v1/health")
+                {
+                    std::future::pending::<()>().await;
+                }
+                if !matches!(fault, LookupFault::StallHealth)
+                    && head.starts_with(b"GET /v1/capsules/open")
+                {
                     if let LookupFault::Stall = fault {
                         // Hold the connection open without ever answering.
                         std::future::pending::<()>().await;
@@ -2787,6 +2796,63 @@ async fn corrupt_spool_does_not_stop_capture_with_a_healthy_daemon() {
     assert!(
         contents.contains(&"past a broken spool".to_string()),
         "{contents:?}"
+    );
+
+    daemon.join().await;
+}
+
+/// #346 review F1: a backlog waits and the daemon never answers `/health`.
+/// The capture hook still returns by its deadline (4.5 s after it starts,
+/// plus process start-up and exit), and its event is in the spool behind
+/// the backlog.
+#[cfg(unix)]
+#[tokio::test]
+async fn capture_hook_meets_its_deadline_when_health_stalls_with_a_backlog() {
+    let daemon = Daemon::start().await;
+    daemon.warm_project().await;
+    let home = tempfile::tempdir().unwrap();
+    let earlier = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "queued during an outage"
+    });
+    run_hook_during_outage(home.path(), "user-prompt-submit", &earlier.to_string()).await;
+    let spool = hook_spool(home.path());
+    assert_eq!(spool_entries(&spool).len(), 1, "a backlog waits");
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = start_capsule_lookup_proxy(
+        dir.path(),
+        daemon.socket_path.clone(),
+        LookupFault::StallHealth,
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let (ok, stderr) = run_hook_with_home(
+        home.path(),
+        &proxy,
+        "user-prompt-submit",
+        &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "health stalls" }).to_string(),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(ok, "{stderr}");
+    assert!(
+        elapsed < Duration::from_millis(4_900),
+        "the hook took {elapsed:?}: {stderr}"
+    );
+    assert!(stderr.contains("spooled"), "{stderr}");
+    let contents: Vec<String> = spool_entries(&spool)
+        .iter()
+        .map(|e| {
+            e["input"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        contents,
+        ["queued during an outage", "health stalls"],
+        "the event is spooled behind the backlog"
     );
 
     daemon.join().await;

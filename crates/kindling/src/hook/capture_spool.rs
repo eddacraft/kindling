@@ -32,11 +32,9 @@ use kindling_types::{Observation, ObservationInput};
 pub(crate) const HOOK_SPOOL_FILE: &str = "hook-spool.ndjson";
 
 /// Time a capture hook spends replaying a backlog before it sends (or
-/// spools) its own event. The drain checks it before each request, so it can
-/// overrun it by one request. With the 0.5 s capsule lookup and one capture
-/// request (at most the 1 s connect budget plus
-/// [`CAPTURE_REQUEST_TIMEOUT`](super::CAPTURE_REQUEST_TIMEOUT)), the worst
-/// case is 0.5 + 1.5 + 1 + 2 = 5 s, and 4 s when the daemon is already up.
+/// spools) its own event, so the event itself still has time for a request.
+/// The hook's [`CAPTURE_DEADLINE`](super::CAPTURE_DEADLINE) shortens it
+/// further when less time is left, and cuts off the request in flight.
 pub(crate) const SPOOL_DRAIN_BUDGET: Duration = Duration::from_millis(1_500);
 
 /// Retention: the oldest entries are dropped past 8 MiB.

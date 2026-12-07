@@ -171,9 +171,12 @@ byte-compatible with them:
   are tested from both the Rust and the plugin side; `project_routing.rs` pins
   the git and `KINDLING_REPO_ROOT` hashes.
 - Capture hooks append through the hook spool (`hook/capture_spool.rs`, #346).
-  Keep the capture budget inside Claude Code's 5 s hook timeout: the capsule
-  lookup cap, `SPOOL_DRAIN_BUDGET`, the connect budget and
-  `CAPTURE_REQUEST_TIMEOUT` add up to at most 5 s, and a unit test checks it.
+  Keep the capture hook inside Claude Code's 5 s hook timeout: everything it
+  does is bounded by one deadline, `CAPTURE_DEADLINE` (4.5 s from hook start),
+  passed to `SpooledClient::append_observation_with_deadline`. Don't add a
+  wait or request that ignores it. The deadline tests are in
+  `crates/kindling-client/tests/spool_process_lock.rs` and in `e2e.rs`
+  (`capture_hook_meets_its_deadline_when_health_stalls_with_a_backlog`).
   The spool masks entries with the service's `sanitize_observation_with_evidence`;
   its tests check that a second (daemon) pass never reveals anything the first
   hid. The outage, replay and healthy-path tests are in `e2e.rs` under

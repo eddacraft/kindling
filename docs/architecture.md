@@ -303,7 +303,14 @@ this rule (whose `repoId` is the raw working directory) are recalled too.
 `post-tool-use-failure`, `user-prompt-submit`, `subagent-stop`) append through
 a `SpooledClient` on `<kindling home>/projects/<project id>/hook-spool.ndjson`
 with the cross-process lock, a 1.5 s drain budget, a 2 s request timeout and
-an 8 MiB / 7-day retention cap. When the daemon is unreachable, stalls, or is
+an 8 MiB / 7-day retention cap. The hook has one deadline, 4.5 s after it
+starts, half a second inside Claude Code's 5 s limit: the capsule lookup, the
+spooled append (`SpooledClient::append_observation_with_deadline`, which stops
+network work 300 ms before it and caps every lock wait at the time left) and
+any direct fallback all end by it. Only file I/O can run past it: a drain
+parses the whole spool before replaying and rewrites it after, which grows
+with the spool and the host's load. When the daemon is
+unreachable, stalls, or is
 overloaded while a backlog drains, the event is masked with the service's own
 `sanitize_observation_with_evidence` and spooled, and the hook still exits 0.
 The next capture hook that reaches the daemon replays the backlog in order
