@@ -424,7 +424,7 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium. Option 2 adds a response header to the wire
   (CONTRIBUTING "Discuss first"); the maintainer approved it in the #451 review.
-- **Status:** Ready
+- **Status:** Merged — [#472](https://github.com/eddacraft/kindling/pull/472) (`0bd732a`)
 
 ### KINTEG-015e: Release prep and 0.5.0 publication
 
@@ -459,8 +459,8 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   - `DRY_RUN=1 scripts/publish.sh`
   - `python3 scripts/check-release-docs.py`
   - Then `scripts/publish.sh`, followed by the post-publish scratch install.
-- **Dependencies:** KINTEG-015d; KINTEG-016 (in 0.5.0 scope, per the #451
-  review)
+- **Dependencies:** KINTEG-015d (merged); KINTEG-016 (merged, #472; in 0.5.0
+  scope, per the #451 review)
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
-- **Status:** Draft
+- **Status:** Ready

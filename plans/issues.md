@@ -59,28 +59,6 @@ revision 9. `schema/version.json` reports revision 9, with `minReader` and
 revision from `schema/version.json`, not a literal 7. The spec's examples can be
 corrected when 015d's docs sweep touches them.
 
-### ISS-007: No reconnect signal for the runtime re-check
-
-| Field      | Value                                 |
-| ---------- | ------------------------------------- |
-| Status     | Open                                  |
-| Severity   | Medium                                |
-| Discovered | KINTEG-015d investigation, 2026-12-07 |
-| Module     | 06-downstream-integration-surface     |
-
-**Context:** The spec requires `kindling-runtime` to re-check
-`generic-event@1` support "after any reconnect". The client connects once per
-request and exposes no reconnect or daemon-identity signal, so the requirement
-cannot be met as written.
-
-**Impact:** Without a signal, the runtime's `settings_applied` and cached limits
-can go stale after a daemon is replaced. Receipts stay correct. Tracked as
-[KINTEG-016](./modules/06-downstream-integration-surface.aps.md#kinteg-016-daemon-instance-signal-for-the-runtimes-re-check-after-reconnect),
-which follows KINTEG-015d's runtime facade. The maintainer chose the
-per-daemon instance header, without a `Capability` change, in the #451 review
-(2026-12-07); design council plan-56f99c9d worked out its implementation, now
-in the spec.
-
 ## Questions
 
 No new product decision is made by the cleanup. The GH-215 and deferred
@@ -149,3 +127,30 @@ The remaining release work is tracked under C12.
 **Reconciliation (2026-11-13):** v0.4.1 is now latest, with binaries and VSIX;
 homebrew-tap#1 is merged. Remaining acceptance belongs to C0/C2/C12, not this
 resolved no-release issue.
+
+### ISS-007: No reconnect signal for the runtime re-check
+
+| Field      | Value                                 |
+| ---------- | ------------------------------------- |
+| Status     | Resolved                              |
+| Severity   | Medium                                |
+| Discovered | KINTEG-015d investigation, 2026-12-07 |
+| Module     | 06-downstream-integration-surface     |
+
+**Context:** The spec requires `kindling-runtime` to re-check
+`generic-event@1` support "after any reconnect". The client connects once per
+request and exposes no reconnect or daemon-identity signal, so the requirement
+cannot be met as written.
+
+**Impact:** Without a signal, the runtime's `settings_applied` and cached limits
+can go stale after a daemon is replaced. Receipts stay correct.
+
+**Resolution (2026-12-07):**
+[KINTEG-016](./modules/06-downstream-integration-surface.aps.md#kinteg-016-daemon-instance-signal-for-the-runtimes-re-check-after-reconnect)
+merged in [#472](https://github.com/eddacraft/kindling/pull/472) (`0bd732a`).
+Every daemon response carries an `X-Kindling-Instance` header. The client keeps
+a generation that rises when a different or unknown daemon answers. The
+runtime's cached limits are valid only for the generation that carried them,
+so it re-checks support and `settings_applied` once after a replacement. This
+is the per-daemon header the maintainer chose in the #451 review, with no
+`Capability` change.
