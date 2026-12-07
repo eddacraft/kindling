@@ -38,7 +38,8 @@ at each release; older distribution approaches may now be superseded.
   temporary home under PATH. `--only-group keyed-durable --runs N` evaluates
   the gate. It takes the median across runs of each run's p95 for
   `ordinary-append-mixed` and `keyed-append-replay` and requires each to be
-  under 1 ms. The outcome is `pass`/`fail` on ext4 with durability measured,
+  under 1 ms; a run with no samples for either is refused rather than passed
+  on a p95 of 0. The outcome is `pass`/`fail` on ext4 with durability measured,
   `not-applicable` on another disk filesystem (APFS is reported only), and
   `not-measured` otherwise. `fail` and `not-measured` exit 2, so tmpfs cannot
   pass. The gate decision lives in the bench (maintainer decision,

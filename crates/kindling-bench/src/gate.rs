@@ -86,8 +86,9 @@ pub fn median(values: &[f64]) -> f64 {
 /// Evaluate the gate over `runs` of the `keyed-durable` group.
 ///
 /// # Errors
-/// When there are no runs, a run has no durability record or lacks a gated
-/// metric, or the runs were made on different filesystems.
+/// When there are no runs, a run has no durability record, lacks a gated
+/// metric or has no samples for one, or the runs were made on different
+/// filesystems.
 pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
     let first = runs.first().ok_or("the gate needs at least one run")?;
     let durability = first
@@ -115,11 +116,16 @@ pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
             .iter()
             .enumerate()
             .map(|(index, run)| {
-                run.metrics
+                let found = run
+                    .metrics
                     .iter()
                     .find(|m| m.name == metric)
-                    .map(|m| m.latency.p95_us)
-                    .ok_or_else(|| format!("run {} has no '{metric}' metric", index + 1))
+                    .ok_or_else(|| format!("run {} has no '{metric}' metric", index + 1))?;
+                // An empty metric reports a p95 of 0, which would pass.
+                if found.latency.samples == 0 {
+                    return Err(format!("run {} has no samples for '{metric}'", index + 1));
+                }
+                Ok(found.latency.p95_us)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let median_p95_us = median(&run_p95_us);

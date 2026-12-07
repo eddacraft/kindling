@@ -196,6 +196,19 @@ fn a_run_missing_a_gated_metric_or_record_is_refused() {
     assert!(evaluate(&[unrecorded]).is_err());
 }
 
+/// A gated metric with no samples has a p95 of 0, which would pass
+/// vacuously; the gate refuses it instead.
+#[test]
+fn a_gated_metric_without_samples_is_refused() {
+    let mut empty = run("ext4", 0.0, 1.0);
+    empty.metrics[0].operation_count = 0;
+    empty.metrics[0].latency.samples = 0;
+    let runs = [run("ext4", 1.0, 1.0), empty];
+    let err = evaluate(&runs).unwrap_err();
+    assert!(err.contains("run 2"), "{err}");
+    assert!(err.contains("ordinary-append-mixed"), "{err}");
+}
+
 #[test]
 fn outcomes_serialize_in_kebab_case() {
     assert_eq!(
