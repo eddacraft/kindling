@@ -3,7 +3,9 @@
  *
  * Wires workspace save events and kindling commands into
  * {@link WorkspaceCapture}, which routes each document to the workspace
- * folder that contains it.
+ * folder that contains it and from there to that folder's project root
+ * (git toplevel, `KINDLING_REPO_ROOT` or the canonical folder path, #344).
+ * Every `repoId` and client below is keyed by that root, never the raw folder.
  */
 
 import * as vscode from 'vscode';
@@ -30,7 +32,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     createKindling: (projectRoot) => new Kindling(projectRoot ? { projectRoot } : {}),
   });
 
-  const firstRoot = workspaceFolderPaths()[0];
+  const firstRoot = rootOf(workspaceFolderPaths()[0]);
   try {
     await capture.ensureSession(firstRoot);
     log(`Session started (${sessionId})`);
@@ -114,11 +116,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         return;
       }
 
-      const repoId = resolveWorkspaceRoot(editor.document.uri.fsPath, workspaceFolderPaths());
-      if (!repoId) {
+      const folder = resolveWorkspaceRoot(editor.document.uri.fsPath, workspaceFolderPaths());
+      if (!folder) {
         vscode.window.showInformationMessage('Kindling: file is outside the workspace.');
         return;
       }
+      const repoId = capture.rootFor(folder);
 
       try {
         const context = await capture.ensureSession(repoId);
@@ -152,7 +155,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
 
       try {
-        const health = await capture.kindlingFor(workspaceFolderPaths()[0]).health();
+        const health = await capture.kindlingFor(rootOf(workspaceFolderPaths()[0])).health();
         const active = capture.getActiveSessions();
 
         const lines = [
@@ -195,16 +198,22 @@ function workspaceFolderPaths(): string[] {
 }
 
 /**
- * Search scopes to the active document's workspace when it belongs to one,
- * otherwise the first folder (or unscoped when the window has no folder).
+ * Search scopes to the project root of the active document's workspace when
+ * it belongs to one, otherwise of the first folder (or unscoped when the
+ * window has no folder).
  */
 function repoIdForSearch(): string | undefined {
   const folders = workspaceFolderPaths();
   const active = vscode.window.activeTextEditor?.document;
   if (active?.uri.scheme === 'file') {
-    return resolveWorkspaceRoot(active.uri.fsPath, folders) ?? folders[0];
+    return rootOf(resolveWorkspaceRoot(active.uri.fsPath, folders) ?? folders[0]);
   }
-  return folders[0];
+  return rootOf(folders[0]);
+}
+
+/** The cached project root for a workspace folder, or `undefined` for none. */
+function rootOf(folder: string | undefined): string | undefined {
+  return folder === undefined || !capture ? undefined : capture.rootFor(folder);
 }
 
 function log(message: string): void {

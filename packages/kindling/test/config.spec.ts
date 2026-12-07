@@ -1,18 +1,18 @@
 /**
  * Unit tests for config resolution in `config.ts`.
  *
- * These are pure (no daemon, no filesystem fixtures) and cover
- * `resolveConfig().binaryPath` precedence, including the fall-through to
- * `null` (which lets the transport spawn `kindling` from `PATH`), and
- * `resolveProjectRoot`'s `KINDLING_REPO_ROOT` containment check.
+ * No daemon is needed. They cover `resolveConfig().binaryPath` precedence,
+ * including the fall-through to `null` (which lets the transport spawn
+ * `kindling` from `PATH`), and `resolveProjectRoot` against temp directories,
+ * temp git repositories, symlinks and the shared #344 test vectors.
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   EXPECTED_SCHEMA_VERSION,
@@ -199,7 +199,7 @@ describe('resolveProjectRoot', () => {
     const other = scratch('kindling-other-');
     remember('KINDLING_REPO_ROOT');
     process.env.KINDLING_REPO_ROOT = repo;
-    expect(resolveProjectRoot(other)).toBe(resolve(other));
+    expect(resolveProjectRoot(other)).toBe(realpathSync.native(other));
   });
 
   it('ignores GIT_WORK_TREE pointing at another checkout', () => {
@@ -252,5 +252,139 @@ describe('resolveProjectRoot', () => {
     const root = resolveProjectRoot(repo);
     expect(root).toBe(isolatedToplevel(repo));
     expect(root).not.toBe(root.trim());
+  });
+});
+
+// --- Canonical fallback and shared vectors (#344) ---------------------------
+//
+// The Rust resolver (`kindling_client::resolve_project_root`) and the Claude
+// Code plugin route a non-git directory by its canonical path, so a symlink
+// and its target share one database. The thin client must return the same
+// string, or the VS Code extension writes into a different project database.
+
+interface ProjectRootVectors {
+  normalize: {
+    posix: { input: string; expected: string }[];
+    win32: { input: string; expected: string }[];
+  };
+  stripVerbatim: { input: string; prefix: string | null; expected: string | null }[];
+}
+
+const VECTORS = JSON.parse(
+  readFileSync(
+    join(
+      import.meta.dirname,
+      '..',
+      '..',
+      '..',
+      'crates',
+      'kindling-client',
+      'tests',
+      'fixtures',
+      'project-root-vectors.json',
+    ),
+    'utf8',
+  ),
+) as ProjectRootVectors;
+
+describe('resolveProjectRoot canonical fallback (#344)', () => {
+  const temps: string[] = [];
+  const saved = {
+    KINDLING_REPO_ROOT: process.env.KINDLING_REPO_ROOT,
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+  };
+
+  beforeEach(() => {
+    delete process.env.KINDLING_REPO_ROOT;
+    delete process.env.GIT_DIR;
+    delete process.env.GIT_WORK_TREE;
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    for (const dir of temps.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function scratch(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    temps.push(dir);
+    return dir;
+  }
+
+  it('returns the realpath of a non-git directory', () => {
+    const dir = scratch('kindling-real-');
+    expect(resolveProjectRoot(dir)).toBe(realpathSync.native(dir));
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'routes a symlink to a non-git directory to its target realpath',
+    () => {
+      const base = realpathSync.native(scratch('kindling-link-'));
+      const real = join(base, 'p');
+      const link = join(base, 'plink');
+      mkdirSync(real);
+      symlinkSync(real, link, 'dir');
+      expect(resolveProjectRoot(link)).toBe(real);
+      expect(resolveProjectRoot(link)).toBe(resolveProjectRoot(real));
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'normalises `..` lexically before following symlinks',
+    () => {
+      // `link/../c` is `base/c` lexically (as path.resolve and the Rust
+      // resolver read it), not `<target parent>/c`.
+      const base = realpathSync.native(scratch('kindling-dotdot-'));
+      const elsewhere = join(base, 'elsewhere', 'deep');
+      mkdirSync(elsewhere, { recursive: true });
+      mkdirSync(join(base, 'c'));
+      symlinkSync(elsewhere, join(base, 'link'), 'dir');
+      expect(resolveProjectRoot(`${base}/link/../c`)).toBe(join(base, 'c'));
+    },
+  );
+
+  it('returns the lexical path for a missing non-git directory', () => {
+    const base = scratch('kindling-missing-');
+    const missing = join(base, 'does', 'not', 'exist');
+    expect(resolveProjectRoot(missing)).toBe(resolve(missing));
+    expect(resolveProjectRoot(join(base, 'a', 'b', '..', 'c'))).toBe(resolve(base, 'a', 'c'));
+  });
+
+  it('honours KINDLING_REPO_ROOT set to the filesystem root', () => {
+    const fsRoot = resolve('/');
+    const cwd = scratch('kindling-fsroot-');
+    process.env.KINDLING_REPO_ROOT = fsRoot;
+    expect(resolveProjectRoot(cwd)).toBe(fsRoot);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'resolves the shared posix normalize vectors to their expected roots',
+    () => {
+      for (const { input, expected } of VECTORS.normalize.posix) {
+        expect(posix.resolve(input), `path.resolve ${input}`).toBe(expected);
+        // These inputs are absent (or `/`, which is its own realpath) and not
+        // inside a git working tree, so the resolver lands on step 3.
+        expect(resolveProjectRoot(input), `resolveProjectRoot ${input}`).toBe(expected);
+      }
+    },
+  );
+
+  it('matches the shared win32 normalize vectors', () => {
+    for (const { input, expected } of VECTORS.normalize.win32) {
+      expect(win32.resolve(input), `win32 ${input}`).toBe(expected);
+    }
+  });
+
+  it('never returns a verbatim prefix the vectors strip', () => {
+    for (const row of VECTORS.stripVerbatim) {
+      if (row.expected !== null) expect(row.expected.startsWith('\\\\?\\'), row.input).toBe(false);
+    }
+    expect(resolveProjectRoot(scratch('kindling-verbatim-')).startsWith('\\\\?\\')).toBe(false);
   });
 });

@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -110,15 +110,28 @@ export function defaultSocketPath(): string {
 }
 
 /**
- * Resolve the project root used for the `X-Kindling-Project` header, matching
- * the Claude Code hook's `getProjectRoot(cwd)`:
+ * Resolve the project root used for the `X-Kindling-Project` header.
+ *
+ * This is the rule every integration shares (#344). It mirrors
+ * `kindling_client::resolve_project_root` (Rust) and the Claude Code plugin's
+ * `projectRoot(cwd)` by rule, not by code; all three are checked against
+ * `crates/kindling-client/tests/fixtures/project-root-vectors.json`.
  *
  *   1. `KINDLING_REPO_ROOT` if set AND the resolved cwd is that root or a
  *      path beneath it (component-wise, after normalising the override).
+ *      The raw override string is returned.
  *   2. `git rev-parse --show-toplevel` run in `cwd`, with `GIT_DIR` /
  *      `GIT_WORK_TREE` cleared so a parent checkout cannot leak in, and with
  *      only the trailing newline stripped so path characters are preserved.
- *   3. The resolved `cwd`.
+ *   3. The canonical cwd: `path.resolve(cwd)` (so `..` is handled lexically
+ *      first), then `realpathSync.native` to follow symlinks and junctions.
+ *      A symlink to a non-git directory therefore shares its target's
+ *      database. When the path cannot be resolved (missing, or a form
+ *      realpath rejects) the lexical path is used.
+ *
+ * Step 3 uses `realpathSync.native`, never the JS `realpathSync`: only the
+ * native one matches the Rust resolver on Windows (long names, drive-letter
+ * case, no `\\?\` prefix).
  */
 export function resolveProjectRoot(cwd: string = process.cwd()): string {
   const resolved = resolve(cwd);
@@ -144,7 +157,19 @@ export function resolveProjectRoot(cwd: string = process.cwd()): string {
     // git unavailable or not a repo — fall through
   }
 
-  return resolved;
+  return canonicalPath(resolved);
+}
+
+/**
+ * The canonical form of an already-resolved path, or the path itself when it
+ * cannot be resolved (missing, or a form realpath rejects).
+ */
+function canonicalPath(resolved: string): string {
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 /**

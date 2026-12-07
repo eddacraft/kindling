@@ -85,6 +85,14 @@ await kindling.closeCapsule(capsule.id, {
 const markdown = await kindling.sessionStartContext(10, { source: 'resume' });
 ```
 
+### Project root
+
+Every data request carries a project root (`X-Kindling-Project`), which picks the project database. Without a `projectRoot` option, the client uses `resolveProjectRoot(process.cwd())`. You can also call `resolveProjectRoot(dir)` yourself. It applies the same rule as the Claude Code hooks, the CLI and the Rust `kindling_client::resolve_project_root`, so every integration opened on one project shares one database:
+
+1. `KINDLING_REPO_ROOT`, returned as set, when the directory is that path or inside it.
+2. The git toplevel (`git rev-parse --show-toplevel`, ignoring `GIT_DIR` and `GIT_WORK_TREE`).
+3. The real path of the directory: `..` is resolved first, then symlinks (and Windows junctions) are followed with `fs.realpathSync.native`. A symlink to a non-git directory therefore shares its target's database. A path that does not exist is used as given, normalised.
+
 ## What's Included
 
 This package exports the thin client and its types:

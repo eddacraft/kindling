@@ -64,6 +64,10 @@ The adapter opens a session capsule when the extension activates, records `file_
 
 All data stays local. The extension talks to the kindling daemon through the `@eddacraft/kindling` thin client.
 
+### Which project a save goes to
+
+Each save goes to the project of the workspace folder that contains the file. Files outside every folder are not captured. A folder's project is found with the same rule the Claude Code hooks and the CLI use: `KINDLING_REPO_ROOT` when the folder is inside it, else the folder's git repository root, else the folder's real path (with symlinks followed). So a workspace opened on a subfolder of a git repository, or through a symlink, shares the project database of the Claude Code hooks and the CLI. Folders in one window that belong to the same repository share one project and one session. Search Memory searches the project of the active file's folder, or of the first folder.
+
 ## Commands
 
 | Command                 | Title                   | Description                                                  |
