@@ -667,6 +667,28 @@ at each release; older distribution approaches may now be superseded.
   vitest-related alerts (`@vitest/mocker`, `tinypool`) were closed separately
   by the Dependabot vitest 5.1 bump.
 
+- **Windows output-path guard compares file identity (#431).**
+  `crates/kindling/src/commands/output_path.rs` compared `dev`/`ino` on Unix
+  only. On Windows, `same_file_handle` returned `false` and the pre-check
+  relied on `canonicalize`, which doesn't unify hard links, so a distinct
+  hard-link name for the database reached `set_len(0)` in
+  `open_output_verified`. Both checks now use the `same-file` crate (already
+  in the lockfile via walkdir; now a direct dependency of
+  `eddacraft-kindling`): `is_same_file` for the path pre-check (only when
+  the output already exists as a regular file, because reading identity opens
+  the path and opening a FIFO for reading blocks until a writer appears;
+  blind verification caught `export out.fifo` hanging), and
+  `Handle::from_file` on a clone of the opened handle against
+  `Handle::from_path(db)` after open. Those compare `dev`/`ino` on Unix and
+  volume serial plus file index (`GetFileInformationByHandle`) on Windows.
+  `same_file_handle` now returns `Option<bool>`, and a regular file whose
+  identity can't be read is refused instead of truncated. Special files
+  (`/dev/null`, `NUL`) are never truncated and stay allowed. The hard-link
+  unit and CLI tests (`export_security.rs`) are no longer `cfg(unix)`, and
+  the existing `windows-latest` job in `rust.yml` now runs them natively.
+  Symlink tests stay Unix-only, because creating a symlink on Windows needs
+  a privilege the runner can't be assumed to hold.
+
 ### Fixed
 
 - **Provenance sanitizing keeps values whose keys collide (#402).**

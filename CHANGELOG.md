@@ -71,6 +71,8 @@ ended with v0.4.0.
 
 - Resolved Dependabot alerts in development tooling (`minimatch`, `@azure/msal-node`). None of these ship in kindling, its crates or the VSIX.
 
+- **On Windows, `kindling export` and `kindling browse --output` refuse a hard link to the source database (#431).** On Windows these commands compared paths only, so a hard link to the database under another name passed the check, and writing the output truncated the database. They now compare file identity (volume serial number and file index), as they already compared device and inode on Unix, both before opening the output and again on the opened file. A regular output file whose identity can't be read is now refused rather than truncated.
+
 ### Fixed
 
 - **Provenance keys that sanitize to the same text no longer overwrite each other (#402).** Before it is stored, each provenance key has secrets masked and URL credentials and query strings removed. When two different keys came out the same (for example two token-shaped keys that both became `[REDACTED]`, or two URLs that differ only in their query string), the later value replaced the earlier one and was lost. The first key now keeps the sanitized name, and later ones are stored under that sanitized name plus `~2`, `~3` and so on, skipping names already in use. Every value is kept, and a masked secret never reappears in a key.
