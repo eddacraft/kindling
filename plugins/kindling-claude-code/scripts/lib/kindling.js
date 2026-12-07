@@ -8,16 +8,20 @@
  * whether or not the `kindling serve` daemon is running, matching the old
  * in-process model.
  *
- * The project-root and database-path resolution below MUST stay byte-for-byte
- * identical to the hooks' path logic (formerly `hooks/lib/init.js`), so that
- * the commands target exactly the DB the hooks populated:
- *   - projectRoot: KINDLING_REPO_ROOT (only if cwd is under it) → git toplevel → resolved cwd
+ * The project-root and database-path resolution below MUST give byte-for-byte
+ * the same result as the hooks, which resolve with the Rust
+ * `kindling_client::resolve_project_root`, so that the commands target exactly
+ * the DB the hooks populated:
+ *   - projectRoot: KINDLING_REPO_ROOT (only if cwd is under it) → git toplevel
+ *                  → realpathSync.native(path.resolve(cwd)) → path.resolve(cwd)
  *   - dbPath:      KINDLING_DB_PATH override → ~/.kindling/projects/<sha256(root)[:12]>/kindling.db
+ * The shared test vectors are in
+ * `crates/kindling-client/tests/fixtures/project-root-vectors.json`.
  */
 
 const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
-const { existsSync, mkdirSync } = require('fs');
+const { existsSync, mkdirSync, realpathSync } = require('fs');
 const { homedir } = require('os');
 const { join, resolve, dirname, sep } = require('path');
 
@@ -27,20 +31,27 @@ const { join, resolve, dirname, sep } = require('path');
  * Checks KINDLING_REPO_ROOT first (and only honours it when the cwd is under
  * that root, to prevent cross-project contamination), then falls back to the
  * git toplevel (so the same hash is used regardless of which subdirectory
- * Claude Code launched from), then the resolved cwd.
+ * Claude Code launched from), then the canonical cwd: `..` is resolved
+ * lexically first, then symlinks and junctions are followed, so a symlink to a
+ * non-git directory routes to its target's database. When the path cannot be
+ * resolved (it does not exist), the lexical path is used.
  *
- * Mirrors `getProjectRoot` in the former `hooks/lib/init.js`.
+ * Uses `realpathSync.native`, never the JS `realpathSync`: only the native one
+ * matches the Rust resolver on Windows (long names, drive-letter case, no
+ * `\\?\` prefix).
  */
 function projectRoot(cwd) {
+  const cwdResolved = resolve(cwd);
   const cached = process.env.KINDLING_REPO_ROOT;
   if (cached) {
     // Only honour the override when the cwd is genuinely inside the root.
     // A raw string prefix test would accept siblings (e.g. cwd
     // `/work/repo-copy` for root `/work/repo`); require an exact match or a
-    // real path-boundary so we never target another project's hash/DB.
-    const cwdResolved = resolve(cwd);
+    // real path-boundary so we never target another project's hash/DB. A
+    // root that already ends in a separator (`/`, `C:\`) is not given another.
     const rootResolved = resolve(cached);
-    if (cwdResolved === rootResolved || cwdResolved.startsWith(rootResolved + sep)) {
+    const rootPrefix = rootResolved.endsWith(sep) ? rootResolved : rootResolved + sep;
+    if (cwdResolved === rootResolved || cwdResolved.startsWith(rootPrefix)) {
       return cached;
     }
   }
@@ -53,9 +64,22 @@ function projectRoot(cwd) {
         env: gitDiscoveryEnv(),
       }),
     );
-    return top.length > 0 ? top : resolve(cwd);
+    if (top.length > 0) return top;
   } catch {
-    return resolve(cwd);
+    // Not a git working tree (or no git): fall through.
+  }
+  return canonicalPath(cwdResolved);
+}
+
+/**
+ * The canonical form of an already-resolved path, or the path itself when it
+ * cannot be resolved (missing, or a form realpath rejects).
+ */
+function canonicalPath(resolved) {
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
   }
 }
 

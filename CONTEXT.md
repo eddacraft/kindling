@@ -87,8 +87,13 @@ and projects separate databases.
 
 **Project root**
 : The directory that identifies a project. Resolution order: `KINDLING_REPO_ROOT`
-(only when the working directory is inside it), then `git rev-parse
---show-toplevel`, then the canonical working directory. Daemon requests carry it
+(only when the working directory is inside it, compared lexically), then `git
+rev-parse --show-toplevel`, then the canonical (symlink-resolved) working
+directory, or the lexical path when it cannot be resolved. The rule is
+`kindling_client::resolve_project_root`; the hooks, the CLI and
+`ClientConfig::for_cwd` use it, and the plugin's memory commands mirror it. The
+daemon hashes the root string byte for byte, so two spellings of one directory
+are two projects. Daemon requests carry it
 in the `X-Kindling-Project` header. The Claude Code hooks store it as each
 captured observation's `repoId`, and the working directory the event came from
 as `provenance.cwd`. Hook context injection and `kindling search` without

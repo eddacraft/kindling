@@ -423,3 +423,177 @@ async fn subdirectory_captures_are_recalled_from_the_root() {
         );
     }
 }
+
+// ---- Symlinked non-git directories (#344) ------------------------------------
+
+/// A real non-Git directory and a symlink to it, both under the workspace's
+/// temp base (outside the repository and outside `HOME`).
+#[cfg(unix)]
+fn symlinked_plain_dir(ws: &Workspace) -> (PathBuf, PathBuf) {
+    let base = ws.home.parent().unwrap();
+    let real = base.join("p");
+    let link = base.join("plink");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    (real, link)
+}
+
+/// Start an in-process daemon under the workspace's kindling home.
+#[cfg(unix)]
+async fn start_daemon(
+    ws: &Workspace,
+) -> tokio::task::JoinHandle<Result<(), kindling_server::ServerError>> {
+    use std::time::Duration;
+
+    let kindling_home = ws.kindling_home();
+    std::fs::create_dir_all(&kindling_home).unwrap();
+    let socket = kindling_home.join("kindling.sock");
+    let config = kindling_server::ServerConfig {
+        socket_path: socket.clone(),
+        kindling_home: kindling_home.clone(),
+        pid_path: kindling_home.join("kindling.pid"),
+        port_path: kindling_home.join("kindling.port"),
+        idle_timeout: Duration::from_secs(3600),
+        transport: kindling_server::Transport::default(),
+    };
+    let handle = tokio::spawn(async move { kindling_server::serve(config).await });
+    for _ in 0..400 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(socket.exists(), "daemon socket never appeared");
+    handle
+}
+
+/// Run `kindling hook <hook_type>` in `cwd` with `payload` on stdin.
+#[cfg(unix)]
+fn run_hook(ws: &Workspace, cwd: &Path, hook_type: &str, payload: serde_json::Value) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .args(["hook", hook_type])
+        .current_dir(cwd)
+        .env("HOME", &ws.home)
+        .env("USERPROFILE", &ws.home)
+        .env_remove("KINDLING_DB_PATH")
+        .env_remove("KINDLING_REPO_ROOT")
+        .env_remove("KINDLING_SOCK")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hook");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("hook output")
+}
+
+/// The issue's reproduction: hooks run from a non-Git directory and from a
+/// symlink to it write one project database, the real path's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_from_a_symlinked_non_git_dir_write_one_project_db() {
+    let ws = std::sync::Arc::new(Workspace::new());
+    let (real, link) = symlinked_plain_dir(&ws);
+    let handle = start_daemon(&ws).await;
+
+    let outs = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        let (real, link) = (real.clone(), link.clone());
+        move || {
+            [
+                (&real, "s-real", "echo realmarker"),
+                (&link, "s-link", "echo linkmarker"),
+            ]
+            .map(|(cwd, session, command)| {
+                run_hook(
+                    &ws,
+                    cwd,
+                    "post-tool-use",
+                    serde_json::json!({
+                        "session_id": session,
+                        "cwd": cwd.to_string_lossy(),
+                        "tool_name": "Bash",
+                        "tool_input": { "command": command },
+                    }),
+                )
+            })
+        }
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    let _ = handle.await;
+    for out in &outs {
+        assert_success(out);
+    }
+
+    let projects: Vec<PathBuf> = std::fs::read_dir(ws.kindling_home().join("projects"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        projects.len(),
+        1,
+        "expected one project dir, got {projects:?}"
+    );
+    let expected = ws.db_for_root(&real.to_string_lossy());
+    assert!(
+        expected.exists(),
+        "hooks did not write the real path's DB: {expected:?}"
+    );
+}
+
+/// The embedded CLI run from the symlink opens the real path's database.
+#[cfg(unix)]
+#[test]
+fn embedded_cli_from_a_symlinked_non_git_dir_opens_the_real_db() {
+    let ws = Workspace::new();
+    let (real, link) = symlinked_plain_dir(&ws);
+
+    let expected = ws.db_for_root(&real.to_string_lossy());
+    assert_eq!(ws.status_db(&real, &[]), expected);
+    assert_eq!(ws.status_db(&link, &[]), expected);
+}
+
+/// `--via-daemon` from the symlink finds a row written from the real path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_from_a_symlinked_non_git_dir_reads_the_real_db() {
+    let ws = std::sync::Arc::new(Workspace::new());
+    let (real, link) = symlinked_plain_dir(&ws);
+    let handle = start_daemon(&ws).await;
+
+    let (write, read) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        move || {
+            let write = ws.run(
+                &real,
+                &["--via-daemon", "log", "symlinkmarker written"],
+                &[],
+            );
+            let read = ws.run(
+                &link,
+                &["--via-daemon", "search", "symlinkmarker", "--json"],
+                &[],
+            );
+            (write, read)
+        }
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    let _ = handle.await;
+
+    assert_success(&write);
+    assert_eq!(candidate_ids(&read).len(), 1, "search: {}", stdout(&read));
+}

@@ -291,6 +291,75 @@ at each release; older distribution approaches may now be superseded.
 
 ### Changed
 
+- **One project-root resolver for every Rust integration (#344, 344a).** The
+  hook resolver moved from `kindling::hook::project` to
+  `kindling-client` as the public `resolve_project_root(cwd)`;
+  `kindling::hook::project_root` is now a wrapper with the same signature, so
+  the hooks, the embedded CLI and `--via-daemon` all route through it.
+  `ClientConfig::for_cwd()` is the SDK opt-in; `ClientConfig::defaults()`
+  keeps the raw current directory (recorded decision), and `ClientConfig`
+  gains no field. The client crate gains no dependency: `git` is spawned with
+  `std::process::Command`, a copy of the 20-line probe that `crate::git` keeps
+  for the CLI's write-side `repoId` default.
+  - **Rule.** Steps 1 (`KINDLING_REPO_ROOT`, lexical component-wise
+    containment, raw env value returned) and 2 (`git rev-parse
+    --show-toplevel`, `GIT_DIR`/`GIT_WORK_TREE` cleared, one trailing newline
+    stripped, never post-processed, so forward slashes stay on Windows) are
+    byte-identical to before, because the daemon hashes the string
+    (`kindling-store` `paths.rs`) and any change orphans databases; the
+    existing `project_routing.rs` parity tests pin them. Step 3 was lexical
+    `path.resolve` while the docs claimed "canonicalized"; it is now
+    `canonicalize(lexical_resolve(cwd))`, falling back to the lexical path on
+    error. `..` is resolved lexically first, for parity with
+    `realpath(path.resolve(cwd))`. Bind mounts are not resolved (not
+    symlinks), and an offline mapped drive falls back to the lexical path.
+  - **Windows verbatim prefixes.** `std::fs::canonicalize` returns
+    `\\?\C:\..` and `\\?\UNC\server\share\..`, which would have re-routed
+    every non-git Windows directory. A private pure function classifies the
+    canonical path's `std::path::Prefix`: `VerbatimDisk` becomes `C:\..` and
+    `VerbatimUNC` becomes `\\server\share\..`, unconditionally (no long-path,
+    reserved-name or trailing-dot exception), matching libuv and Node's
+    `fs.realpathSync.native`; the root is only hashed, never opened. Any other
+    verbatim form (`\\?\Volume{GUID}`, `\\?\GLOBALROOT`) uses the lexical
+    path, as Node throws on them. `dunce` was rejected: it keeps the verbatim
+    form for deep, reserved or trailing-dot paths, so it diverges from Node,
+    and it would add a dependency to the thin client. Not canonicalising on
+    Windows was rejected because it forks the rule per platform and keeps the
+    junction, `subst` and case splits. The pure function is tested on every
+    platform from shared vectors; the `windows-tcp` CI job runs
+    `cargo test -p kindling-client --lib project` for real-filesystem tests
+    (the runner's 8.3 temp path, a junction, a lower-case drive letter, no
+    result starting `\\?\`, and a directory symlink when the runner may
+    create one).
+  - **Plugin.** The Claude Code plugin's memory commands compute `--db`
+    themselves (`scripts/lib/kindling.js`), so step 3 is mirrored there as
+    `realpathSync.native(path.resolve(cwd))`, falling back to
+    `path.resolve(cwd)`. The JS `realpathSync` is not used: it does not
+    expand 8.3 names or normalise the drive case. The `startsWith(root + sep)`
+    containment check, which never matched a filesystem-root override (`/`,
+    `C:\`), is fixed. The plugin version is 0.1.4 so marketplace installs pick
+    up the change. Dropping `--db` and letting the binary resolve was
+    rejected for now: a 0.4.x binary resolves from the raw cwd, so the
+    commands would silently read an empty database from repository
+    subdirectories.
+  - **Shared vectors.** `crates/kindling-client/tests/fixtures/project-root-vectors.json`
+    holds the lexical-normalise (POSIX and Win32) and verbatim-strip tables.
+    The Rust unit tests read both; the plugin tests check the normalise
+    tables against `path.posix.resolve` and `path.win32.resolve`.
+  - **Tests.** `project_routing.rs` adds the issue's reproduction: hooks run
+    from a non-git directory and from a symlink to it create one project
+    database (two before the change). It also checks the embedded and
+    `--via-daemon` CLI from the symlink; on Unix the process cwd is already
+    canonical, so those passed before and guard against regression. A unit
+    test characterises the unchanged step-1 behaviour: a cwd reached through
+    a symlink misses an override written as the real path.
+  - **Not verified:** macOS (no macOS CI job; `/private` and case-insensitive
+    paths are untested) and Windows end to end (only the `--lib project` tests
+    run there).
+  - **Follow-ups:** the plugin scripts dropping `--db` once the plugin
+    requires binary 0.5.0 or later; a `kindling status` hint naming the
+    legacy hash (discuss-first); a macOS CI job; linked worktrees sharing a
+    project through `git-common-dir`; bind mounts; `kindling project link`.
 - **Hook captures carry the project root, and hook recall reads the whole project database (#343).**
   The hook mapping ported Node's `mapping.ts`, which stored the raw `cwd` as
   `scopeIds.repoId`, while database routing, the session capsule, pins and

@@ -263,7 +263,9 @@ pub struct ClientConfig {
     pub port_path: PathBuf,
     /// Project root string, sent as the `X-Kindling-Project` header on every
     /// data endpoint. The daemon hashes it to route to a per-project DB.
-    /// Defaults to the current working directory. Values that are not valid
+    /// [`ClientConfig::defaults`] uses the raw current working directory;
+    /// [`ClientConfig::for_cwd`] uses [`crate::resolve_project_root`], the
+    /// rule the hooks and CLI use. Values that are not valid
     /// HTTP header fields return [`crate::ClientError::InvalidRequest`].
     pub project_root: String,
     /// Schema version the client requires the daemon to report from
@@ -294,6 +296,11 @@ impl ClientConfig {
     /// the current directory, the compiled schema version, a 1s connect budget,
     /// a 10ms poll interval, and the real binary spawner.
     ///
+    /// The project root is the raw current directory, not the project root
+    /// the hooks and CLI resolve: a repository subdirectory gets its own
+    /// database. Use [`ClientConfig::for_cwd`] to share the hooks' and CLI's
+    /// project database.
+    ///
     /// Errors only if neither the kindling home nor the current directory can
     /// be determined.
     pub fn defaults() -> io::Result<Self> {
@@ -321,6 +328,20 @@ impl ClientConfig {
             transport: Transport::default(),
             spawn_log_path: None,
         })
+    }
+
+    /// [`ClientConfig::defaults`], with the project root resolved from the
+    /// current directory by [`crate::resolve_project_root`]: the
+    /// `KINDLING_REPO_ROOT` override when the directory is inside it, else
+    /// the git toplevel, else the canonical directory. This is the root the
+    /// Claude Code hooks and the `kindling` CLI use, so the client reads and
+    /// writes the same project database they do. Runs `git` once.
+    ///
+    /// Errors as [`ClientConfig::defaults`] does.
+    pub fn for_cwd() -> io::Result<Self> {
+        let mut config = Self::defaults()?;
+        config.project_root = crate::resolve_project_root(std::env::current_dir()?);
+        Ok(config)
     }
 
     /// Path for spawn-failure diagnostics (`~/.kindling/spawn.log` by default).
