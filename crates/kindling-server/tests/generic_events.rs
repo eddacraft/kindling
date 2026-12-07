@@ -504,7 +504,7 @@ async fn wire_quota_low_disk_busy_and_known_commit_failure() {
 }
 
 #[tokio::test]
-async fn health_advertises_keyed_limits_under_the_test_feature_only() {
+async fn health_advertises_keyed_limits() {
     let home = tempfile::tempdir().unwrap();
     let router = build_router(AppState::new(home.path().to_path_buf()), None);
     let response = router
@@ -516,20 +516,16 @@ async fn health_advertises_keyed_limits_under_the_test_feature_only() {
     let mut body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["schemaVersion"], kindling_store::wire_version());
     assert_eq!(body["schemaRevision"], kindling_store::schema_revision());
-    if cfg!(feature = "test-advertise") {
-        assert_eq!(
-            body["features"],
-            json!([{
-                "name": "generic-event", "version": 1,
-                "limits": {
-                    "maxPayloadBytes": 262144, "maxKeyBytes": 256, "maxSchemaNameBytes": 128,
-                    "secretDetectorVersion": 1
-                }
-            }])
-        );
-    } else {
-        assert_eq!(body["features"], json!([]));
-    }
+    assert_eq!(
+        body["features"],
+        json!([{
+            "name": "generic-event", "version": 1,
+            "limits": {
+                "maxPayloadBytes": 262144, "maxKeyBytes": 256, "maxSchemaNameBytes": 128,
+                "secretDetectorVersion": 1
+            }
+        }])
+    );
     body["features"].as_array_mut().unwrap().push(json!({
         "name": "future-feature", "version": 2, "limits": "future shape",
     }));
@@ -733,10 +729,8 @@ async fn daemon_settings_set_the_enforced_quota_and_floor() {
         json!({ "limitBytes": 3, "usedBytes": 0 }),
     )
     .await;
-    if cfg!(feature = "test-advertise") {
-        let features = health_features(&router).await;
-        assert_eq!(features[0]["limits"]["projectQuotaBytes"], 3);
-    }
+    let features = health_features(&router).await;
+    assert_eq!(features[0]["limits"]["projectQuotaBytes"], 3);
 }
 
 #[tokio::test]
@@ -760,8 +754,7 @@ async fn default_daemon_settings_keep_the_64_mib_floor_and_no_quota() {
         json!({ "freeBytes": 64 * 1024 * 1024 - 1, "floorBytes": 64 * 1024 * 1024 }),
     )
     .await;
-    if cfg!(feature = "test-advertise") {
-        let features = health_features(&router).await;
-        assert!(features[0]["limits"].get("projectQuotaBytes").is_none());
-    }
+    let features = health_features(&router).await;
+    assert_eq!(features[0]["name"], "generic-event", "{features:?}");
+    assert!(features[0]["limits"].get("projectQuotaBytes").is_none());
 }

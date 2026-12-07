@@ -2,9 +2,8 @@
 //! settings reporting, project id, limits pre-validation, the no-spool rule
 //! and the bounded shutdown.
 //!
-//! The dev-dependency on `kindling-server` enables its `test-advertise`
-//! feature, so every real daemon here advertises `generic-event@1`. A daemon
-//! that does not (0.4.x) is played by [`FakeDaemon`].
+//! Every real daemon here advertises `generic-event@1`, as a release daemon
+//! does. A daemon that does not (0.4.x) is played by [`FakeDaemon`].
 
 #![cfg(all(unix, feature = "embedded-daemon"))]
 

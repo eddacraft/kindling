@@ -15,6 +15,19 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **`generic-event@1` advertised (KINTEG-015d slice 4, council plan-551b78ef).**
+  `GET /v1/health` always includes the `generic-event` v1 entry, with the
+  fixed limits and the quota from `ServeOptions` (absent when none is set).
+  The non-default `test-advertise` feature on `kindling-server`, its `cfg`
+  gates and kindling-runtime's dev-dependency on it are removed; it was never
+  released and was labelled temporary. Server tests that branched on it now
+  assert the advertised entry unconditionally, and the CI step that ran
+  `cargo test -p kindling-server` on its own to keep the default-off
+  assertions is dropped. The thin TypeScript client's live-daemon test checks
+  that the feature-less debug binary advertises it, and
+  `cargo tree -e features -p eddacraft-kindling` shows no `test-` feature.
+  This is the last KINTEG-015d slice; detecting a daemon replacement before a
+  write is KINTEG-016.
 - **Runtime facade for keyed generic events (KINTEG-015d slice 2b, council
   plan-551b78ef).** The embedded spawner now starts `serve_with_options` with
   the runtime's `GenericEventSettings` mapped to the server's settings, and a

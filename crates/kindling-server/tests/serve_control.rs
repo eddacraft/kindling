@@ -283,10 +283,8 @@ async fn serve_options_reach_every_project_the_daemon_serves() {
         );
         assert_eq!(response.json()["code"], "quota_exceeded", "{project}");
     }
-    if cfg!(feature = "test-advertise") {
-        let health = client.send("GET", "/v1/health", None, None).await.json();
-        assert_eq!(health["features"][0]["limits"]["projectQuotaBytes"], 3);
-    }
+    let health = client.send("GET", "/v1/health", None, None).await.json();
+    assert_eq!(health["features"][0]["limits"]["projectQuotaBytes"], 3);
 
     handle.shutdown();
     let result = tokio::time::timeout(Duration::from_secs(10), serve)

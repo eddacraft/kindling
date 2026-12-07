@@ -34,7 +34,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
-#[cfg(feature = "test-advertise")]
+/// The `generic-event@1` entry `GET /v1/health` advertises: the fixed limits
+/// and the quota this daemon enforces.
 pub(crate) fn capability_feature(state: &AppState) -> kindling_types::CapabilityFeature {
     use kindling_service::filter::GENERIC_EVENT_DETECTOR_VERSION;
     use kindling_types::{

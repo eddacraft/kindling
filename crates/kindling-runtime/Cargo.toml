@@ -41,8 +41,7 @@ all-features = true
 
 [dev-dependencies]
 kindling-store = { path = "../kindling-store", version = "0.4.1" }
-# Tests need daemons that advertise generic-event@1 before 0.5.0 turns it on.
-kindling-server = { path = "../kindling-server", version = "0.4.1", features = ["test-advertise"] }
+kindling-server = { path = "../kindling-server", version = "0.4.1" }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }

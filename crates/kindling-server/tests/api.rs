@@ -333,8 +333,10 @@ async fn health_reports_version_and_schema() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["schemaVersion"], kindling_store::wire_version());
     assert_eq!(body["schemaRevision"], kindling_store::schema_revision());
-    #[cfg(not(feature = "test-advertise"))]
-    assert_eq!(body["features"], json!([]));
+    let features = body["features"].as_array().unwrap();
+    assert_eq!(features.len(), 1, "{features:?}");
+    assert_eq!(features[0]["name"], "generic-event");
+    assert_eq!(features[0]["version"], 1);
     assert_capability_block(&body);
     assert_eq!(body["projects"].as_array().unwrap().len(), 0);
 
