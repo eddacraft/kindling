@@ -1168,6 +1168,90 @@ fn wrap_stops_an_endless_producer_when_its_stdout_closes() {
     assert_eq!(entity["content"], json!("yes"));
     assert_eq!(entity["provenance"]["exitCode"], json!(141));
 }
+
+/// Run `kindling wrap --json -- sh -c <script>` and wait for it, failing the
+/// test (instead of hanging) when wrap outlives `limit`.
+#[cfg(unix)]
+fn wrap_json_with_limit(
+    env: &CliEnv,
+    script: &str,
+    limit: std::time::Duration,
+) -> (
+    std::process::ExitStatus,
+    std::time::Duration,
+    serde_json::Value,
+) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let db = env.db();
+    let started = Instant::now();
+    let mut wrap = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .args(["wrap", "--db", &db, "--json", "--", "sh", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn kindling wrap");
+    let status = loop {
+        if let Some(status) = wrap.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() >= limit {
+            let _ = wrap.kill();
+            let _ = wrap.wait();
+            panic!("wrap was still waiting after {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let elapsed = started.elapsed();
+    let mut out = String::new();
+    wrap.stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).expect("wrap --json output");
+    (status, elapsed, v)
+}
+
+/// A background descendant that keeps the output pipes open must not keep
+/// `wrap` waiting once the direct child has exited (#385). wrap stops reading
+/// after a bounded grace period, records what it captured, and still exits
+/// with the direct child's code.
+#[cfg(unix)]
+#[test]
+fn wrap_returns_when_a_background_descendant_holds_its_pipes() {
+    let env = CliEnv::new();
+    let (status, elapsed, v) = wrap_json_with_limit(
+        &env,
+        "echo before; sleep 20 & exit 5",
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(status.code(), Some(5));
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "wrap waited {elapsed:?} for the descendant"
+    );
+    assert_eq!(v["provenance"]["exitCode"], json!(5));
+    assert_eq!(v["provenance"]["stdout"], json!("before\n"));
+}
+
+/// Output a descendant writes shortly after the direct child exits, within
+/// the grace period, is still relayed and captured (#385).
+#[cfg(unix)]
+#[test]
+fn wrap_captures_descendant_output_within_the_grace_period() {
+    let env = CliEnv::new();
+    let (status, _, v) = wrap_json_with_limit(
+        &env,
+        "(sleep 0.3; echo late) & echo early",
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(v["provenance"]["stdout"], json!("early\nlate\n"));
+}
 // --- C7: search filters (--kind, --after, --before) -------------------------
 
 #[test]
