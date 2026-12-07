@@ -1,0 +1,49 @@
+{
+  "description": "Shared vectors for the pure parts of project-root resolution (#344). The Rust resolver (kindling_client::resolve_project_root) and the JavaScript resolvers (the Claude Code plugin's lib/kindling.js, the thin TypeScript client) must agree on every row. 'normalize' rows are absolute inputs only: lexical normalisation runs before the filesystem is asked anything, matching Node's path.resolve. 'stripVerbatim' rows give a canonical Windows path, the std::path::Prefix kind it parses to, and the project root kindling hashes; null means the verbatim form has no plain equivalent and the resolver falls back to the lexical path.",
+  "normalize": {
+    "posix": [
+      { "input": "/a/b/../c", "expected": "/a/c" },
+      { "input": "/a/./b/", "expected": "/a/b" },
+      { "input": "/../a", "expected": "/a" },
+      { "input": "/a/b/../../..", "expected": "/" },
+      { "input": "//a//b", "expected": "/a/b" },
+      { "input": "/", "expected": "/" },
+      { "input": "/work/repo copy/./src", "expected": "/work/repo copy/src" }
+    ],
+    "win32": [
+      { "input": "C:\\a\\b\\..\\c", "expected": "C:\\a\\c" },
+      { "input": "C:\\a\\.\\b\\", "expected": "C:\\a\\b" },
+      { "input": "C:\\..\\a", "expected": "C:\\a" },
+      { "input": "C:\\", "expected": "C:\\" },
+      { "input": "\\\\server\\share\\a\\..\\b", "expected": "\\\\server\\share\\b" }
+    ]
+  },
+  "stripVerbatim": [
+    { "input": "\\\\?\\C:\\x", "prefix": "VerbatimDisk", "expected": "C:\\x" },
+    { "input": "\\\\?\\C:\\", "prefix": "VerbatimDisk", "expected": "C:\\" },
+    {
+      "input": "\\\\?\\D:\\very\\deep\\CON\\trailing.",
+      "prefix": "VerbatimDisk",
+      "expected": "D:\\very\\deep\\CON\\trailing."
+    },
+    { "input": "\\\\?\\UNC\\s\\sh\\x", "prefix": "VerbatimUNC", "expected": "\\\\s\\sh\\x" },
+    {
+      "input": "\\\\?\\UNC\\server\\share",
+      "prefix": "VerbatimUNC",
+      "expected": "\\\\server\\share"
+    },
+    {
+      "input": "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\x",
+      "prefix": "Verbatim",
+      "expected": null
+    },
+    {
+      "input": "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\x",
+      "prefix": "Verbatim",
+      "expected": null
+    },
+    { "input": "C:\\x", "prefix": "Disk", "expected": "C:\\x" },
+    { "input": "\\\\s\\sh\\x", "prefix": "UNC", "expected": "\\\\s\\sh\\x" },
+    { "input": "/a/b", "prefix": null, "expected": "/a/b" }
+  ]
+}

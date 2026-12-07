@@ -84,9 +84,12 @@ mod config;
 mod context;
 mod error;
 mod generic_event;
+mod project;
 #[cfg(feature = "spool")]
 pub mod spool;
 mod transport;
+
+pub use project::resolve_project_root;
 
 pub use body::{CloseCapsuleBody, CreatePinBody};
 pub use config::{

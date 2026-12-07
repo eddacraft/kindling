@@ -228,6 +228,10 @@ jobs:
         run: cargo test -p eddacraft-kindling --lib commands::output_path
       - name: export/browse refuse a hard link to the database (#431)
         run: cargo test -p eddacraft-kindling --test export_security
+      # Real-filesystem project-root resolution: verbatim-prefix stripping,
+      # the runner's 8.3 temp path, a junction, drive-letter case (#344).
+      - name: project-root resolution on Windows (#344)
+        run: cargo test -p kindling-client --lib project
 
   # Exercises the thin TS client (@eddacraft/kindling) AND the live TS adapters
   # (opencode, pocketflow, vscode) against a REAL daemon. Their integration tests skip

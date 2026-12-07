@@ -459,7 +459,7 @@ kindling reads its home directory and daemon settings from the environment and t
 | ------------------------ | ----------------------------------------- | ----------------------------------------------------------- |
 | Home directory           | `~/.kindling`                             | `--kindling-home`                                           |
 | Per-project DB           | `~/.kindling/projects/<hash>/kindling.db` | `KINDLING_DB_PATH` / `--db`; else derived from project root |
-| Project root             | git toplevel of cwd                       | `KINDLING_REPO_ROOT` (only if cwd is inside it)             |
+| Project root             | git toplevel of cwd, else canonical cwd   | `KINDLING_REPO_ROOT` (only if cwd is inside it)             |
 | Socket                   | `~/.kindling/kindling.sock`               | `kindling serve --socket`; hooks honour `KINDLING_SOCK`     |
 | Daemon binary (clients)  | `kindling` on `PATH`                      | `KINDLING_BIN` (Rust and TS clients; empty = unset)         |
 | Session-start recent cap | `10` observations                         | `KINDLING_MAX_CONTEXT` (hooks)                              |

@@ -163,8 +163,13 @@ byte-compatible with them:
 - Capture mapping (`mapping.rs`, `filter.rs`) is covered by `capture_mapping.rs`.
 - Injection Markdown (`kindling-server/src/inject.rs`) is covered by `parity.rs`.
   The date format deliberately reproduces Node's en-US `toLocaleString`.
-- Project-root resolution (`project.rs`) decides which database a hook writes to.
-  A change here can silently split a user's memory across two databases.
+- Project-root resolution decides which database a hook writes to. The rule is
+  `kindling_client::resolve_project_root` (`crates/kindling-client/src/project.rs`);
+  `hook/project.rs` wraps it, and the plugin's `scripts/lib/kindling.js` mirrors
+  it. A change here can silently split a user's memory across two databases.
+  The shared vectors in `crates/kindling-client/tests/fixtures/project-root-vectors.json`
+  are tested from both the Rust and the plugin side; `project_routing.rs` pins
+  the git and `KINDLING_REPO_ROOT` hashes.
 
 If you change the output on purpose, update the fixtures in the same PR and say
 so in the PR description.

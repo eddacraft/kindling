@@ -96,6 +96,27 @@ let markdown = client.session_start_context_with(&opts).await?;
 
 A daemon started by an older `kindling` ignores `source` and returns the block without the summary until it is restarted.
 
+## Project root
+
+The daemon keeps one database per project and picks it by hashing `ClientConfig::project_root` byte for byte. `ClientConfig::defaults()` (used by `Client::new()`) sets it to the raw current directory, so a client started in a repository subdirectory gets that subdirectory's own database.
+
+To share the database the Claude Code hooks and the `kindling` CLI use, build the config with `ClientConfig::for_cwd()`, or resolve a directory yourself with `resolve_project_root`:
+
+```rust
+use kindling_client::{resolve_project_root, Client, ClientConfig};
+
+let client = Client::with_config(ClientConfig::for_cwd()?);
+let root = resolve_project_root("/work/repo/src"); // the repository's root
+```
+
+The rule, highest precedence first:
+
+1. `KINDLING_REPO_ROOT`, when the directory is that path or inside it (compared lexically, by whole component). The variable's value is used as given.
+2. `git rev-parse --show-toplevel`, as git prints it.
+3. The canonical directory: `..` is resolved lexically, then symlinks and junctions are followed. When the path cannot be resolved (it does not exist, or a mapped drive is offline), the lexical path is used. On Windows the `\\?\` prefix of a drive or UNC path is removed; other verbatim forms use the lexical path.
+
+`resolve_project_root` runs `git` once per call. `defaults()` keeps the raw directory so existing callers keep their databases.
+
 ## Context scope
 
 `session_start_context` and `pre_compact_context` return the daemon's formatted injection context, filtered on `{ repoId: <project root> }`. To read the whole project database instead, whatever `repoId` its rows carry (as the Claude Code hooks do), pass an empty scope:

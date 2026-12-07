@@ -17,13 +17,21 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
+const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { mkdtempSync, mkdirSync, existsSync } = require('node:fs');
+const {
+  mkdtempSync,
+  mkdirSync,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+} = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { join, resolve, posix, win32 } = require('node:path');
 
 const SCRIPTS = join(__dirname, '..', 'scripts');
-const { projectRoot } = require(join(SCRIPTS, 'lib', 'kindling.js'));
+const { projectRoot, dbPath } = require(join(SCRIPTS, 'lib', 'kindling.js'));
 
 function resolveBin() {
   const bin = process.env.KINDLING_BIN;
@@ -229,6 +237,110 @@ test('projectRoot preserves trailing whitespace in a repository path', () => {
   const root = projectRoot(repo);
   assert.equal(root, isolatedToplevel(repo));
   assert.notEqual(root, root.trim());
+});
+
+// --- Canonical fallback and shared vectors (#344) ---------------------------
+//
+// The hooks (`kindling hook`, the Rust `kindling_client::resolve_project_root`)
+// route a non-git directory by its canonical path, so a symlink and its target
+// share one database. `dbPath` must hash the same string or the memory
+// commands open a different database from the one the hooks wrote.
+
+const VECTORS = JSON.parse(
+  readFileSync(
+    join(
+      __dirname,
+      '..',
+      '..',
+      '..',
+      'crates',
+      'kindling-client',
+      'tests',
+      'fixtures',
+      'project-root-vectors.json',
+    ),
+    'utf-8',
+  ),
+);
+
+const ROUTING_ENV = {
+  KINDLING_DB_PATH: undefined,
+  KINDLING_REPO_ROOT: undefined,
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+};
+
+function hashedDb(home, root) {
+  const id = createHash('sha256').update(root).digest('hex').slice(0, 12);
+  return join(home, '.kindling', 'projects', id, 'kindling.db');
+}
+
+test(
+  'dbPath routes a symlink to a non-git directory to the real path database',
+  { skip: process.platform === 'win32' && 'directory symlinks need privilege on Windows' },
+  () => {
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'kindling-link-')));
+    const home = join(base, 'home');
+    const real = join(base, 'p');
+    const link = join(base, 'plink');
+    mkdirSync(home);
+    mkdirSync(real);
+    symlinkSync(real, link, 'dir');
+    withEnv({ ...ROUTING_ENV, HOME: home, USERPROFILE: home }, () => {
+      assert.equal(projectRoot(link), real);
+      assert.equal(projectRoot(real), real);
+      assert.equal(dbPath(link), dbPath(real));
+      assert.equal(dbPath(link), hashedDb(home, real));
+    });
+  },
+);
+
+test('dbPath for a git repository still hashes the raw toplevel', () => {
+  const base = mkdtempSync(join(tmpdir(), 'kindling-gitdb-'));
+  const home = join(base, 'home');
+  mkdirSync(home);
+  const repo = initRepo(base, 'repo');
+  const nested = join(repo, 'src');
+  mkdirSync(nested);
+  withEnv({ ...ROUTING_ENV, HOME: home, USERPROFILE: home }, () => {
+    const top = isolatedToplevel(repo);
+    assert.equal(dbPath(nested), hashedDb(home, top));
+    assert.equal(dbPath(repo), hashedDb(home, top));
+  });
+});
+
+test('projectRoot falls back to the lexical path when the directory is missing', () => {
+  const base = mkdtempSync(join(tmpdir(), 'kindling-missing-'));
+  const missing = join(base, 'does', 'not', 'exist');
+  withEnv(ROUTING_ENV, () => {
+    assert.equal(projectRoot(missing), resolve(missing));
+  });
+});
+
+test('projectRoot honours KINDLING_REPO_ROOT set to the filesystem root', () => {
+  const fsRoot = resolve('/');
+  const cwd = mkdtempSync(join(tmpdir(), 'kindling-fsroot-'));
+  withEnv({ ...ROUTING_ENV, KINDLING_REPO_ROOT: fsRoot }, () => {
+    assert.equal(projectRoot(cwd), fsRoot);
+  });
+});
+
+test('path.resolve matches the shared normalize vectors', () => {
+  for (const { input, expected } of VECTORS.normalize.posix) {
+    assert.equal(posix.resolve(input), expected, `posix ${input}`);
+  }
+  for (const { input, expected } of VECTORS.normalize.win32) {
+    assert.equal(win32.resolve(input), expected, `win32 ${input}`);
+  }
+});
+
+test('realpathSync.native never returns a verbatim prefix the vectors strip', () => {
+  // The Rust resolver strips `\\?\X:` and `\\?\UNC\` from its canonical path to
+  // match what realpathSync.native returns; every stripped form is plain.
+  for (const row of VECTORS.stripVerbatim) {
+    if (row.expected !== null) assert.ok(!row.expected.startsWith('\\\\?\\'), row.input);
+  }
+  assert.ok(!realpathSync.native(tmpdir()).startsWith('\\\\?\\'));
 });
 
 test('memory-search finds seeded content', { skip }, () => {

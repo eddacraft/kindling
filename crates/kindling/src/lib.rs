@@ -98,7 +98,8 @@ pub fn resolve_db_path(explicit: Option<&str>) -> Result<PathBuf, CliError> {
 
 /// The project root for the current working directory, resolved exactly as the
 /// hooks resolve it: `KINDLING_REPO_ROOT` when cwd is inside it, else the Git
-/// toplevel, else cwd (see [`hook::project::project_root`]).
+/// toplevel, else the canonical cwd (see [`hook::project::project_root`] and
+/// [`kindling_client::resolve_project_root`]).
 ///
 /// Both the embedded ([`resolve_db_path`]) and daemon ([`build_client`]) paths
 /// route through here, so a CLI run from a repository subdirectory opens the
