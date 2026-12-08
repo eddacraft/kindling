@@ -62,7 +62,7 @@ The `kindling` binary provides:
 - CLI commands for logging, searching, capsules, pins, export/import, status and stats.
 - An interactive memory browser via `kindling tui`, built with `eddacraft-tui`.
 - A daemon entry point via `kindling serve`.
-- Hook support for Claude Code session capture.
+- Hook support for Claude Code session capture. If the daemon can't be reached, a capture hook keeps its event in the project's hook spool (`~/.kindling/projects/<project-hash>/hook-spool.ndjson`) and the next hook replays it; `kindling spool status` shows the backlog.
 - Local SQLite-backed project memory.
 
 ## Building Rust integrations?

@@ -419,14 +419,23 @@ pub struct DemoArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum SpoolCommand {
-    /// Show spool status for a spool file.
+    /// Show spool status for a spool file (default: this project's Claude Code
+    /// hook spool).
     Status(SpoolStatusArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct SpoolStatusArgs {
-    /// Path to the NDJSON spool file to inspect.
-    #[arg(long, value_name = "path")]
+    /// Path to the NDJSON spool file to inspect. Defaults to the current
+    /// project's Claude Code hook spool
+    /// (`~/.kindling/projects/<project id>/hook-spool.ndjson`). An empty value
+    /// means the default.
+    #[arg(
+        long,
+        value_name = "path",
+        default_value = "",
+        hide_default_value = true
+    )]
     pub spool_path: String,
 
     /// Output as JSON.

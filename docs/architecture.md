@@ -279,7 +279,7 @@ kindling export | import
 kindling demo   [--reset]
 kindling browse [--output <path>] [--no-open]
 kindling tui    [--db <path>]
-kindling spool status --spool-path <path> [--json]
+kindling spool status [--spool-path <path>] [--json]   # default: this project's hook spool
 kindling serve  [--socket ~/.kindling/kindling.sock]
                 [--idle-timeout 1800] [--daemonize] [--kindling-home <dir>]
 kindling hook   <type>
@@ -296,14 +296,42 @@ observation id to `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<to
 (namespace `763d83a8-fae6-4fde-b246-2454b1e374d2`, fixed) when the payload
 carries both values. The service's id dedup keeps the first stored row, so a
 re-delivered event is stored once and a re-send cannot replace it. Every other
-hook observation gets a server-assigned random id. Rows stored before this rule
-keep their ids.
+hook observation gets a random v4 id, assigned by the hook before its first
+attempt so a spooled copy replays under the same id (see the hook spool,
+below). Rows stored before this rule keep their ids.
 
 **Hook scope:** capture hooks store the project root as the observation's
 `repoId` and the raw working directory as `provenance.cwd`, so work captured
 in a subdirectory belongs to its project. `session-start` requests context
 with `scopeIds: {}`, reading the whole project database, so rows stored before
 this rule (whose `repoId` is the raw working directory) are recalled too.
+
+**Hook spool (#346):** the capture hooks (`post-tool-use`,
+`post-tool-use-failure`, `user-prompt-submit`, `subagent-stop`) append through
+a `SpooledClient` on `<kindling home>/projects/<project id>/hook-spool.ndjson`
+with the cross-process lock, a 1.5 s drain budget, a 2 s request timeout and
+an 8 MiB / 7-day retention cap. The hook has one deadline, 4.5 s after it
+starts, half a second inside Claude Code's 5 s limit: the capsule lookup, the
+spooled append (`SpooledClient::append_observation_with_deadline`, which stops
+network work 300 ms before it and caps every lock wait at the time left) and
+any direct fallback all end by it. Only file I/O can run past it: a drain
+parses the whole spool before replaying and rewrites it after, which grows
+with the spool and the host's load. With a backlog of several MB on a heavily
+loaded host, that can take a hook past Claude Code's limit: Claude Code then
+kills it, the backlog survives, but that hook's own event can be lost (see the
+CHANGELOG). When the daemon is unreachable, stalls, or is overloaded while a
+backlog drains, the event is masked with the service's own
+`sanitize_observation_with_evidence` and spooled, and the hook still exits 0.
+The next capture hook that reaches the daemon replays the backlog in order
+before its own event. Each event carries its id (the #345 id, or a v4 id set
+before the first attempt) and its capture `ts`, so a replay is stored once,
+at the time it happened, and a replay of a row forgotten in between stays
+redacted. If the capsule lookup already found the daemon unreachable, the
+event is spooled without a second spawn attempt. If the spool itself fails
+(an I/O error), the hook sends the event directly. With a healthy daemon and
+an empty spool, no file is written. `kindling spool status` with no
+`--spool-path` reports this spool for the current project. Session start,
+stop, session end and pre-compact are not spooled.
 
 The namespace and the key format are a permanent contract: changing either
 re-keys every hook id, so events from older and newer kindling versions would

@@ -135,13 +135,15 @@
 //! When the daemon answers a replay with an error that isn't a connectivity
 //! failure, the entry's failure is counted in the `.status.json` sidecar
 //! (`replayFailures`, by observation id). A `4xx` (other than `408` and `429`),
-//! or a third failure of any other kind (`5xx`, an undecodable response), moves
-//! the entry to `<spool>.dead.ndjson` (mode `0600`, same format as the spool)
-//! and counts it in [`SpoolLossCounters::dead_lettered`]; the drain carries on
-//! with the next entry. Before that, the drain stops and keeps the entry at the
-//! head, so order is kept. A connectivity failure stops the drain without
-//! counting. A client-wide error (`SchemaMismatch`, `InvalidRequest`, `Io`) is
-//! not the entry's fault: it stops the drain uncounted.
+//! or a third failure of any other kind (another `5xx`, an undecodable
+//! response), moves the entry to `<spool>.dead.ndjson` (mode `0600`, same
+//! format as the spool) and counts it in [`SpoolLossCounters::dead_lettered`];
+//! the drain carries on with the next entry. Before that, the drain stops and
+//! keeps the entry at the head, so order is kept. A connectivity failure, or a
+//! `502`, `503` or `504` (a daemon that is up but overloaded), stops the drain
+//! without counting, so a busy daemon never dead-letters a valid entry. A
+//! client-wide error (`SchemaMismatch`, `InvalidRequest`, `Io`) is not the
+//! entry's fault: it stops the drain uncounted.
 //!
 //! A rejected backlog entry never fails `append_observation`: the new
 //! observation is still delivered or spooled. [`SpooledClient::flush`] still
@@ -202,6 +204,7 @@ use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -224,6 +227,15 @@ const SIDECAR_LOCK_WAIT: Duration = Duration::from_millis(100);
 /// Failed replays of one entry (non-connectivity errors) before it is moved
 /// to the dead-letter file.
 const DEAD_LETTER_AFTER: u32 = 3;
+/// Time a deadline-bound append keeps back from network work, so it can still
+/// spool its observation before the deadline. See
+/// [`SpooledClient::append_observation_with_deadline`].
+const SPOOL_RESERVE: Duration = Duration::from_millis(300);
+/// Less network time than this left: don't start a request.
+const MIN_NETWORK_WINDOW: Duration = Duration::from_millis(50);
+/// Less time than this left before a deadline: leave retention maintenance
+/// (deferrable) to a later call.
+const RETENTION_MIN_LEFT: Duration = Duration::from_secs(1);
 
 /// Live + on-disk spool observability snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,7 +360,7 @@ struct RuntimeState {
 /// the trim semantics. The cap *values* are the caller's policy (e.g. a
 /// downstream replacing a 7-day / 64 MiB sidecar wires those numbers here);
 /// kindling only provides the mechanism.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct SpoolConfig {
     /// Path to the append-only NDJSON spool file. Created on first spool.
@@ -365,6 +377,28 @@ pub struct SpoolConfig {
     pub process_lock: bool,
     /// Time budget for one drain; `None` (default) = unlimited.
     pub drain_budget: Option<Duration>,
+    /// Applied to each observation just before it is written to the spool;
+    /// `None` (default) writes it as given. See
+    /// [`with_entry_sanitizer`](Self::with_entry_sanitizer).
+    pub entry_sanitizer: Option<EntrySanitizer>,
+}
+
+/// A function that rewrites an observation before it is written to the spool
+/// (for example, to mask secrets the daemon would otherwise mask on receipt).
+/// See [`SpoolConfig::with_entry_sanitizer`].
+pub type EntrySanitizer = Arc<dyn Fn(&mut ObservationInput) + Send + Sync>;
+
+impl std::fmt::Debug for SpoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpoolConfig")
+            .field("spool_path", &self.spool_path)
+            .field("max_bytes", &self.max_bytes)
+            .field("max_age_ms", &self.max_age_ms)
+            .field("process_lock", &self.process_lock)
+            .field("drain_budget", &self.drain_budget)
+            .field("entry_sanitizer", &self.entry_sanitizer.is_some())
+            .finish()
+    }
 }
 
 impl SpoolConfig {
@@ -376,7 +410,22 @@ impl SpoolConfig {
             max_age_ms: None,
             process_lock: false,
             drain_budget: None,
+            entry_sanitizer: None,
         }
+    }
+
+    /// Rewrite each observation with `sanitizer` just before it is written
+    /// to the spool file. It runs only on that path: an observation the
+    /// daemon accepts directly, and a replay of an entry already spooled,
+    /// never pass through it. It runs after the id is assigned, so it sees
+    /// the id the entry is replayed under; it should not change that id.
+    ///
+    /// Use it to give spooled data the same protection the daemon applies on
+    /// receipt (the Claude Code hooks mask secrets with it), so a spool file
+    /// at rest holds no more than the database would. Default: none.
+    pub fn with_entry_sanitizer(mut self, sanitizer: EntrySanitizer) -> Self {
+        self.entry_sanitizer = Some(sanitizer);
+        self
     }
 
     /// Coordinate with other processes on the same spool path through
@@ -514,6 +563,18 @@ pub struct SpooledClient {
     drain_lock: Mutex<()>,
     /// Time budget for one drain. See [`SpoolConfig::with_drain_budget`].
     drain_budget: Option<Duration>,
+    /// See [`SpoolConfig::with_entry_sanitizer`].
+    entry_sanitizer: SanitizerSlot,
+}
+
+/// [`SpoolConfig::entry_sanitizer`], kept so [`SpooledClient`] can stay
+/// `Debug`.
+struct SanitizerSlot(Option<EntrySanitizer>);
+
+impl std::fmt::Debug for SanitizerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(..)" } else { "None" })
+    }
 }
 
 impl SpooledClient {
@@ -542,6 +603,7 @@ impl SpooledClient {
             locks,
             drain_lock: Mutex::new(()),
             drain_budget: config.drain_budget,
+            entry_sanitizer: SanitizerSlot(config.entry_sanitizer),
             client,
             spool_path: config.spool_path,
             max_bytes: config.max_bytes,
@@ -592,9 +654,56 @@ impl SpooledClient {
     /// the observation is counted in [`SpoolLossCounters::lost`].
     pub async fn append_observation(
         &self,
+        input: ObservationInput,
+        capsule_id: Option<Id>,
+        validate: Option<bool>,
+    ) -> Result<AppendOutcome, SpoolError> {
+        self.append_within(input, capsule_id, validate, Limit::NONE)
+            .await
+    }
+
+    /// [`append_observation`](Self::append_observation) that returns by
+    /// `deadline`, for a caller with a hard time limit (a hook the harness
+    /// kills after a few seconds).
+    ///
+    /// The steps are the same, with every wait bounded by the time left:
+    ///
+    /// - Network work (the health probe, each replay, the observation's own
+    ///   request) stops 300 ms before `deadline`: each request is cut off at
+    ///   the smaller of the client's request timeout and the network time
+    ///   left, and a request cut off counts as a connectivity failure. The
+    ///   configured drain budget is shortened the same way.
+    /// - With less than 50 ms of network time left, nothing is sent: the
+    ///   observation is spooled (behind any backlog), and the next call
+    ///   replays it.
+    /// - Every wait for `<spool>.lock` (spool append, retention, sidecar) is
+    ///   capped at the time left. Retention maintenance, which can wait,
+    ///   is skipped when less than 1 s is left.
+    ///
+    /// So the observation is delivered or spooled, or the call fails, by
+    /// `deadline`, except for file I/O, which no check interrupts: a drain
+    /// reads the whole spool before it replays and re-reads and rewrites it
+    /// after, and retention maintenance (started only with 1 s or more left)
+    /// reads it too. That time grows with the spool's size and the host's
+    /// load. Waits for another task using this same `SpooledClient` are not
+    /// bounded either.
+    pub async fn append_observation_with_deadline(
+        &self,
+        input: ObservationInput,
+        capsule_id: Option<Id>,
+        validate: Option<bool>,
+        deadline: Instant,
+    ) -> Result<AppendOutcome, SpoolError> {
+        self.append_within(input, capsule_id, validate, Limit(Some(deadline)))
+            .await
+    }
+
+    async fn append_within(
+        &self,
         mut input: ObservationInput,
         capsule_id: Option<Id>,
         validate: Option<bool>,
+        limit: Limit,
     ) -> Result<AppendOutcome, SpoolError> {
         // Stable id BEFORE any try/spool, so replay is idempotent on id.
         if input.id.is_none() {
@@ -606,16 +715,20 @@ impl SpooledClient {
         // If the drain can't reach the daemon, this new entry will spool behind
         // it below, still in order.
         if self.has_backlog()? {
-            if self.connectivity_retry_deferred() {
-                self.maintain_retention_if_due().await?;
-                return self.spool_observation(input, capsule_id, validate).await;
+            if self.connectivity_retry_deferred() || limit.network_spent() {
+                self.maintain_retention_if_due(limit).await?;
+                return self
+                    .spool_observation(input, capsule_id, validate, limit)
+                    .await;
             }
-            match self.client.health().await {
+            match limit.request(self.client.health()).await {
                 Ok(_) => {}
                 Err(err) if is_connectivity_error(&err) => {
-                    self.record_connectivity_error(&err).await;
-                    self.maintain_retention_if_due().await?;
-                    return self.spool_observation(input, capsule_id, validate).await;
+                    self.record_connectivity_error(&err, limit).await;
+                    self.maintain_retention_if_due(limit).await?;
+                    return self
+                        .spool_observation(input, capsule_id, validate, limit)
+                        .await;
                 }
                 Err(err) => return Err(SpoolError::Client(err)),
             }
@@ -624,29 +737,99 @@ impl SpooledClient {
             // entry is the entry's problem, not this observation's; only a
             // client-wide error surfaces. If another drain is running, the
             // daemon is up: deliver directly rather than queue behind it.
-            let drain = self.drain().await?;
+            let drain = self.drain(limit).await?;
             if !drain.skipped {
                 if let Some(DrainStop::ClientWide(err)) = drain.stop {
                     return Err(SpoolError::Client(err));
                 }
                 if drain.report.remaining > 0 {
-                    return self.spool_observation(input, capsule_id, validate).await;
+                    return self
+                        .spool_observation(input, capsule_id, validate, limit)
+                        .await;
                 }
             }
         }
 
-        match self
-            .client
-            .append_observation(input.clone(), capsule_id.clone(), validate)
+        if limit.network_spent() {
+            return self
+                .spool_observation(input, capsule_id, validate, limit)
+                .await;
+        }
+        match limit
+            .request(
+                self.client
+                    .append_observation(input.clone(), capsule_id.clone(), validate),
+            )
             .await
         {
             Ok(result) => Ok(AppendOutcome::Delivered(Box::new(result))),
             Err(err) if is_connectivity_error(&err) => {
-                self.record_connectivity_error(&err).await;
-                self.spool_observation(input, capsule_id, validate).await
+                self.record_connectivity_error(&err, limit).await;
+                self.spool_observation(input, capsule_id, validate, limit)
+                    .await
             }
             Err(err) => Err(SpoolError::Client(err)),
         }
+    }
+
+    /// Spool an observation without trying the daemon, for a caller that
+    /// has just seen it unreachable (`cause`, typically
+    /// [`ClientError::Unavailable`] or [`ClientError::Http`] from another
+    /// request).
+    ///
+    /// Like [`append_observation`](Self::append_observation) it assigns a v4
+    /// id when `input.id` is `None`, applies retention, records `cause` as
+    /// the spool's last error and backs off the next opportunistic drain. It
+    /// sends nothing and does not drain: the backlog is replayed by a later
+    /// `append_observation` or [`flush`](Self::flush). This saves a second
+    /// connect (and daemon spawn) attempt when the caller already knows the
+    /// daemon is down.
+    ///
+    /// Returns [`AppendOutcome::Spooled`], or the spool error when the
+    /// observation could not be written (it is then counted in
+    /// [`SpoolLossCounters::lost`]).
+    pub async fn spool_after_failure(
+        &self,
+        input: ObservationInput,
+        capsule_id: Option<Id>,
+        validate: Option<bool>,
+        cause: &ClientError,
+    ) -> Result<AppendOutcome, SpoolError> {
+        self.spool_after_failure_within(input, capsule_id, validate, cause, Limit::NONE)
+            .await
+    }
+
+    /// [`spool_after_failure`](Self::spool_after_failure) that returns by
+    /// `deadline`: lock waits are capped at the time left, and retention
+    /// maintenance is skipped when less than 1 s is left. See
+    /// [`append_observation_with_deadline`](Self::append_observation_with_deadline).
+    pub async fn spool_after_failure_with_deadline(
+        &self,
+        input: ObservationInput,
+        capsule_id: Option<Id>,
+        validate: Option<bool>,
+        cause: &ClientError,
+        deadline: Instant,
+    ) -> Result<AppendOutcome, SpoolError> {
+        self.spool_after_failure_within(input, capsule_id, validate, cause, Limit(Some(deadline)))
+            .await
+    }
+
+    async fn spool_after_failure_within(
+        &self,
+        mut input: ObservationInput,
+        capsule_id: Option<Id>,
+        validate: Option<bool>,
+        cause: &ClientError,
+        limit: Limit,
+    ) -> Result<AppendOutcome, SpoolError> {
+        if input.id.is_none() {
+            input.id = Some(Uuid::new_v4().to_string());
+        }
+        self.record_connectivity_error(cause, limit).await;
+        self.maintain_retention_if_due(limit).await?;
+        self.spool_observation(input, capsule_id, validate, limit)
+            .await
     }
 
     /// Drain the spool into the daemon, in order.
@@ -677,7 +860,7 @@ impl SpooledClient {
     /// remainder is **trimmed** (oldest first) before the rewrite — see the
     /// crate-level *Retention* docs.
     pub async fn flush(&self) -> Result<FlushReport, SpoolError> {
-        let drain = self.drain().await?;
+        let drain = self.drain(Limit::NONE).await?;
         match drain.stop {
             Some(DrainStop::Rejected(err) | DrainStop::ClientWide(err)) => {
                 Err(SpoolError::Client(err))
@@ -687,11 +870,11 @@ impl SpooledClient {
     }
 
     /// Run one drain, unless another is already running (process lock only).
-    async fn drain(&self) -> Result<Drain, SpoolError> {
+    async fn drain(&self, limit: Limit) -> Result<Drain, SpoolError> {
         let Some(locks) = &self.locks else {
             // In-process only: hold the file mutex for the whole drain.
             let guard = self.file_lock.lock().await;
-            return self.drain_as_leader(Some(guard)).await;
+            return self.drain_as_leader(Some(guard), limit).await;
         };
         // The in-process leader first, then the cross-process one. Each is
         // tried once: a drain already running is left to finish.
@@ -704,11 +887,12 @@ impl SpooledClient {
             FileLock::Unavailable(message) => {
                 // Fail open: appends still work, but a drain rewrites the
                 // spool, and that never happens without the lock.
-                self.record_error(message, SIDECAR_LOCK_WAIT).await;
+                self.record_error(message, limit.wait(SIDECAR_LOCK_WAIT))
+                    .await;
                 return self.skipped_drain();
             }
         };
-        self.drain_as_leader(None).await
+        self.drain_as_leader(None, limit).await
     }
 
     fn skipped_drain(&self) -> Result<Drain, SpoolError> {
@@ -728,7 +912,15 @@ impl SpooledClient {
     /// is held for the whole drain. With the process lock, the snapshot and
     /// replay run unlocked (this process holds the drain lock) and only the
     /// commit takes the spool lock.
-    async fn drain_as_leader(&self, held: Option<MutexGuard<'_, ()>>) -> Result<Drain, SpoolError> {
+    ///
+    /// `limit` shortens the drain budget to the network time left and cuts
+    /// off each replay at it; the commit's lock wait is capped at the time
+    /// left (the re-read and rewrite after it are not bounded).
+    async fn drain_as_leader(
+        &self,
+        held: Option<MutexGuard<'_, ()>>,
+        limit: Limit,
+    ) -> Result<Drain, SpoolError> {
         let snapshot = read_spool(&self.spool_path)?;
         if snapshot.entries.is_empty() && snapshot.malformed == 0 {
             self.pending_count.store(0, Ordering::Release);
@@ -742,7 +934,11 @@ impl SpooledClient {
             });
         }
 
-        let deadline = self.drain_budget.map(|budget| Instant::now() + budget);
+        let budget_end = self.drain_budget.map(|budget| Instant::now() + budget);
+        let deadline = match (budget_end, limit.network_deadline()) {
+            (Some(budget_end), Some(network_end)) => Some(budget_end.min(network_end)),
+            (budget_end, network_end) => budget_end.or(network_end),
+        };
         let mut replayed = 0usize;
         let mut replay_attempts = 0u64;
         let mut dead_lettered = 0u64;
@@ -752,17 +948,17 @@ impl SpooledClient {
         let mut done: HashMap<String, usize> = HashMap::new();
 
         for entry in &snapshot.entries {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) || limit.network_spent()
+            {
                 break;
             }
             replay_attempts = replay_attempts.saturating_add(1);
-            let err = match self
-                .client
-                .append_observation(
+            let err = match limit
+                .request(self.client.append_observation(
                     entry.input.clone(),
                     entry.capsule_id.clone(),
                     entry.validate,
-                )
+                ))
                 .await
             {
                 Ok(_) => {
@@ -773,16 +969,22 @@ impl SpooledClient {
                 Err(err) => err,
             };
             if is_connectivity_error(&err) {
-                self.record_connectivity_error(&err).await;
+                self.record_connectivity_error(&err, limit).await;
                 break;
             }
             let failures = match rejection_kind(&err) {
+                Rejection::Overloaded => {
+                    // The daemon is up but can't take writes now: like an
+                    // outage, keep the entry and stop without counting it.
+                    self.record_connectivity_error(&err, limit).await;
+                    break;
+                }
                 Rejection::ClientWide => {
                     stop = Some(DrainStop::ClientWide(err));
                     break;
                 }
                 Rejection::Final => DEAD_LETTER_AFTER,
-                Rejection::Counted => self.count_replay_failure(entry_key(entry)).await,
+                Rejection::Counted => self.count_replay_failure(entry_key(entry), limit).await,
             };
             if failures < DEAD_LETTER_AFTER {
                 // Keep the entry at the head, in order, for the next drain.
@@ -797,7 +999,7 @@ impl SpooledClient {
                 Err(write_err) => {
                     self.record_error(
                         format!("spool dead-letter write failed: {write_err}"),
-                        SIDECAR_LOCK_WAIT,
+                        limit.wait(SIDECAR_LOCK_WAIT),
                     )
                     .await;
                     stop = Some(DrainStop::Rejected(err));
@@ -814,7 +1016,7 @@ impl SpooledClient {
                 _inproc: inproc,
                 file: None,
             },
-            None => self.lock_spool().await,
+            None => self.lock_spool(limit.wait(SPOOL_LOCK_WAIT)).await,
         };
         let commit = if guard.may_rewrite() {
             let current = read_spool(&self.spool_path)?;
@@ -871,7 +1073,7 @@ impl SpooledClient {
 
         if replay_attempts > 0 || dropped > 0 || malformed > 0 || lock_problem.is_some() {
             let pruned = lock_problem.is_none();
-            self.update_runtime(SIDECAR_LOCK_WAIT, |rt, delta| {
+            self.update_runtime(limit.wait(SIDECAR_LOCK_WAIT), |rt, delta| {
                 delta.replay_attempts = delta.replay_attempts.saturating_add(replay_attempts);
                 delta.dropped_count = delta.dropped_count.saturating_add(dropped as u64);
                 delta.malformed_dropped = delta.malformed_dropped.saturating_add(malformed as u64);
@@ -891,7 +1093,7 @@ impl SpooledClient {
         // successful flush: keep the error and retry deadline so opportunistic
         // appends stay on backoff while undelivered entries remain.
         if stop.is_none() && replayed > 0 && remaining == 0 {
-            self.record_successful_flush().await;
+            self.record_successful_flush(limit).await;
         }
 
         Ok(Drain {
@@ -905,8 +1107,8 @@ impl SpooledClient {
     }
 
     /// Count one more failed replay of the entry with `key`; returns the total.
-    async fn count_replay_failure(&self, key: String) -> u32 {
-        self.update_runtime(SIDECAR_LOCK_WAIT, |rt, _| {
+    async fn count_replay_failure(&self, key: String, limit: Limit) -> u32 {
+        self.update_runtime(limit.wait(SIDECAR_LOCK_WAIT), |rt, _| {
             let failures = rt.replay_failures.entry(key).or_insert(0);
             *failures = failures.saturating_add(1);
             *failures
@@ -920,11 +1122,12 @@ impl SpooledClient {
     }
 
     /// Exclusive access to the spool file: the in-process mutex, then (with
-    /// the process lock) `<spool>.lock`, waiting up to 500 ms for it.
-    async fn lock_spool(&self) -> SpoolGuard<'_> {
+    /// the process lock) `<spool>.lock`, waiting up to `wait` for it
+    /// ([`SPOOL_LOCK_WAIT`], or less before a deadline).
+    async fn lock_spool(&self, wait: Duration) -> SpoolGuard<'_> {
         let inproc = self.file_lock.lock().await;
         let file = match &self.locks {
-            Some(locks) => Some(lock_file_within(&locks.lock, SPOOL_LOCK_WAIT).await),
+            Some(locks) => Some(lock_file_within(&locks.lock, wait).await),
             None => None,
         };
         SpoolGuard {
@@ -982,17 +1185,18 @@ impl SpooledClient {
         state.delta.applied_to(&state.base)
     }
 
-    async fn record_connectivity_error(&self, err: &ClientError) {
+    async fn record_connectivity_error(&self, err: &ClientError, limit: Limit) {
         self.retry_after_ms.store(
             now_ms().saturating_add(CONNECTIVITY_RETRY_BACKOFF_MS),
             Ordering::Release,
         );
-        self.record_error(err.to_string(), SIDECAR_LOCK_WAIT).await;
+        self.record_error(err.to_string(), limit.wait(SIDECAR_LOCK_WAIT))
+            .await;
     }
 
-    async fn record_successful_flush(&self) {
+    async fn record_successful_flush(&self, limit: Limit) {
         self.retry_after_ms.store(0, Ordering::Release);
-        self.update_runtime(SIDECAR_LOCK_WAIT, |rt, _| {
+        self.update_runtime(limit.wait(SIDECAR_LOCK_WAIT), |rt, _| {
             rt.last_flush_time_ms = Some(now_ms());
             rt.last_error = None;
         })
@@ -1084,14 +1288,19 @@ impl SpooledClient {
     /// opened or locked): the entry is still appended. A lock busy for 500 ms
     /// is an error and nothing is written, since another process may be
     /// rewriting the file and the append would be lost with the old file.
-    async fn append_to_spool(&self, entry: &SpoolEntry) -> Result<Option<String>, SpoolError> {
-        let guard = self.lock_spool().await;
+    async fn append_to_spool(
+        &self,
+        entry: &SpoolEntry,
+        limit: Limit,
+    ) -> Result<Option<String>, SpoolError> {
+        let wait = limit.wait(SPOOL_LOCK_WAIT);
+        let guard = self.lock_spool(wait).await;
         if let Some(FileLock::Busy) = guard.file {
             return Err(SpoolError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
                     "spool lock busy for {} ms; observation not spooled",
-                    SPOOL_LOCK_WAIT.as_millis()
+                    wait.as_millis()
                 ),
             )));
         }
@@ -1108,20 +1317,25 @@ impl SpooledClient {
 
     async fn spool_observation(
         &self,
-        input: ObservationInput,
+        mut input: ObservationInput,
         capsule_id: Option<Id>,
         validate: Option<bool>,
+        limit: Limit,
     ) -> Result<AppendOutcome, SpoolError> {
+        if let Some(sanitize) = &self.entry_sanitizer.0 {
+            sanitize(&mut input);
+        }
         let entry = SpoolEntry {
             input,
             capsule_id,
             validate,
             spooled_at: Some(now_ms()),
         };
-        match self.append_to_spool(&entry).await {
+        match self.append_to_spool(&entry, limit).await {
             Ok(None) => Ok(AppendOutcome::Spooled),
             Ok(Some(problem)) => {
-                self.record_error(problem, SIDECAR_LOCK_WAIT).await;
+                self.record_error(problem, limit.wait(SIDECAR_LOCK_WAIT))
+                    .await;
                 Ok(AppendOutcome::Spooled)
             }
             Err(err) => {
@@ -1132,7 +1346,7 @@ impl SpooledClient {
                 let wait = if busy {
                     Duration::ZERO
                 } else {
-                    SIDECAR_LOCK_WAIT
+                    limit.wait(SIDECAR_LOCK_WAIT)
                 };
                 let message = format!("observation lost: {err}");
                 self.update_runtime(wait, |rt, delta| {
@@ -1166,13 +1380,20 @@ impl SpooledClient {
         Ok(false)
     }
 
-    async fn maintain_retention_if_due(&self) -> Result<(), SpoolError> {
+    /// Trim the spool to its retention caps when a check is due. Before a
+    /// deadline with less than [`RETENTION_MIN_LEFT`] left, it is skipped
+    /// (a later call does it), and the lock waits are capped at the time
+    /// left.
+    async fn maintain_retention_if_due(&self, limit: Limit) -> Result<(), SpoolError> {
+        if limit.short() {
+            return Ok(());
+        }
         let now = now_ms();
         if !self.retention_maintenance_due(now)? {
             return Ok(());
         }
 
-        let guard = self.lock_spool().await;
+        let guard = self.lock_spool(limit.wait(SPOOL_LOCK_WAIT)).await;
         if !guard.may_rewrite() {
             // A trim rewrites the spool; without the lock, skip it this time.
             return Ok(());
@@ -1197,7 +1418,7 @@ impl SpooledClient {
         }
         drop(guard);
         self.last_retention_check_ms.store(now, Ordering::Release);
-        self.update_runtime(SIDECAR_LOCK_WAIT, |rt, delta| {
+        self.update_runtime(limit.wait(SIDECAR_LOCK_WAIT), |rt, delta| {
             delta.dropped_count = delta.dropped_count.saturating_add(dropped as u64);
             delta.malformed_dropped = delta
                 .malformed_dropped
@@ -1206,6 +1427,74 @@ impl SpooledClient {
         })
         .await;
         Ok(())
+    }
+}
+
+/// The deadline of one deadline-bound call
+/// ([`SpooledClient::append_observation_with_deadline`]); [`Limit::NONE`] for
+/// the calls without one, which keep the configured waits.
+#[derive(Clone, Copy)]
+struct Limit(Option<Instant>);
+
+impl Limit {
+    const NONE: Self = Self(None);
+
+    /// Time left before the deadline (`None`: no deadline).
+    fn left(self) -> Option<Duration> {
+        self.0
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// `configured`, capped at the time left.
+    fn wait(self, configured: Duration) -> Duration {
+        self.left().map_or(configured, |left| configured.min(left))
+    }
+
+    /// When network work stops: [`SPOOL_RESERVE`] before the deadline, kept
+    /// for spooling the observation.
+    fn network_deadline(self) -> Option<Instant> {
+        self.0.map(|deadline| {
+            deadline
+                .checked_sub(SPOOL_RESERVE)
+                .unwrap_or_else(Instant::now)
+        })
+    }
+
+    /// Network time left (`None`: no deadline).
+    fn network_left(self) -> Option<Duration> {
+        self.network_deadline()
+            .map(|end| end.saturating_duration_since(Instant::now()))
+    }
+
+    /// Too little network time left to start a request.
+    fn network_spent(self) -> bool {
+        self.network_left()
+            .is_some_and(|left| left < MIN_NETWORK_WINDOW)
+    }
+
+    /// Too little time left for retention maintenance, which can wait.
+    fn short(self) -> bool {
+        self.left().is_some_and(|left| left < RETENTION_MIN_LEFT)
+    }
+
+    /// Run one request within the network time left. Running out reads as a
+    /// transport error, so the caller treats it like any connectivity
+    /// failure (and spools); a request the daemon did get is deduplicated
+    /// by id on replay.
+    async fn request<T>(
+        self,
+        call: impl std::future::Future<Output = Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        let Some(left) = self.network_left() else {
+            return call.await;
+        };
+        match tokio::time::timeout(left, call).await {
+            Ok(result) => result,
+            Err(_) => Err(ClientError::Http(format!(
+                "no answer before the append deadline ({} ms left for the request)",
+                left.as_millis()
+            ))),
+        }
     }
 }
 
@@ -1231,6 +1520,10 @@ enum DrainStop {
 
 /// How a non-connectivity replay error is handled.
 enum Rejection {
+    /// The daemon is up but overloaded or unreachable behind a proxy (`502`,
+    /// `503`, `504`): stop the drain like a connectivity failure, count
+    /// nothing.
+    Overloaded,
     /// Not the entry's fault: stop the drain, count nothing.
     ClientWide,
     /// Count a failure; dead-letter on the third.
@@ -1241,6 +1534,9 @@ enum Rejection {
 
 fn rejection_kind(err: &ClientError) -> Rejection {
     match err {
+        ClientError::Api {
+            status: 502..=504, ..
+        } => Rejection::Overloaded,
         // 408 and 429 are about timing, not the entry.
         ClientError::Api { status, .. }
             if (400..500).contains(status) && *status != 408 && *status != 429 =>
@@ -1784,5 +2080,40 @@ mod trim_tests {
         let kept = trim_entries(input.clone(), Some(each * 2), Some(100), 1_000);
         assert_eq!(contents(&kept), vec!["d", "e"]);
         assert_is_suffix(&input, &kept);
+    }
+
+    fn api(status: u16) -> ClientError {
+        ClientError::Api {
+            status,
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn overloaded_statuses_are_never_counted() {
+        for status in [502, 503, 504] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Overloaded),
+                "{status}"
+            );
+        }
+        for status in [500, 501, 505, 507] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Counted),
+                "{status}"
+            );
+        }
+        for status in [408, 429] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Counted),
+                "{status}"
+            );
+        }
+        for status in [400, 404, 409, 422] {
+            assert!(
+                matches!(rejection_kind(&api(status)), Rejection::Final),
+                "{status}"
+            );
+        }
     }
 }

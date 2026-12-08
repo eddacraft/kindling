@@ -89,6 +89,8 @@ impl Daemon {
         let child = Command::new(exe)
             .arg("hook")
             .arg(hook_type)
+            // A test HOME, so a hook spool (#346) never lands in the real one.
+            .env("HOME", &self.kindling_home)
             .env("KINDLING_SOCK", socket_path)
             .env("KINDLING_REPO_ROOT", REPO_ROOT)
             .env("TZ", "UTC")
@@ -107,6 +109,21 @@ impl Daemon {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         (output.status.success(), stdout, stderr)
+    }
+
+    /// Make the daemon open `REPO_ROOT`'s database with one capsule lookup,
+    /// as a hook's first request would, with no time limit.
+    async fn warm_project(&self) {
+        let mut config = kindling_client::ClientConfig::defaults().expect("client config");
+        config.socket_path = self.socket_path.clone();
+        config.project_root = REPO_ROOT.to_string();
+        config.spawn = kindling_client::Spawner::custom(|| {
+            Err(std::io::Error::other("e2e: never spawn a daemon"))
+        });
+        kindling_client::Client::with_config(config)
+            .get_open_capsule("warm-up")
+            .await
+            .expect("warm the project database");
     }
 
     async fn join(self) {
@@ -316,6 +333,10 @@ async fn subagent_stop_stores_last_assistant_message() {
 #[tokio::test]
 async fn subagent_stop_wrong_typed_agent_field_still_captures() {
     let daemon = Daemon::start().await;
+    // This test asserts stderr exactly. Open the project database first, so
+    // the hook's 500 ms capsule lookup never races the daemon's first open on
+    // a slow machine and logs an extra timeout warning.
+    daemon.warm_project().await;
 
     let cases = [
         (
@@ -1156,6 +1177,9 @@ enum LookupFault {
     Error,
     /// Hold the connection and never answer.
     Stall,
+    /// Answer the lookup normally, but hold `GET /v1/health` open and never
+    /// answer it.
+    StallHealth,
 }
 
 /// A proxy socket in front of the daemon that breaks `GET /v1/capsules/open`
@@ -1179,7 +1203,13 @@ async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: Lookup
                         Ok(n) => head.extend_from_slice(&buf[..n]),
                     }
                 }
-                if head.starts_with(b"GET /v1/capsules/open") {
+                if matches!(fault, LookupFault::StallHealth) && head.starts_with(b"GET /v1/health")
+                {
+                    std::future::pending::<()>().await;
+                }
+                if !matches!(fault, LookupFault::StallHealth)
+                    && head.starts_with(b"GET /v1/capsules/open")
+                {
                     if let LookupFault::Stall = fault {
                         // Hold the connection open without ever answering.
                         std::future::pending::<()>().await;
@@ -2341,6 +2371,16 @@ async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
         stderr.contains("timed out after"),
         "hook should log the request timeout, got: {stderr}"
     );
+    // #346: the event is not lost: it waits in the hook spool for replay.
+    assert!(
+        stderr.contains("spooled: daemon unreachable"),
+        "hook should spool the event, got: {stderr}"
+    );
+    assert_eq!(
+        spool_entries(&hook_spool(home.path())).len(),
+        1,
+        "the stalled event is spooled"
+    );
 }
 
 // ---- Project-scoped recall (#343) -------------------------------------------
@@ -2476,6 +2516,408 @@ async fn compact_and_resume_inject_subdirectory_pins_and_summaries() {
             "{source}: summary missing: {ctx}"
         );
     }
+
+    daemon.join().await;
+}
+
+// ---- Hook spool (#346) --------------------------------------------------------
+
+/// The hook spool for `REPO_ROOT` under `home` (the hook's `HOME`).
+fn hook_spool(home: &Path) -> PathBuf {
+    home.join(".kindling")
+        .join("projects")
+        .join(kindling_store::project_id(REPO_ROOT))
+        .join("hook-spool.ndjson")
+}
+
+/// The parsed lines of an NDJSON spool file (none when it is missing).
+fn spool_entries(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("spool line is JSON"))
+        .collect()
+}
+
+/// `(id, ts)` of a spool entry's observation.
+fn spooled_id_ts(entry: &Value) -> (String, i64) {
+    let id = entry["input"]["id"]
+        .as_str()
+        .expect("spooled id")
+        .to_string();
+    let ts = entry["input"]["ts"].as_i64().expect("spooled ts");
+    (id, ts)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// Run `kindling hook <hook_type>` with `HOME=home`, the daemon socket
+/// `socket`, and `KINDLING_BIN` pointing at a binary that does not exist, so
+/// a hook that finds no daemon cannot start one. Returns (exit_ok, stderr).
+async fn run_hook_with_home(
+    home: &Path,
+    socket: &Path,
+    hook_type: &str,
+    stdin_json: &str,
+) -> (bool, String) {
+    let child = Command::new(env!("CARGO_BIN_EXE_kindling"))
+        .arg("hook")
+        .arg(hook_type)
+        .env("HOME", home)
+        .env("KINDLING_SOCK", socket)
+        .env("KINDLING_REPO_ROOT", REPO_ROOT)
+        .env("KINDLING_BIN", home.join("no-such-kindling"))
+        .env("TZ", "UTC")
+        .env_remove("KINDLING_MAX_CONTEXT")
+        .env_remove("KINDLING_DB_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn kindling hook");
+    let output = output_within(child, stdin_json.as_bytes(), HOOK_TIMEOUT)
+        .await
+        .unwrap_or_else(|| panic!("hook {hook_type} timed out"));
+    assert!(
+        output.stdout.is_empty(),
+        "a capture hook prints nothing on stdout"
+    );
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A capture hook with no daemon reachable, as the hook would see it during
+/// an outage. Asserts it exits 0 and says it spooled.
+async fn run_hook_during_outage(home: &Path, hook_type: &str, stdin_json: &str) {
+    let socket = home.join("no-daemon.sock");
+    let (ok, stderr) = run_hook_with_home(home, &socket, hook_type, stdin_json).await;
+    assert!(ok, "{hook_type} exits 0 during an outage");
+    assert!(
+        stderr.contains("spooled: daemon unreachable"),
+        "{hook_type}: {stderr}"
+    );
+}
+
+/// #346: during an outage every capture hook exits 0 and keeps its event in
+/// the project's hook spool, masked, with a stable id and its capture time.
+/// The first capture hook that reaches the daemon afterwards replays the
+/// backlog: each spooled event is stored exactly once, with its capture
+/// `ts`, and a stale copy of the spool replayed again stores nothing twice.
+#[tokio::test]
+async fn outage_events_spool_and_replay_once_with_their_capture_time() {
+    let home = tempfile::tempdir().unwrap();
+    let token = format!("ghp_{}", "a".repeat(36));
+    let before = now_ms();
+    for (hook_type, extra) in capture_events() {
+        let mut payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        if hook_type == "user-prompt-submit" {
+            payload["prompt"] = json!(format!("deploy with {token}"));
+        }
+        run_hook_during_outage(home.path(), hook_type, &payload.to_string()).await;
+    }
+    let after = now_ms();
+
+    let spool = hook_spool(home.path());
+    let raw = std::fs::read_to_string(&spool).expect("the hook spool was written");
+    assert!(!raw.contains(&token), "the fake secret is masked on disk");
+    assert!(raw.contains("[REDACTED]"), "{raw}");
+    let entries = spool_entries(&spool);
+    assert_eq!(entries.len(), 4, "one entry per capture hook: {raw}");
+    let spooled: Vec<(String, i64)> = entries.iter().map(spooled_id_ts).collect();
+    for (id, ts) in &spooled {
+        assert!(!id.is_empty());
+        assert!(
+            (before..=after).contains(ts),
+            "ts {ts} is the capture time ({before}..={after})"
+        );
+    }
+    let stale = raw.clone();
+
+    // The daemon comes back, later than every capture.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let daemon = Daemon::start().await;
+    let replayed_after = now_ms();
+    let prompt = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "back online" });
+    let (ok, stderr) = run_hook_with_home(
+        home.path(),
+        &daemon.socket_path,
+        "user-prompt-submit",
+        &prompt.to_string(),
+    )
+    .await;
+    assert!(ok, "the replaying hook exits 0");
+    assert!(!stderr.contains("spooled"), "{stderr}");
+    assert!(spool_entries(&spool).is_empty(), "the spool is drained");
+
+    let store = daemon.open_store();
+    for (id, ts) in &spooled {
+        let row = store
+            .get_observation_by_id(id)
+            .expect("look up a replayed row")
+            .unwrap_or_else(|| panic!("spooled {id} was replayed"));
+        assert_eq!(row.ts, *ts, "{id} keeps its capture time");
+        assert!(row.ts < replayed_after);
+        assert!(!row.content.contains(&token));
+    }
+    assert_eq!(all_observations(&daemon).len(), 5, "4 replayed + 1 new");
+
+    // A stale copy of the spool (a crash before the drain's rewrite) is
+    // replayed by the next hook and stores nothing twice.
+    std::fs::write(&spool, stale).unwrap();
+    let (ok, _) = run_hook_with_home(
+        home.path(),
+        &daemon.socket_path,
+        "user-prompt-submit",
+        &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "again" }).to_string(),
+    )
+    .await;
+    assert!(ok);
+    assert!(
+        spool_entries(&spool).is_empty(),
+        "the stale copy is drained"
+    );
+    assert_eq!(
+        all_observations(&daemon).len(),
+        6,
+        "each spooled id is stored once"
+    );
+
+    daemon.join().await;
+}
+
+/// #346: two capture hooks running at once during an outage (parallel tool
+/// calls) leave exactly two spool entries.
+#[tokio::test]
+async fn concurrent_outage_hooks_leave_two_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let first = tool_event(SESSION, Some("toolu_par_1"), "one").to_string();
+    let second = tool_event(SESSION, Some("toolu_par_2"), "two").to_string();
+    tokio::join!(
+        run_hook_during_outage(home.path(), "post-tool-use", &first),
+        run_hook_during_outage(home.path(), "post-tool-use", &second),
+    );
+
+    let entries = spool_entries(&hook_spool(home.path()));
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let ids: std::collections::HashSet<String> =
+        entries.iter().map(|e| spooled_id_ts(e).0).collect();
+    assert_eq!(ids.len(), 2, "distinct ids: {ids:?}");
+}
+
+/// #346: with a healthy daemon and an empty spool, capture writes nothing to
+/// disk: no spool, lock or status file.
+#[tokio::test]
+async fn healthy_capture_creates_no_spool_files() {
+    let daemon = Daemon::start().await;
+    let home = tempfile::tempdir().unwrap();
+    for (hook_type, extra) in capture_events() {
+        let mut payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (ok, stderr) = run_hook_with_home(
+            home.path(),
+            &daemon.socket_path,
+            hook_type,
+            &payload.to_string(),
+        )
+        .await;
+        assert!(ok, "{hook_type} exits 0");
+        assert!(!stderr.contains("spool"), "{hook_type}: {stderr}");
+    }
+    assert_eq!(all_observations(&daemon).len(), 4, "every event stored");
+    assert!(
+        !home.path().join(".kindling").exists(),
+        "no spool, lock or status file under the kindling home"
+    );
+
+    daemon.join().await;
+}
+
+/// #346: a corrupt spool never stops capture while the daemon is healthy.
+/// Malformed lines are skipped; a spool path that can't be read at all (here
+/// a directory) makes the hook send its event directly.
+#[tokio::test]
+async fn corrupt_spool_does_not_stop_capture_with_a_healthy_daemon() {
+    let daemon = Daemon::start().await;
+
+    // Malformed lines.
+    let home = tempfile::tempdir().unwrap();
+    let spool = hook_spool(home.path());
+    std::fs::create_dir_all(spool.parent().unwrap()).unwrap();
+    std::fs::write(&spool, "{not json\n\u{1}\u{2}\n{\"input\":\n").unwrap();
+    let (ok, stderr) = run_hook_with_home(
+        home.path(),
+        &daemon.socket_path,
+        "user-prompt-submit",
+        &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "past junk" }).to_string(),
+    )
+    .await;
+    assert!(ok, "{stderr}");
+    assert!(!stderr.contains("error"), "{stderr}");
+
+    // An unreadable spool: the path is a directory.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(hook_spool(home.path()).join("not-a-file")).unwrap();
+    let (ok, stderr) = run_hook_with_home(
+        home.path(),
+        &daemon.socket_path,
+        "user-prompt-submit",
+        &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "past a broken spool" })
+            .to_string(),
+    )
+    .await;
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("the hook spool failed") && stderr.contains("sending directly"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("observation lost"), "{stderr}");
+
+    let contents: Vec<String> = all_observations(&daemon)
+        .into_iter()
+        .map(|o| o.content)
+        .collect();
+    assert!(contents.contains(&"past junk".to_string()), "{contents:?}");
+    assert!(
+        contents.contains(&"past a broken spool".to_string()),
+        "{contents:?}"
+    );
+
+    daemon.join().await;
+}
+
+/// #346 review F1: a backlog waits and the daemon never answers `/health`.
+/// The capture hook still returns by its deadline (4.5 s after it starts,
+/// plus process start-up and exit), and its event is in the spool behind
+/// the backlog.
+#[cfg(unix)]
+#[tokio::test]
+async fn capture_hook_meets_its_deadline_when_health_stalls_with_a_backlog() {
+    let daemon = Daemon::start().await;
+    daemon.warm_project().await;
+    let home = tempfile::tempdir().unwrap();
+    let earlier = json!({
+        "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "queued during an outage"
+    });
+    run_hook_during_outage(home.path(), "user-prompt-submit", &earlier.to_string()).await;
+    let spool = hook_spool(home.path());
+    assert_eq!(spool_entries(&spool).len(), 1, "a backlog waits");
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = start_capsule_lookup_proxy(
+        dir.path(),
+        daemon.socket_path.clone(),
+        LookupFault::StallHealth,
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let (ok, stderr) = run_hook_with_home(
+        home.path(),
+        &proxy,
+        "user-prompt-submit",
+        &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "health stalls" }).to_string(),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(ok, "{stderr}");
+    assert!(
+        elapsed < Duration::from_millis(4_900),
+        "the hook took {elapsed:?}: {stderr}"
+    );
+    assert!(stderr.contains("spooled"), "{stderr}");
+    let contents: Vec<String> = spool_entries(&spool)
+        .iter()
+        .map(|e| {
+            e["input"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        contents,
+        ["queued during an outage", "health stalls"],
+        "the event is spooled behind the backlog"
+    );
+
+    daemon.join().await;
+}
+
+/// #346 + #372: an event forgotten after its first replay stays redacted when
+/// a stale copy of the spool replays it again. The first stored row wins.
+#[tokio::test]
+async fn replay_of_a_forgotten_event_stays_redacted() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = tool_event(SESSION, Some("toolu_forget"), "remember me").to_string();
+    run_hook_during_outage(home.path(), "post-tool-use", &ctx).await;
+    let spool = hook_spool(home.path());
+    let stale = std::fs::read_to_string(&spool).unwrap();
+    let (id, _) = spooled_id_ts(&spool_entries(&spool)[0]);
+
+    let daemon = Daemon::start().await;
+    let next = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "replay" });
+    let (ok, _) = run_hook_with_home(
+        home.path(),
+        &daemon.socket_path,
+        "user-prompt-submit",
+        &next.to_string(),
+    )
+    .await;
+    assert!(ok);
+    assert!(daemon
+        .open_store()
+        .get_observation_by_id(&id)
+        .unwrap()
+        .is_some());
+
+    let mut config = kindling_client::ClientConfig::defaults().expect("client config");
+    config.socket_path = daemon.socket_path.clone();
+    config.project_root = REPO_ROOT.to_string();
+    config.spawn = kindling_client::Spawner::custom(|| {
+        Err(std::io::Error::other("e2e: never spawn a daemon"))
+    });
+    kindling_client::Client::with_config(config)
+        .forget(&id)
+        .await
+        .expect("forget the replayed event");
+
+    std::fs::write(&spool, stale).unwrap();
+    let (ok, _) = run_hook_with_home(
+        home.path(),
+        &daemon.socket_path,
+        "user-prompt-submit",
+        &json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "replay again" }).to_string(),
+    )
+    .await;
+    assert!(ok);
+    assert!(spool_entries(&spool).is_empty());
+
+    let row = daemon
+        .open_store()
+        .get_observation_by_id(&id)
+        .unwrap()
+        .expect("the forgotten row still exists");
+    assert!(row.redacted, "the forgotten row stays redacted");
+    assert_eq!(row.content, "[redacted]");
+    assert!(
+        !all_observations(&daemon).iter().any(|o| o.id == id),
+        "no second, unredacted copy"
+    );
 
     daemon.join().await;
 }

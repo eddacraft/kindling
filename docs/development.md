@@ -195,6 +195,19 @@ byte-compatible with them:
   The shared vectors in `crates/kindling-client/tests/fixtures/project-root-vectors.json`
   are tested from both the Rust and the plugin side; `project_routing.rs` pins
   the git and `KINDLING_REPO_ROOT` hashes.
+- Capture hooks append through the hook spool (`hook/capture_spool.rs`, #346).
+  Keep the capture hook inside Claude Code's 5 s hook timeout: its network and
+  lock work is bounded by one deadline, `CAPTURE_DEADLINE` (4.5 s from hook
+  start), passed to `SpooledClient::append_observation_with_deadline`. Don't
+  add a wait or request that ignores it. The drain's spool file I/O is not
+  bounded, so a hook with a backlog of several MB on a loaded host can be
+  killed and lose its own event; don't add more unbounded work to that path. The deadline tests are in
+  `crates/kindling-client/tests/spool_process_lock.rs` and in `e2e.rs`
+  (`capture_hook_meets_its_deadline_when_health_stalls_with_a_backlog`).
+  The spool masks entries with the service's `sanitize_observation_with_evidence`;
+  its tests check that a second (daemon) pass never reveals anything the first
+  hid. The outage, replay and healthy-path tests are in `e2e.rs` under
+  "Hook spool". Run them with a temp `HOME`, so no spool lands in your own.
 
 If you change the output on purpose, update the fixtures in the same PR and say
 so in the PR description.

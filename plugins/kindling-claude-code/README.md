@@ -119,6 +119,22 @@ Data is stored locally per-project:
 
 Each project gets its own isolated database. No data is shared between projects by default.
 
+If the kindling daemon can't be reached (it can't start, stalls, or is busy),
+a capture hook doesn't drop its event: it writes it, with secrets masked as
+the database would mask them, to the project's hook spool,
+`~/.kindling/projects/<project-hash>/hook-spool.ndjson`, and the next hook
+that reaches the daemon stores it with its original time. The spool keeps at
+most 8 MiB and 7 days of events. Until an event is replayed it sits in that
+file, outside `kindling forget`. To see whether capture has fallen behind, run
+this in the project:
+
+```
+kindling spool status
+```
+
+It prints the pending count, the last error, and how many events were lost,
+dead-lettered or dropped by the retention cap.
+
 ## Privacy
 
 - **Local only** — no data leaves your machine

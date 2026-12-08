@@ -476,6 +476,8 @@ mod mock {
         pub reject: HashMap<String, u16>,
         /// Hold the first observation post until `release` is sent.
         pub gate_first: bool,
+        /// Never answer `GET /v1/health` (hold the connection for a minute).
+        pub stall_health: bool,
     }
 
     pub struct MockDaemon {
@@ -544,6 +546,10 @@ mod mock {
         let request = read_http_request(&mut stream);
         let first_line = request.lines().next().unwrap_or("");
         if first_line.starts_with("GET /v1/health") {
+            if behaviour.stall_health {
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
             let body = format!(
                 r#"{{"version":"test","schemaVersion":{},"supportedKinds":[],"storagePath":"/tmp","kindRegistry":[],"projects":[]}}"#,
                 support::schema_version_u32()
@@ -925,4 +931,248 @@ async fn client_error_rejection_is_dead_lettered_at_once() {
         vec!["bad".to_string()]
     );
     assert!(file_ids(&spool).is_empty());
+}
+
+/// A daemon that is up but overloaded (`502`, `503`, `504`) is not the
+/// entry's fault: the drain stops without counting a failure, so repeated
+/// flushes never dead-letter a valid entry (#346).
+#[cfg(unix)]
+#[tokio::test]
+async fn overloaded_daemon_never_dead_letters_an_entry() {
+    for status in [502u16, 503, 504] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.ndjson");
+        let queued = vec!["busy".to_string(), "after".to_string()];
+        write_spool(&spool, &queued);
+        let daemon = MockDaemon::start(Behaviour {
+            reject: HashMap::from([("busy".to_string(), status)]),
+            ..Default::default()
+        });
+        let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+        for attempt in 1..=4 {
+            let report = client
+                .flush()
+                .await
+                .unwrap_or_else(|e| panic!("{status} flush {attempt} must not fail: {e}"));
+            assert_eq!(report.replayed, 0, "{status} flush {attempt}");
+            assert_eq!(report.remaining, 2, "{status} flush {attempt}");
+        }
+
+        assert_eq!(file_ids(&spool), queued, "{status}: entries kept in order");
+        assert!(
+            !with_suffix(&spool, ".dead.ndjson").exists(),
+            "{status}: nothing dead-lettered"
+        );
+        assert_eq!(client.loss_counters().await.dead_lettered, 0, "{status}");
+        let sidecar = std::fs::read_to_string(with_suffix(&spool, ".status.json")).unwrap();
+        assert!(
+            !sidecar.contains("replayFailures"),
+            "{status}: no failure counted: {sidecar}"
+        );
+        assert_eq!(
+            daemon.received(),
+            vec!["busy".to_string(); 4],
+            "{status}: the drain stops at the busy head each time"
+        );
+    }
+}
+
+/// The entry sanitizer runs on what is written to the spool, and only there:
+/// a delivered observation never passes through it.
+#[cfg(unix)]
+#[tokio::test]
+async fn entry_sanitizer_runs_only_on_spooled_entries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let config = locked_config(&spool).with_entry_sanitizer(Arc::new(
+        move |input: &mut ObservationInput| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            input.content = input.content.replace("hunter2", "[masked]");
+        },
+    ));
+
+    let daemon = MockDaemon::start(Behaviour::default());
+    let healthy = SpooledClient::with_config(mock_client(&daemon.socket), config.clone());
+    let mut input = message_input("healthy");
+    input.content = "password hunter2".to_string();
+    let outcome = healthy.append_observation(input, None, None).await.unwrap();
+    assert!(
+        matches!(outcome, AppendOutcome::Delivered(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "delivered path not sanitized"
+    );
+
+    let down = SpooledClient::with_config(down_client(&spool), config);
+    let mut input = message_input("down");
+    input.content = "password hunter2".to_string();
+    let outcome = down.append_observation(input, None, None).await.unwrap();
+    assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let on_disk = std::fs::read_to_string(&spool).unwrap();
+    assert!(on_disk.contains("password [masked]"), "{on_disk}");
+    assert!(!on_disk.contains("hunter2"), "{on_disk}");
+}
+
+/// `spool_after_failure` spools without sending anything, assigns an id when
+/// the caller left none, and records the cause as the last error.
+#[cfg(unix)]
+#[tokio::test]
+async fn spool_after_failure_makes_no_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let daemon = MockDaemon::start(Behaviour::default());
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let cause = kindling_client::ClientError::Unavailable("lookup found no daemon".to_string());
+    let mut input = message_input("unused");
+    input.id = None;
+    let outcome = client
+        .spool_after_failure(input, None, Some(true), &cause)
+        .await
+        .expect("spooled");
+    assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+    assert!(daemon.received().is_empty(), "no request was sent");
+
+    let ids = file_ids(&spool);
+    assert_eq!(ids.len(), 1);
+    assert!(!ids[0].is_empty(), "an id was assigned");
+    let status = client.spool_status().await.unwrap();
+    assert_eq!(status.pending_count, 1);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("lookup found no daemon")),
+        "{status:?}"
+    );
+}
+
+// --- deadline-bound appends (#346 review F1) ---------------------------------
+
+/// How late a deadline-bound append may return: the file I/O after its last
+/// check, plus scheduling noise on a loaded CI host.
+#[cfg(unix)]
+const DEADLINE_SLACK: Duration = Duration::from_millis(250);
+
+/// Run a deadline-bound append, failing (not hanging) if it ignores the
+/// deadline. Returns the outcome and how long the call took.
+#[cfg(unix)]
+async fn append_by(
+    client: &SpooledClient,
+    id: &str,
+    within: Duration,
+) -> (
+    Result<AppendOutcome, kindling_client::spool::SpoolError>,
+    Duration,
+) {
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.append_observation_with_deadline(message_input(id), None, None, started + within),
+    )
+    .await
+    .expect("the append returned within 10 s");
+    (outcome, started.elapsed())
+}
+
+/// A daemon that never answers `/health` while a backlog waits: the append
+/// gives up on the probe in time to spool the event before its deadline,
+/// even though the client's own request timeout is 30 s.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_bounds_an_append_when_health_stalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("stalled", 2);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        stall_health: true,
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(
+        mock_client(&daemon.socket),
+        locked_config(&spool).with_drain_budget(Duration::from_millis(1_500)),
+    );
+
+    let within = Duration::from_secs(1);
+    let (outcome, elapsed) = append_by(&client, "after-stall", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    let mut expected = old.clone();
+    expected.push("after-stall".to_string());
+    assert_eq!(file_ids(&spool), expected);
+    assert!(daemon.received().is_empty());
+}
+
+/// Replays that never get an answer, with no drain budget configured: the
+/// deadline stops the drain, and the event is spooled behind the backlog.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_bounds_a_stalled_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let old = backlog("slow", 3);
+    write_spool(&spool, &old);
+    let daemon = MockDaemon::start(Behaviour {
+        delay: Duration::from_secs(20),
+        ..Default::default()
+    });
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let within = Duration::from_secs(1);
+    let (outcome, elapsed) = append_by(&client, "behind-slow", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    let mut expected = old.clone();
+    expected.push("behind-slow".to_string());
+    assert_eq!(file_ids(&spool), expected, "nothing unconfirmed is removed");
+}
+
+/// Every lock wait is capped at the time left: with `<spool>.lock` held by
+/// another process and the daemon down, the append returns by its deadline
+/// (the event is counted lost) instead of waiting 100 ms + 500 ms.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_caps_the_lock_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    write_spool(&spool, &backlog("held", 1));
+    let _held = hold_lock(&with_suffix(&spool, ".lock"));
+    let client = SpooledClient::with_config(down_client(&spool), locked_config(&spool));
+
+    let within = Duration::from_millis(200);
+    let (outcome, elapsed) = append_by(&client, "lock-held", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(file_ids(&spool), ["held-0"]);
+}
+
+/// Too little time for a request: the event is spooled with no request,
+/// with or without a backlog.
+#[cfg(unix)]
+#[tokio::test]
+async fn deadline_inside_the_reserve_spools_without_a_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let daemon = MockDaemon::start(Behaviour::default());
+    let client = SpooledClient::with_config(mock_client(&daemon.socket), locked_config(&spool));
+
+    let within = Duration::from_millis(100);
+    let (outcome, elapsed) = append_by(&client, "no-time", within).await;
+    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    let (outcome, _) = append_by(&client, "no-time-2", within).await;
+    assert!(matches!(outcome, Ok(AppendOutcome::Spooled)), "{outcome:?}");
+    assert!(daemon.received().is_empty(), "no request was sent");
+    assert_eq!(file_ids(&spool), ["no-time", "no-time-2"]);
 }
