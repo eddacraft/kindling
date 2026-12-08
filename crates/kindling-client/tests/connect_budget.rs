@@ -6,6 +6,7 @@
 //! budget.
 
 use std::path::PathBuf;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use kindling_client::{Client, ClientConfig, ClientError, Spawner, Transport};
@@ -101,58 +102,105 @@ async fn tcp_short_budget_does_not_sleep_full_poll_interval() {
     assert_unavailable_within(start.elapsed(), Duration::from_millis(150), outcome);
 }
 
-/// Slow-spawn timing. `health()` runs the spawner inline, so with one
-/// deadline started before spawn the call fails right after the spawn returns
-/// (about `SLOW_SPAWN`); a connect budget restarted after spawn would poll for
-/// the whole `SPAWN_BUDGET` again (about `SLOW_SPAWN + SPAWN_BUDGET`). Both
-/// gaps are large enough that scheduler noise can't hide a restart (#409).
-const SLOW_SPAWN: Duration = Duration::from_millis(300);
-const SPAWN_BUDGET: Duration = Duration::from_millis(250);
-
-fn slow_spawner() -> Spawner {
-    Spawner::custom(|| {
-        std::thread::sleep(SLOW_SPAWN);
+/// A spawner that blocks until released. The watchdog bounds a regression
+/// that cannot abandon it, so the test fails instead of hanging.
+fn stuck_spawner() -> (Spawner, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let spawner = Spawner::custom(move || {
+        let _ = started_tx.send(());
+        let _ = release_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv_timeout(Duration::from_secs(5));
         Ok(())
-    })
+    });
+    (spawner, started_rx, release_tx)
 }
 
-/// The spawn ran in full, and the call failed before a restarted budget
-/// could have run out: the ceiling sits halfway between the two outcomes.
-fn assert_spawn_counted_once(
-    elapsed: Duration,
-    outcome: Result<impl std::fmt::Debug, ClientError>,
-) {
-    assert!(elapsed >= SLOW_SPAWN, "spawn should have run: {elapsed:?}");
-    assert_unavailable_within(elapsed, SLOW_SPAWN + SPAWN_BUDGET / 2, outcome);
+/// Release the stuck spawner, asserting that the call actually reached it.
+fn release_spawner(started: &mpsc::Receiver<()>, release: &mpsc::Sender<()>) {
+    let started = started.recv_timeout(Duration::from_secs(1));
+    let _ = release.send(());
+    assert_eq!(started, Ok(()), "the spawner was never invoked");
 }
 
+/// A non-keyed call runs setup on the runtime thread, so a caller's timer
+/// cannot fire while the spawner is blocked. Once setup is offloaded, the
+/// caller can abandon the call at its own deadline.
 #[cfg(unix)]
 #[tokio::test]
-async fn uds_slow_spawn_counts_against_connect_budget() {
+async fn non_keyed_spawn_is_interrupted_by_caller_timeout() {
     let dir = tempfile::tempdir().unwrap();
+    let (spawner, started, release) = stuck_spawner();
     let client = unreachable_uds_client(
         dir.path().join("missing.sock"),
-        SPAWN_BUDGET,
-        Duration::from_millis(300),
-        slow_spawner(),
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        spawner,
+    );
+
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_millis(100), client.health()).await;
+    let elapsed = start.elapsed();
+    release_spawner(&started, &release);
+
+    assert!(
+        outcome.is_err(),
+        "the caller's 100ms timeout did not fire during the spawn: {outcome:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "the caller waited for the stuck spawner: {elapsed:?}"
+    );
+}
+
+/// The connect budget includes spawn. A spawner that never returns must not
+/// hold the call past that budget.
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_stuck_spawn_is_abandoned_at_connect_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, started, release) = stuck_spawner();
+    let client = unreachable_uds_client(
+        dir.path().join("missing.sock"),
+        Duration::from_millis(500),
+        Duration::from_millis(10),
+        spawner,
     );
 
     let start = Instant::now();
     let outcome = client.health().await;
-    assert_spawn_counted_once(start.elapsed(), outcome);
+    let elapsed = start.elapsed();
+    release_spawner(&started, &release);
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the call waited for the stuck spawner: {elapsed:?}"
+    );
+    assert_unavailable_within(elapsed, Duration::from_secs(2), outcome);
 }
 
 #[tokio::test]
-async fn tcp_slow_spawn_counts_against_connect_budget() {
+async fn tcp_stuck_spawn_is_abandoned_at_connect_budget() {
     let dir = tempfile::tempdir().unwrap();
+    let (spawner, started, release) = stuck_spawner();
     let client = unreachable_tcp_client(
         dir.path().join("missing.port"),
-        SPAWN_BUDGET,
-        Duration::from_millis(300),
-        slow_spawner(),
+        Duration::from_millis(500),
+        Duration::from_millis(10),
+        spawner,
     );
 
     let start = Instant::now();
     let outcome = client.health().await;
-    assert_spawn_counted_once(start.elapsed(), outcome);
+    let elapsed = start.elapsed();
+    release_spawner(&started, &release);
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the call waited for the stuck spawner: {elapsed:?}"
+    );
+    assert_unavailable_within(elapsed, Duration::from_secs(2), outcome);
 }

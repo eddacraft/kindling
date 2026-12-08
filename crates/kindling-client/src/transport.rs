@@ -452,7 +452,7 @@ async fn ensure_connected(
     }
 
     // Spawn exactly once, then poll within the remaining budget.
-    if let Err(e) = spawn_daemon(spawner, deadline, offload_setup).await {
+    if let Err(e) = spawn_daemon(spawner, deadline).await {
         let msg = format!("failed to spawn kindling daemon: {e}");
         log_spawn_failure(spawn_log_path, &msg, offload_setup);
         return Err(ClientError::Unavailable(msg));
@@ -549,7 +549,7 @@ async fn ensure_connected_tcp(
     }
 
     // Spawn exactly once, then poll within the remaining budget.
-    if let Err(e) = spawn_daemon(spawner, deadline, offload_setup).await {
+    if let Err(e) = spawn_daemon(spawner, deadline).await {
         let msg = format!("failed to spawn kindling daemon: {e}");
         log_spawn_failure(spawn_log_path, &msg, offload_setup);
         return Err(ClientError::Unavailable(msg));
@@ -624,15 +624,11 @@ async fn run_blocking_setup<T: Send + 'static>(
     (&mut task.0).await.map_err(io::Error::other)?
 }
 
-async fn spawn_daemon(spawner: &Spawner, deadline: Instant, offload_setup: bool) -> io::Result<()> {
-    if offload_setup {
-        let spawner = spawner.clone();
-        within_budget(deadline, run_blocking_setup(move || spawner.spawn()))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
-    } else {
-        spawner.spawn()
-    }
+async fn spawn_daemon(spawner: &Spawner, deadline: Instant) -> io::Result<()> {
+    let spawner = spawner.clone();
+    within_budget(deadline, run_blocking_setup(move || spawner.spawn()))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 async fn read_setup_file(path: &Path, offload_setup: bool) -> io::Result<String> {
