@@ -153,6 +153,72 @@ fn kindling_repo_root_still_wins_when_cwd_is_inside_it() {
     assert_eq!(resolved, ws.db_for_root(&outer_str));
 }
 
+/// Inside a Git repository, a `KINDLING_REPO_ROOT` that contains cwd beats the
+/// Git toplevel, whether the override is narrower than the repository or wider.
+#[test]
+fn kindling_repo_root_wins_over_a_conflicting_git_root() {
+    let ws = Workspace::new();
+    let git_db = ws.db_for_root(&ws.git_root());
+    let narrower = ws.repo.join("src");
+    let wider = ws.repo.parent().expect("repo has a parent").to_path_buf();
+
+    for root in [narrower, wider] {
+        let root_str = root.to_string_lossy().into_owned();
+        let resolved = ws.status_db(&ws.nested, &[("KINDLING_REPO_ROOT", &root_str)]);
+        assert_eq!(
+            resolved,
+            ws.db_for_root(&root_str),
+            "override {root_str:?} should decide the root from {:?}",
+            ws.nested
+        );
+        assert_ne!(
+            resolved, git_db,
+            "override {root_str:?} lost to the Git toplevel"
+        );
+    }
+}
+
+/// A `KINDLING_REPO_ROOT` that does not contain cwd is ignored: inside a Git
+/// repository the Git toplevel decides the root. Containment is by whole path
+/// component, so an override that is only a string prefix of cwd (`.../rep`
+/// for `.../repo/...`) does not contain it.
+#[test]
+fn kindling_repo_root_outside_cwd_falls_back_to_the_git_root() {
+    let ws = Workspace::new();
+    let expected = ws.db_for_root(&ws.git_root());
+    let elsewhere = ws.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let repo_str = ws.repo.to_string_lossy().into_owned();
+    let prefix_only = repo_str
+        .strip_suffix('o')
+        .expect("repo path ends in \"repo\"")
+        .to_string();
+
+    for root in [elsewhere.to_string_lossy().into_owned(), prefix_only] {
+        let resolved = ws.status_db(&ws.nested, &[("KINDLING_REPO_ROOT", &root)]);
+        assert_eq!(
+            resolved, expected,
+            "override {root:?} does not contain {:?} and must fall back to Git",
+            ws.nested
+        );
+    }
+}
+
+/// Outside Git, a `KINDLING_REPO_ROOT` that does not contain cwd is ignored and
+/// cwd decides the root.
+#[test]
+fn kindling_repo_root_outside_cwd_falls_back_to_the_cwd_outside_git() {
+    let ws = Workspace::new();
+    let plain = ws.home.join("plain");
+    let elsewhere = ws.home.join("elsewhere");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let elsewhere_str = elsewhere.to_string_lossy().into_owned();
+
+    let resolved = ws.status_db(&plain, &[("KINDLING_REPO_ROOT", &elsewhere_str)]);
+    assert_eq!(resolved, ws.db_for_root(&plain.to_string_lossy()));
+}
+
 #[test]
 fn non_git_directory_still_routes_by_cwd() {
     let ws = Workspace::new();

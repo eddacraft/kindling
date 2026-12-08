@@ -486,6 +486,104 @@ fn embedded_pin_honours_kindling_repo_root_from_a_subdir() {
     assert!(injected_pin_notes(&service, &inner).is_empty());
 }
 
+/// `kindling log` then `kindling pin observation` embedded against `db`, both
+/// run in `cwd` with `envs`; returns the pin output.
+fn embedded_log_and_pin(
+    ws: &Workspace,
+    cwd: &Path,
+    db: &str,
+    note: &str,
+    envs: &[(&str, &Path)],
+) -> Output {
+    let log = ws.run_with_env(cwd, &["log", note, "--db", db, "--json"], envs);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+    ws.run_with_env(
+        cwd,
+        &[
+            "pin",
+            "observation",
+            &obs_id,
+            "--note",
+            note,
+            "--db",
+            db,
+            "--json",
+        ],
+        envs,
+    )
+}
+
+/// Inside a Git repository, a `KINDLING_REPO_ROOT` that contains cwd beats the
+/// Git toplevel: the pin is scoped to the override, injected there, and not at
+/// the repository root.
+#[test]
+fn embedded_pin_override_wins_over_a_conflicting_git_root() {
+    let ws = Workspace::new();
+    let sub = ws.alpha.join("sub");
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let pin = embedded_log_and_pin(
+        &ws,
+        &deep,
+        db,
+        "override over git",
+        &[("KINDLING_REPO_ROOT", &sub)],
+    );
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&sub))
+    );
+
+    let service = KindlingService::open(Path::new(db)).unwrap();
+    assert_eq!(
+        injected_pin_notes(&service, &sub),
+        vec!["override over git".to_string()]
+    );
+    assert!(
+        injected_pin_notes(&service, &ws.alpha).is_empty(),
+        "the Git root must not receive a pin scoped to the override"
+    );
+}
+
+/// A `KINDLING_REPO_ROOT` that does not contain cwd is ignored: the pin falls
+/// back to the Git root of cwd's repository, not the override.
+#[test]
+fn embedded_pin_override_outside_cwd_falls_back_to_the_git_root() {
+    let ws = Workspace::new();
+    let sub = ws.alpha.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let db = ws.home.join("shared.db");
+    let db = db.to_str().unwrap();
+
+    let pin = embedded_log_and_pin(
+        &ws,
+        &sub,
+        db,
+        "out-of-root override",
+        &[("KINDLING_REPO_ROOT", &ws.beta)],
+    );
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&ws.alpha))
+    );
+
+    let service = KindlingService::open(Path::new(db)).unwrap();
+    assert_eq!(
+        injected_pin_notes(&service, &ws.alpha),
+        vec!["out-of-root override".to_string()]
+    );
+    assert!(
+        injected_pin_notes(&service, &ws.beta).is_empty(),
+        "an override that does not contain cwd must not scope the pin"
+    );
+}
+
 /// Outside any Git repository, the project root falls back to the working
 /// directory, as it does for the hooks.
 #[test]
@@ -696,6 +794,70 @@ async fn via_daemon_pin_honours_kindling_repo_root() {
     assert!(
         ctx.contains("## Pinned Items") && ctx.contains("override root"),
         "session start under the override should inject the pin, got: {ctx:?}"
+    );
+}
+
+/// Over the daemon, inside a Git repository: a `KINDLING_REPO_ROOT` that
+/// contains cwd beats the Git toplevel, so the pin is scoped to the override,
+/// session start under the override injects it, and session start at the
+/// repository root without the override does not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_pin_override_wins_over_a_conflicting_git_root() {
+    let ws = Workspace::new();
+    let daemon = start_daemon(&ws).await;
+    let sub = ws.alpha.join("sub");
+    let deep = sub.join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+
+    let ws = std::sync::Arc::new(ws);
+    let (pin, override_ctx, git_root_ctx) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        let (sub, deep) = (sub.clone(), deep.clone());
+        move || {
+            let envs: &[(&str, &Path)] = &[("KINDLING_REPO_ROOT", &sub)];
+            let log = ws.run_with_env(
+                &deep,
+                &["--via-daemon", "log", "override over git", "--json"],
+                envs,
+            );
+            assert_success(&log);
+            let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+            let pin = ws.run_with_env(
+                &deep,
+                &[
+                    "--via-daemon",
+                    "pin",
+                    "observation",
+                    &obs_id,
+                    "--note",
+                    "override over git",
+                    "--json",
+                ],
+                envs,
+            );
+            let override_ctx = ws.hook_context("session-start", &deep, "next", envs);
+            let git_root_ctx = ws.session_start_context(&ws.alpha, "alpha-next");
+            (pin, override_ctx, git_root_ctx)
+        }
+    })
+    .await
+    .unwrap();
+    daemon.abort();
+    let _ = daemon.await;
+
+    assert_success(&pin);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&sub))
+    );
+    assert!(
+        override_ctx.contains("## Pinned Items") && override_ctx.contains("override over git"),
+        "session start under the override should inject the pin, got: {override_ctx:?}"
+    );
+    assert!(
+        !git_root_ctx.contains("override over git"),
+        "the Git root's session start must not inject the override's pin, got: {git_root_ctx:?}"
     );
 }
 
