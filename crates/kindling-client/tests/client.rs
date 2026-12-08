@@ -455,7 +455,17 @@ async fn spawn_failure_writes_spawn_log() {
 
     let _ = client.health().await;
 
-    let log = std::fs::read_to_string(&log_path).expect("spawn log written");
+    // The log write is detached from the call so a slow log filesystem
+    // cannot hold it. Wait for it rather than assuming it is synchronous.
+    let mut log = String::new();
+    for _ in 0..200 {
+        if let Ok(contents) = std::fs::read_to_string(&log_path) {
+            log = contents;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!log.is_empty(), "spawn log was not written within 2s");
     assert!(
         log.contains("failed to spawn kindling daemon"),
         "log should describe spawn failure: {log}"

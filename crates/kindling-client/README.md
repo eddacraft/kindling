@@ -116,7 +116,9 @@ daemon answered says nothing about its settings or capabilities.
 
 ## Timeouts
 
-Each call is bounded. `ClientConfig::connect_timeout` (default 1 s) covers reaching or auto-spawning the daemon. The request timeout (default 30 s) covers the exchange after that. A daemon that accepts the connection but never answers makes the call fail with `ClientError::Http` instead of hanging, and `SpooledClient` spools the observation. On a latency-sensitive path, set a tighter budget:
+Each call is bounded. `ClientConfig::connect_timeout` (default 1 s) covers reaching or auto-spawning the daemon, including spawn and setup-file reads. Those blocking steps run on Tokio's blocking pool under the same budget, so a caller's timer can fire while one is stuck; a step already running may finish in the background. Spawn diagnostics are written best-effort and may finish after the call. The request timeout (default 30 s) covers the exchange after connecting. A daemon that accepts the connection but never answers makes the call fail with `ClientError::Http` instead of hanging, and `SpooledClient` spools the observation. On a latency-sensitive path, set a tighter budget:
+
+A short-lived caller that must exit by a hard wall-clock deadline must tear down its runtime with `shutdown_background` or `shutdown_timeout`: dropping a Tokio runtime waits for started blocking tasks.
 
 ```rust
 use std::time::Duration;

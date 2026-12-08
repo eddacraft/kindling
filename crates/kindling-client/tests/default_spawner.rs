@@ -17,8 +17,9 @@ use std::time::Duration;
 use kindling_client::{Client, ClientConfig, ClientError, Health, Spawner, Transport};
 
 /// Bound on the whole `health()` call, enforced from the test thread. The
-/// default spawner runs `Command::spawn` synchronously on the runtime thread,
-/// so a timer inside that runtime could not fire while it is blocked.
+/// default spawner runs `Command::spawn` on the runtime's blocking pool; the
+/// watchdog also catches a regression that moves it back onto the runtime
+/// thread, where an in-runtime timer could not fire.
 const WATCHDOG: Duration = Duration::from_secs(20);
 
 /// Default `Spawner::Command` execs the `kindling` binary; when that binary is

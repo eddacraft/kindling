@@ -271,9 +271,16 @@ pub struct ClientConfig {
     /// Schema version the client requires the daemon to report from
     /// `/v1/health`. Defaults to [`EXPECTED_SCHEMA_VERSION`].
     pub expected_schema_version: u32,
-    /// Total budget for the auto-spawn connect poll (connect + spawn + retry).
-    /// Defaults to 1 second. The exchange after connecting is bounded
-    /// separately by [`Client::with_request_timeout`](crate::Client::with_request_timeout).
+    /// Total budget for the auto-spawn connect poll (connect + spawn +
+    /// setup-file reads + retry). Defaults to 1 second. The exchange after
+    /// connecting is bounded separately by
+    /// [`Client::with_request_timeout`](crate::Client::with_request_timeout).
+    ///
+    /// Spawn and setup-file reads run on Tokio's blocking pool under this
+    /// budget, so a caller's timer can fire while one is stuck. A step already
+    /// running may finish in the background. A short-lived caller that must
+    /// exit by a hard wall-clock bound must not drop its runtime (which waits
+    /// for those tasks); use `shutdown_background` or `shutdown_timeout`.
     pub connect_timeout: Duration,
     /// Interval between socket-connect attempts while polling for the daemon.
     /// Defaults to 10ms.
