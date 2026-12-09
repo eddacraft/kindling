@@ -151,6 +151,138 @@ fn read_json(path: impl AsRef<Path>) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.as_ref().display()))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceSyntax {
+    Rust,
+    Script,
+}
+
+impl SourceSyntax {
+    fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("rs") => Self::Rust,
+            _ => Self::Script,
+        }
+    }
+}
+
+/// Whether `needle` appears in the active (non-comment) text of `source`.
+fn active_source_contains(source: &str, needle: &str, syntax: SourceSyntax) -> bool {
+    strip_comments(source, syntax).contains(needle)
+}
+
+/// Remove comments while leaving string literals and line breaks intact.
+///
+/// The registry only needs to know whether a registered test is active, so the
+/// scan is deliberately small: it understands line comments, (nested, for
+/// Rust) block comments, and the string forms that can contain comment
+/// markers. It is not a parser.
+fn strip_comments(source: &str, syntax: SourceSyntax) -> String {
+    let bytes = source.as_bytes();
+    let mut active = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i, syntax);
+            active.push(' ');
+            continue;
+        }
+        if syntax == SourceSyntax::Rust && bytes[i] == b'r' {
+            if let Some(end) = rust_raw_string_end(bytes, i) {
+                active.push_str(&source[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'"' {
+            let end = quoted_end(bytes, i, b'"').unwrap_or(bytes.len());
+            active.push_str(&source[i..end]);
+            i = end;
+            continue;
+        }
+        if syntax == SourceSyntax::Script && matches!(bytes[i], b'\'' | b'`') {
+            let end = quoted_end(bytes, i, bytes[i]).unwrap_or(bytes.len());
+            active.push_str(&source[i..end]);
+            i = end;
+            continue;
+        }
+        let ch = source[i..]
+            .chars()
+            .next()
+            .expect("index stays on a char boundary");
+        active.push(ch);
+        i += ch.len_utf8();
+    }
+    active
+}
+
+fn skip_block_comment(bytes: &[u8], start: usize, syntax: SourceSyntax) -> usize {
+    let mut depth = 1;
+    let mut i = start + 2;
+    while i < bytes.len() && depth > 0 {
+        if syntax == SourceSyntax::Rust && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// End of a quoted string starting at `start`, including its closing quote.
+fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == quote {
+            return Some(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// End of a Rust raw string (`r"..."`, `r#"..."#`, ...) at `start`.
+fn rust_raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() && bytes[i] == b'#' {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    let hashes = i - (start + 1);
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut end = i + 1;
+            let mut matched = 0;
+            while matched < hashes && end < bytes.len() && bytes[end] == b'#' {
+                matched += 1;
+                end += 1;
+            }
+            if matched == hashes {
+                return Some(end);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// One row of an integrations table.
 #[derive(Debug)]
 struct Row {
@@ -284,11 +416,87 @@ fn every_supported_integration_names_a_test_that_exists() {
                 path.display()
             );
             assert!(
-                read(&path).contains(needle),
-                "`{name}` evidence `{needle}` not found in {file}"
+                active_source_contains(&read(&path), needle, SourceSyntax::from_path(&path)),
+                "`{name}` evidence `{needle}` not found in active test code in {file}"
             );
         }
     }
+}
+
+#[test]
+fn evidence_check_rejects_commented_out_tests() {
+    for (source, needle) in [
+        ("// fn retired_test() {}\n", "fn retired_test"),
+        ("//! fn retired_test() {}\n", "fn retired_test"),
+        ("/// fn retired_test() {}\n", "fn retired_test"),
+        ("/* fn retired_test() {} */", "fn retired_test"),
+        ("/*\n#[test]\nfn retired_test() {}\n*/", "fn retired_test"),
+        ("#[test]\n// fn retired_test() {}\n", "fn retired_test"),
+        (
+            "fn live() {\n    /* fn retired_test() {} */\n}\n",
+            "fn retired_test",
+        ),
+    ] {
+        assert!(
+            !active_source_contains(source, needle, SourceSyntax::Rust),
+            "commented-out Rust test counted as active: {source:?}"
+        );
+    }
+
+    for (source, needle) in [
+        ("// test('retired test', () => {})\n", "'retired test'"),
+        ("/* test('retired test', () => {}) */", "'retired test'"),
+        ("/*\ntest('retired test', () => {})\n*/", "'retired test'"),
+        (
+            "test('live test', () => {}); // test('retired test', () => {})\n",
+            "'retired test'",
+        ),
+        (
+            "// describe.skipIf(!HAS_BINARY)('retired suite', () => {})\n",
+            "'retired suite'",
+        ),
+        (
+            "/*\ndescribe.skipIf(!HAS_BINARY)('retired suite', () => {})\n*/",
+            "'retired suite'",
+        ),
+    ] {
+        assert!(
+            !active_source_contains(source, needle, SourceSyntax::Script),
+            "commented-out script test counted as active: {source:?}"
+        );
+    }
+}
+
+#[test]
+fn evidence_check_ignores_comment_markers_inside_strings() {
+    let rust = "#[test]\nfn live_test() {\n    let _ = \"https://example.com/a//b /* not a comment */\";\n}\n// fn dead_test() {}\n";
+    assert!(active_source_contains(
+        rust,
+        "fn live_test",
+        SourceSyntax::Rust
+    ));
+    assert!(!active_source_contains(
+        rust,
+        "fn dead_test",
+        SourceSyntax::Rust
+    ));
+
+    let script = "const url = \"https://example.com/a//b\";\ndescribe.skipIf(!HAS_BINARY)('Live suite', () => {});\n// test('dead test', () => {})\n/* test('also dead', () => {}) */\n";
+    assert!(active_source_contains(
+        script,
+        "'Live suite'",
+        SourceSyntax::Script
+    ));
+    assert!(!active_source_contains(
+        script,
+        "'dead test'",
+        SourceSyntax::Script
+    ));
+    assert!(!active_source_contains(
+        script,
+        "'also dead'",
+        SourceSyntax::Script
+    ));
 }
 
 #[test]
