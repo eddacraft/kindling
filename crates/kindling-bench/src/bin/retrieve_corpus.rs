@@ -18,9 +18,10 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kindling_bench::cli::utf8_arg;
+use kindling_bench::statistics::LatencySummary;
 use kindling_service::KindlingService;
 use kindling_types::{RetrieveOptions, RetrievedEntity, ScopeIds};
 
@@ -89,7 +90,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         for rep in 0..=reps {
             let started = Instant::now();
             let result = service.retrieve_at(options.clone(), now)?;
-            let ms = started.elapsed().as_secs_f64() * 1e3;
             if rep == 0 {
                 ids = result
                     .candidates
@@ -100,21 +100,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                     })
                     .collect();
             } else {
-                times.push(ms);
+                times.push(started.elapsed());
             }
         }
-        times.sort_by(f64::total_cmp);
+        times.sort();
         println!(
             "{}",
             serde_json::json!({
                 "query": query,
-                "p50_ms": times[times.len() / 2],
-                "min_ms": times[0],
-                "max_ms": times[times.len() - 1],
+                "p50_ms": p50_ms(&times),
+                "min_ms": times[0].as_secs_f64() * 1e3,
+                "max_ms": times[times.len() - 1].as_secs_f64() * 1e3,
                 "candidates": ids.len(),
                 "ids": ids,
             })
         );
     }
     Ok(())
+}
+
+fn p50_ms(samples: &[Duration]) -> f64 {
+    LatencySummary::from_samples(samples, Duration::ZERO).p50_us / 1e3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p50_uses_nearest_rank_for_even_sample_counts() {
+        let samples = [
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            Duration::from_millis(3),
+            Duration::from_millis(4),
+        ];
+
+        let p50 = p50_ms(&samples);
+
+        assert!((p50 - 2.0).abs() < 1e-9, "p50 was {p50}");
+    }
 }
