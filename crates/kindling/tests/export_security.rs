@@ -3,7 +3,7 @@
 
 mod support;
 
-use support::{assert_success, stderr, CliEnv};
+use support::{assert_success, json_stdout, stderr, stdout, CliEnv};
 
 /// Create `link` as a hard link to `target`, returning `false` to skip the
 /// test on a Unix filesystem without hard links. On Windows the link must
@@ -15,6 +15,35 @@ fn hard_link_or_skip(target: &std::path::Path, link: &std::path::Path) -> bool {
         Err(err) if cfg!(windows) => panic!("hard_link failed on Windows: {err}"),
         Err(_) => false,
     }
+}
+
+/// Re-open the database with a read (`list observations --json`) and assert the
+/// seven demo observations still exist and are intact, proving a rejected
+/// export/browse did not corrupt or empty the store.
+fn assert_demo_observations_intact(env: &CliEnv) {
+    let out = env.run_db(&["list", "observations", "--json"]);
+    assert_success(&out);
+    let rows = json_stdout(&out);
+    let rows = rows.as_array().unwrap_or_else(|| {
+        panic!(
+            "`list observations --json` was not an array:\n{}",
+            stdout(&out)
+        )
+    });
+    assert_eq!(
+        rows.len(),
+        7,
+        "demo observations lost after rejection:\n{}",
+        stdout(&out)
+    );
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter_map(|row| row.get("id").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(
+        ids.contains(&"obs-demo-1") && ids.contains(&"obs-demo-7"),
+        "demo observation IDs changed after rejection: {ids:?}"
+    );
 }
 
 #[test]
@@ -31,6 +60,7 @@ fn export_refuses_the_source_database_directly() {
         "{}",
         stderr(&out)
     );
+    assert_demo_observations_intact(&env);
 }
 
 #[cfg(unix)]
@@ -51,6 +81,7 @@ fn export_refuses_a_symlink_to_the_source_database() {
         "{}",
         stderr(&out)
     );
+    assert_demo_observations_intact(&env);
 }
 
 // Runs on every platform: on Windows, opened-file identity (volume serial and
@@ -74,6 +105,7 @@ fn export_refuses_a_hard_link_to_the_source_database() {
         "{}",
         stderr(&out)
     );
+    assert_demo_observations_intact(&env);
 }
 
 #[test]
@@ -101,6 +133,7 @@ fn browse_refuses_the_source_database_via_output() {
         "{}",
         stderr(&out)
     );
+    assert_demo_observations_intact(&env);
 }
 
 #[cfg(unix)]
@@ -121,6 +154,7 @@ fn browse_refuses_a_symlink_to_the_source_database() {
         "{}",
         stderr(&out)
     );
+    assert_demo_observations_intact(&env);
 }
 
 // Runs on every platform: on Windows, opened-file identity (volume serial and
@@ -144,6 +178,7 @@ fn browse_refuses_a_hard_link_to_the_source_database() {
         "{}",
         stderr(&out)
     );
+    assert_demo_observations_intact(&env);
 }
 
 #[test]
