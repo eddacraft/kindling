@@ -321,6 +321,56 @@ def _path_is_within(path, roots):
     return False
 
 
+def _has_symlink_component(path, base=None):
+    """Reject symlinked path components while allowing APFS firmlinks.
+
+    realpath() resolves firmlinks as well as symlinks, so comparing it with the
+    lexical path rejects valid Data-volume paths on modern macOS. lstat() does
+    not treat a firmlink as a symlink, so checking each component preserves the
+    symlink-safety property without assuming the path's real path is identical.
+
+    When base is supplied, only components below that already-validated root
+    are checked. This avoids rejecting trusted system firmlinks or symlinks in
+    the ancestors of a temporary directory.
+    """
+    path = pathlib.Path(path)
+    if not path.is_absolute():
+        path = path.absolute()
+    if base is not None:
+        base = pathlib.Path(base)
+        try:
+            relative = path.relative_to(base)
+        except ValueError:
+            relative = None
+        if relative is not None:
+            current = base
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    return True
+            return False
+    current = pathlib.Path(path.anchor)
+    for part in path.parts[1:]:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _ensure_candidate_directory(path, mode, base=None):
+    """Create or validate a candidate directory without following symlinks."""
+    path = pathlib.Path(path)
+    if _has_symlink_component(path, base=base):
+        raise Failure("candidate directory path contains a symlink")
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if not path.is_dir():
+            raise Failure("candidate directory is not a real directory")
+        os.chmod(path, mode)
+    except OSError:
+        raise Failure("candidate directory is not accessible")
+
+
 def _inside_untraversable_runner_home(path):
     for root in _runner_home_roots():
         if not _path_is_within(path, [root]):
@@ -350,12 +400,14 @@ def prepare_work_dir(work_dir):
         raise Failure("work directory already exists")
     if not work_dir.parent.is_dir():
         raise Failure("work directory parent is missing")
+    if _has_symlink_component(work_dir, base=work_dir.parent):
+        raise Failure("work directory path contains a symlink")
     try:
         work_dir.mkdir(mode=0o711)
         os.chmod(work_dir, 0o711)
     except OSError:
         raise Failure("could not create the work directory")
-    if os.path.realpath(work_dir) != str(work_dir.absolute()):
+    if _has_symlink_component(work_dir, base=work_dir.parent):
         raise Failure("work directory path contains a symlink")
     return work_dir
 
@@ -373,7 +425,7 @@ def ensure_work_dir(work_dir):
         raise Failure("work directory is writable by group or other users")
     if info.st_uid != os.getuid():
         raise Failure("work directory is not owned by the runner user")
-    if os.path.realpath(work_dir) != str(work_dir.absolute()):
+    if _has_symlink_component(work_dir, base=work_dir.parent):
         raise Failure("work directory path contains a symlink")
     return work_dir
 
@@ -506,12 +558,10 @@ def minimal_env(work_dir):
     tmp = work_dir / "tmp"
     target = work_dir / "target"
     for directory in (home, cargo_home, tmp, target):
-        directory.mkdir(parents=True, exist_ok=True)
         # The candidate runs as an unprivileged user and owns only these
         # writable directories, never the runner command-file directory.
-        os.chmod(directory, 0o777)
-    rustup_home.mkdir(parents=True, exist_ok=True)
-    os.chmod(rustup_home, 0o755)
+        _ensure_candidate_directory(directory, 0o777, base=work_dir)
+    _ensure_candidate_directory(rustup_home, 0o755, base=work_dir)
     toolchain_dir = work_dir / "toolchain"
     toolchain_bin = toolchain_dir / "bin"
     original_home = pathlib.Path.home()
@@ -676,9 +726,9 @@ def ensure_candidate_isolation(env, diagnostics_path=None):
         if true_probe.get("exitCode") != 0:
             raise Failure("cannot run the candidate as an unprivileged user")
         for key in ("HOME", "CARGO_HOME", "TMPDIR", "CARGO_TARGET_DIR"):
-            directory = pathlib.Path(env[key])
-            directory.mkdir(parents=True, exist_ok=True)
-            os.chmod(directory, 0o777)
+            _ensure_candidate_directory(
+                env[key], 0o777, base=env.get("WORK_DIR")
+            )
         id_probe = _run_isolation_probe(
             "candidate-id",
             isolated_candidate_command(["/usr/bin/id"], env),
@@ -722,6 +772,11 @@ def ensure_candidate_isolation(env, diagnostics_path=None):
         diagnostics["ok"] = True
     except Failure as error:
         diagnostics["errors"] = list(error.errors)
+        raise
+    except Exception as error:
+        diagnostics["errors"] = [
+            f"isolation setup failed: {type(error).__name__}: {error}"
+        ]
         raise
     finally:
         if diagnostics_path is not None:
@@ -813,6 +868,8 @@ def _kill_process_group(process, isolated=False):
                         "os.killpg(int(sys.argv[1]), signal.SIGKILL)",
                         str(process.pid),
                     ],
+                    cwd="/",
+                    env={},
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -927,20 +984,20 @@ def verify_apfs(data_dir, require_empty):
         "errors": [],
     }
     errors = evidence["errors"]
-    if data_dir.is_symlink() or not data_dir.is_dir():
+    if not data_dir.is_dir() or _has_symlink_component(
+        data_dir, base=data_dir.parent
+    ):
         errors.append("data directory is missing or is a symlink")
         return evidence
     resolved = pathlib.Path(os.path.realpath(data_dir))
-    if resolved != data_dir.absolute():
-        errors.append("data directory path contains a symlink")
-        return evidence
+    evidence["resolvedDataDir"] = str(resolved)
     fresh = not any(data_dir.iterdir())
     evidence["fresh"] = fresh
     if require_empty and not fresh:
         errors.append("data directory is not empty")
         return evidence
 
-    df_code, df_out, df_err = _run_system_command(["/bin/df", "-P", str(data_dir)])
+    df_code, df_out, df_err = _run_system_command(["/bin/df", "-P", str(resolved)])
     evidence["df"] = {
         "exitCode": df_code,
         "stdout": df_out.decode("utf-8", "replace"),
@@ -1003,13 +1060,6 @@ def verify_apfs(data_dir, require_empty):
         return evidence
     mount_real = pathlib.Path(os.path.realpath(mount_point))
     try:
-        contained = os.path.commonpath([str(resolved), str(mount_real)]) == str(mount_real)
-    except ValueError:
-        contained = False
-    if not contained:
-        errors.append("the data directory is not on the diskutil mount")
-        return evidence
-    try:
         stat_device = os.stat(resolved).st_dev
         mount_stat_device = os.stat(mount_real).st_dev
     except OSError:
@@ -1017,12 +1067,26 @@ def verify_apfs(data_dir, require_empty):
         return evidence
     evidence["statDevice"] = stat_device
     evidence["mountStatDevice"] = mount_stat_device
+    try:
+        contained = os.path.commonpath([str(resolved), str(mount_real)]) == str(
+            mount_real
+        )
+    except ValueError:
+        contained = False
+    evidence["containedInMountPath"] = contained
     if stat_device != mount_stat_device:
         errors.append("the data directory and mount point are different devices")
         return evidence
-    if os.path.realpath(df_mount) != str(mount_real):
-        errors.append("df and diskutil disagree on the mount point")
-        return evidence
+    df_mount_real = pathlib.Path(os.path.realpath(df_mount))
+    if df_mount_real != mount_real:
+        try:
+            df_mount_device = os.stat(df_mount_real).st_dev
+        except OSError:
+            errors.append("df and diskutil disagree on the mount point")
+            return evidence
+        if df_mount_device != mount_stat_device:
+            errors.append("df and diskutil disagree on the mount point")
+            return evidence
     evidence["verified"] = True
     return evidence
 

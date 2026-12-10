@@ -44,7 +44,9 @@ The `benchmark` job runs on `macos-latest`:
      there, and creates a new empty data directory inside the work root;
    - proves the actual directory is APFS with `/bin/df -P`, the df device, and
      `/usr/sbin/diskutil info -plist <device>` (personality/type, mount point,
-     and `st_dev` agreement), failing closed on any mismatch;
+     and `st_dev` agreement), failing closed on any mismatch; the checks accept
+     APFS firmlink real paths by device identity but still reject symlinked
+     path components;
    - fetches and checks out the exact candidate without credentials;
    - records candidate/workflow SHAs, controller head, host/toolchain,
      filesystem evidence, isolation probe diagnostics, and the exact

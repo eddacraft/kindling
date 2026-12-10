@@ -354,7 +354,20 @@ class HostileOutputTests(unittest.TestCase):
             self.assertNotIn("ACTIONS_RUNTIME_TOKEN", joined)
             self.assertNotIn("GITHUB_TOKEN", joined)
 
-    def test_isolation_does_not_chmod_candidate_planted_symlinks(self):
+    def test_candidate_directory_symlinks_are_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            target = root / "runner-owned"
+            target.write_text("do not chmod", encoding="utf-8")
+            target.chmod(0o600)
+            (work / "home").symlink_to(target, target_is_directory=True)
+            with self.assertRaises(apfs.Failure):
+                apfs.minimal_env(work)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_isolation_does_not_chmod_rustup_home_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             rustup = root / "rustup"
@@ -533,6 +546,73 @@ class HostileOutputTests(unittest.TestCase):
             )
             self.assertIn("cargo 1.100.1", cargo_probe["stdout"])
 
+    def test_prepare_toolchain_failure_writes_provision_diagnostic(self):
+        tmp_root = (
+            pathlib.Path("/private/tmp")
+            if pathlib.Path("/private/tmp").is_dir()
+            else pathlib.Path("/tmp")
+        )
+        with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+            root = pathlib.Path(tmp)
+            work = root / "work"
+            pre = work / "pre"
+            controller = root / "controller"
+            controller.mkdir()
+            args = mock.Mock(
+                candidate_sha=CANDIDATE,
+                workflow_sha=WORKFLOW,
+                repository=REPOSITORY,
+                run_id="123",
+                run_attempt="1",
+                work_dir=str(work),
+                pre_dir=str(pre),
+                controller_dir=str(controller),
+            )
+            with mock.patch.object(
+                apfs,
+                "toolchain_sysroot",
+                side_effect=apfs.Failure(
+                    "could not locate the installed Rust toolchain"
+                ),
+            ):
+                with self.assertRaises(apfs.Failure):
+                    apfs.command_prepare(args)
+            provision = json.loads(
+                (pre / "toolchain-provision.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(provision["ok"])
+            self.assertIn(
+                "could not locate the installed Rust toolchain",
+                provision["errors"],
+            )
+            self.assertFalse((pre / "isolation.json").exists())
+
+    def test_isolation_unexpected_errors_are_explained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = apfs.minimal_env(tmp)
+            diagnostics_path = pathlib.Path(tmp) / "isolation.json"
+            with mock.patch.object(apfs.sys, "platform", "darwin"), mock.patch.object(
+                apfs.shutil,
+                "which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ), mock.patch.object(
+                apfs.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=b"", stderr=b""),
+            ), mock.patch.object(
+                apfs,
+                "_ensure_candidate_directory",
+                side_effect=OSError("read-only filesystem"),
+            ):
+                with self.assertRaises(OSError):
+                    apfs.ensure_candidate_isolation(env, diagnostics_path)
+            diagnostics = json.loads(
+                diagnostics_path.read_text(encoding="utf-8")
+            )
+            self.assertFalse(diagnostics["ok"])
+            self.assertIn("OSError", diagnostics["errors"][0])
+            self.assertIn("read-only filesystem", diagnostics["errors"][0])
+
     def test_prepare_failure_retains_isolation_and_toolchain_evidence(self):
         tmp_root = (
             pathlib.Path("/private/tmp")
@@ -624,6 +704,17 @@ class HostileOutputTests(unittest.TestCase):
             diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
             self.assertFalse(diagnostics["ok"])
 
+    def test_isolated_cleanup_uses_empty_env_and_safe_cwd(self):
+        with mock.patch.object(
+            apfs.shutil, "which", return_value="/usr/bin/sudo"
+        ), mock.patch.object(
+            apfs.subprocess, "run", return_value=mock.Mock(returncode=0)
+        ) as run:
+            apfs._kill_process_group(mock.Mock(pid=12345), isolated=True)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["env"], {})
+        self.assertEqual(kwargs["cwd"], "/")
+
     def test_malicious_exit_file_is_rejected_without_echo(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "build.exit"
@@ -710,6 +801,147 @@ class ApfsVerificationTests(unittest.TestCase):
             evidence = apfs.verify_apfs(link, require_empty=True)
         self.assertFalse(evidence["verified"])
         self.assertIn("symlink", evidence["errors"][0])
+
+    def test_apfs_verification_allows_firmlink_realpath(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            resolved_mount = root / "resolved-mount"
+            resolved_data = resolved_mount / "private" / "tmp" / "data"
+            resolved_data.mkdir(parents=True)
+            df = (
+                "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                "/dev/disk3s5 1000 1 999 1% /System/Volumes/Data\n"
+            ).encode()
+            info = plistlib.dumps(
+                {
+                    "FilesystemPersonality": "APFS",
+                    "FilesystemType": "apfs",
+                    "MountPoint": "/System/Volumes/Data",
+                    "VolumeName": "Data",
+                }
+            )
+            real_realpath = os.path.realpath
+
+            def fake_realpath(path):
+                text = str(path)
+                if text == str(data):
+                    return str(resolved_data)
+                if text == "/System/Volumes/Data":
+                    return str(resolved_mount)
+                return real_realpath(path)
+
+            def fake_run(argv, timeout=30):
+                if argv[0] == "/bin/df":
+                    return 0, df, b""
+                if argv[0] == "/usr/sbin/diskutil":
+                    return 0, info, b""
+                return 127, b"", b"unexpected"
+
+            with mock.patch.object(
+                apfs.os.path, "realpath", side_effect=fake_realpath
+            ), mock.patch.object(
+                apfs, "_run_system_command", side_effect=fake_run
+            ):
+                evidence = apfs.verify_apfs(data, require_empty=True)
+            self.assertTrue(evidence["verified"], evidence)
+            self.assertEqual(
+                evidence["resolvedDataDir"], str(resolved_data)
+            )
+
+    def test_apfs_verification_allows_same_device_firmlink_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            mount_dir = root / "mount"
+            mount_dir.mkdir()
+            df = (
+                "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                "/dev/disk3s5 1000 1 999 1% /System/Volumes/Data\n"
+            ).encode()
+            info = plistlib.dumps(
+                {
+                    "FilesystemPersonality": "APFS",
+                    "FilesystemType": "apfs",
+                    "MountPoint": "/System/Volumes/Data",
+                    "VolumeName": "Data",
+                }
+            )
+            real_realpath = os.path.realpath
+
+            def fake_realpath(path):
+                if str(path) == "/System/Volumes/Data":
+                    return str(mount_dir)
+                return real_realpath(path)
+
+            def fake_run(argv, timeout=30):
+                if argv[0] == "/bin/df":
+                    return 0, df, b""
+                if argv[0] == "/usr/sbin/diskutil":
+                    return 0, info, b""
+                return 127, b"", b"unexpected"
+
+            with mock.patch.object(
+                apfs.os.path, "realpath", side_effect=fake_realpath
+            ), mock.patch.object(
+                apfs, "_run_system_command", side_effect=fake_run
+            ):
+                evidence = apfs.verify_apfs(data, require_empty=True)
+            self.assertTrue(evidence["verified"], evidence)
+            self.assertEqual(
+                evidence["statDevice"], evidence["mountStatDevice"]
+            )
+
+    def test_apfs_verification_allows_firmlink_df_mount_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            mount_dir = root / "mount"
+            mount_dir.mkdir()
+            df_mount_dir = root / "df-mount"
+            df_mount_dir.mkdir()
+            df = (
+                "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                "/dev/disk3s5 1000 1 999 1% /private/tmp\n"
+            ).encode()
+            info = plistlib.dumps(
+                {
+                    "FilesystemPersonality": "APFS",
+                    "FilesystemType": "apfs",
+                    "MountPoint": "/System/Volumes/Data",
+                    "VolumeName": "Data",
+                }
+            )
+            real_realpath = os.path.realpath
+
+            def fake_realpath(path):
+                text = str(path)
+                if text == "/System/Volumes/Data":
+                    return str(mount_dir)
+                if text == "/private/tmp":
+                    return str(df_mount_dir)
+                return real_realpath(path)
+
+            def fake_run(argv, timeout=30):
+                if argv[0] == "/bin/df":
+                    return 0, df, b""
+                if argv[0] == "/usr/sbin/diskutil":
+                    return 0, info, b""
+                return 127, b"", b"unexpected"
+
+            with mock.patch.object(
+                apfs.os.path, "realpath", side_effect=fake_realpath
+            ), mock.patch.object(
+                apfs, "_run_system_command", side_effect=fake_run
+            ):
+                evidence = apfs.verify_apfs(data, require_empty=True)
+            self.assertTrue(evidence["verified"], evidence)
+            self.assertEqual(
+                evidence["statDevice"], evidence["mountStatDevice"]
+            )
 
     def test_benchmark_evidence_must_still_be_fresh(self):
         evidence = {

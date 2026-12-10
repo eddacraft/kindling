@@ -48,7 +48,10 @@ at each release; older distribution approaches may now be superseded.
   `toolchain` directory there, and keeps all candidate-writable directories
   beneath that root. `prepare` writes `isolation.json` with path metadata and
   each sudo/cargo/rustc probe's exit status, stdout, and stderr before it can
-  fail, so the pre-candidate artifact retains actionable diagnostics.
+  fail, so the pre-candidate artifact retains actionable diagnostics. APFS
+  verification accepts firmlink real paths by device identity while rejecting
+  symlinked path components, so the `/private/tmp` work root is not mistaken
+  for a non-APFS path on modern macOS.
 
 - **`keyed-durable` bench group and the ext4 release gate (KINTEG-015e; spec
   "Performance contract and bench (T3, G-2)").** `kindling-bench` gains the
