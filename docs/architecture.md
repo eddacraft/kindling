@@ -81,7 +81,7 @@ Two integration paths share the same core:
 
 ## Crates
 
-All published crates share the workspace version (see `Cargo.toml`, currently `0.4.1`).
+All published crates share the workspace version (see `Cargo.toml`, currently `0.5.0`).
 
 | Crate                | Layer         | Depends on               | Use when                                            |
 | -------------------- | ------------- | ------------------------ | --------------------------------------------------- |

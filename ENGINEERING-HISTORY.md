@@ -144,8 +144,48 @@ at each release; older distribution approaches may now be superseded.
   (`keyedWindowMs`, `keyedReplays`, `keyedSaturatedOperations`).
   `default-run = "kindling-bench"` makes the documented
   `cargo run -p kindling-bench` commands work again; they had stopped
-  resolving once the crate had three binaries. Release numbers are recorded at
-  release prep.
+  resolving once the crate had three binaries. The 0.5.0 run is recorded in
+  the next entry.
+
+- **0.5.0 ext4 release gate: pass (KINTEG-015e).** Run on 2026-12-10 at the
+  release-prep commit with
+  `cargo run -p kindling-bench --release -- --profile standard --only-group keyed-durable --runs 5 --data-dir <ext4 dir>`:
+  Linux x86_64, 4 logical CPUs, release build, data directory on ext4 (the OS
+  disk). The bench recorded `durabilityMeasured: true`, `synchronous` FULL for
+  keyed commits and NORMAL otherwise, and `fullfsync` and
+  `checkpoint_fullfsync` off. It exited 0 with outcome `pass`. The gated
+  values are medians of each run's p95, against a 1 ms budget:
+  - `ordinary-append-mixed`: 468.8 µs (runs: 465.2, 471.8, 468.8, 466.9,
+    473.2);
+  - `keyed-append-replay`: 229.2 µs (runs: 229.2, 227.5, 416.3, 228.5,
+    230.1).
+
+  The other metrics are reported, not gated. Medians across the five runs:
+
+  | Metric                                | p50 (µs) | p95 (µs) | p99 (µs) | ops/s |
+  | ------------------------------------- | -------: | -------: | -------: | ----: |
+  | `ordinary-append-mixed`               |      299 |      469 |   16,403 | 1,631 |
+  | `keyed-append-mixed`                  |    9,472 |   20,629 |   21,810 |     5 |
+  | `keyed-append-replay`                 |      169 |      229 |      282 | 5,575 |
+  | `keyed-append-durable-1ps`            |    3,649 |    4,251 |    4,251 |     1 |
+  | `keyed-append-durable-5ps`            |    3,609 |    3,990 |    5,010 |     5 |
+  | `keyed-append-durable-20ps`           |    3,468 |    3,902 |    6,489 |    20 |
+  | `keyed-append-durable-50ps`           |    3,434 |    4,026 |    6,276 |    50 |
+  | `keyed-append-durable-saturated`      |    3,202 |    3,582 |    6,373 |   305 |
+  | `keyed-append-durable-open-loop-50ps` |    4,232 |    5,585 |    7,804 |    50 |
+
+  A durable keyed commit costs about 3.2–3.6 ms on this disk and saturates at
+  about 300 commits/s. The gate is load-sensitive: an earlier run on this host
+  while it was oversubscribed (15-minute load ~10 on 4 CPUs) failed
+  `ordinary-append-mixed` (median p95 1908.8 µs); the run recorded here was
+  taken with the host quiet (load ~2.0) and is the release gate result.
+
+- **APFS report deferred (KINTEG-015e).** The spec and the release runbook ask
+  for the same group's report on APFS before 0.5.0. APFS is report-only
+  (outcome `not-applicable`), so the gate does not depend on it. The report
+  could not be produced from the Linux release-prep host and will follow in a
+  later docs change, from `--only-group keyed-durable --runs 5 --data-dir
+  <APFS dir>`. The macOS durability caveat stays in the docs.
 
 - **Daemon instance signal (KINTEG-016; maintainer decision in #451, design
   council plan-56f99c9d).** Server: `serve_with_state` mints the id once it
