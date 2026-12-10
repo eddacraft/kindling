@@ -1,0 +1,146 @@
+{
+  "version": "1.0",
+  "description": "Public hook-payload fixtures for kindling adapter authors. Each case is an OpenCode event and the exact observation input the adapter's mapEvent produces. Derived from the adapter source fixtures; do not edit by hand.",
+  "adapter": "opencode",
+  "source": "packages/kindling-adapter-opencode/test/fixtures/hook-payload-cases.json",
+  "generator": "packages/kindling/scripts/sync-fixtures.mjs",
+  "cases": [
+    {
+      "name": "tool_call_read",
+      "eventType": "tool_call",
+      "event": {
+        "type": "tool_call",
+        "timestamp": 1767225600000,
+        "sessionId": "oc-session-1",
+        "repoId": "/repo",
+        "toolName": "read_file",
+        "args": {
+          "path": "src/auth.ts"
+        },
+        "result": "export function login() {}",
+        "duration_ms": 42
+      },
+      "expected": {
+        "kind": "tool_call",
+        "content": "Tool: read_file\n\nexport function login() {}",
+        "provenance": {
+          "toolName": "read_file",
+          "args": {
+            "path": "src/auth.ts"
+          },
+          "duration_ms": 42,
+          "hasError": false
+        },
+        "scopeIds": {
+          "sessionId": "oc-session-1",
+          "repoId": "/repo"
+        }
+      }
+    },
+    {
+      "name": "command_success",
+      "eventType": "command",
+      "event": {
+        "type": "command",
+        "timestamp": 1767225601000,
+        "sessionId": "oc-session-1",
+        "repoId": "/repo",
+        "command": "pnpm test",
+        "exitCode": 0,
+        "stdout": "All tests passed",
+        "cwd": "/repo"
+      },
+      "expected": {
+        "kind": "command",
+        "content": "$ pnpm test\n\nAll tests passed\n\nExit code: 0",
+        "provenance": {
+          "cmd": "pnpm",
+          "exitCode": 0,
+          "cwd": "/repo",
+          "hasStderr": false
+        },
+        "scopeIds": {
+          "sessionId": "oc-session-1",
+          "repoId": "/repo"
+        }
+      }
+    },
+    {
+      "name": "file_change_with_diff",
+      "eventType": "file_change",
+      "event": {
+        "type": "file_change",
+        "timestamp": 1767225602000,
+        "sessionId": "oc-session-1",
+        "repoId": "/repo",
+        "paths": ["src/index.ts", "src/types.ts"],
+        "diff": "@@ -1,3 +1,4 @@\n+import foo",
+        "additions": 1,
+        "deletions": 0
+      },
+      "expected": {
+        "kind": "file_diff",
+        "content": "Modified files:\n  src/index.ts\n  src/types.ts\n\n+1 -0\n\n@@ -1,3 +1,4 @@\n+import foo",
+        "provenance": {
+          "paths": ["src/index.ts", "src/types.ts"],
+          "additions": 1,
+          "deletions": 0,
+          "fileCount": 2
+        },
+        "scopeIds": {
+          "sessionId": "oc-session-1",
+          "repoId": "/repo"
+        }
+      }
+    },
+    {
+      "name": "runtime_error",
+      "eventType": "error",
+      "event": {
+        "type": "error",
+        "timestamp": 1767225603000,
+        "sessionId": "oc-session-1",
+        "message": "TypeError: Cannot read property",
+        "stack": "Error: TypeError\n  at foo.ts:10\n  at bar.ts:20",
+        "source": "runtime"
+      },
+      "expected": {
+        "kind": "error",
+        "content": "TypeError: Cannot read property",
+        "provenance": {
+          "source": "runtime",
+          "stackPreview": "Error: TypeError\n  at foo.ts:10\n  at bar.ts:20"
+        },
+        "scopeIds": {
+          "sessionId": "oc-session-1"
+        }
+      }
+    },
+    {
+      "name": "assistant_message",
+      "eventType": "message",
+      "event": {
+        "type": "message",
+        "timestamp": 1767225604000,
+        "sessionId": "oc-session-1",
+        "repoId": "/repo",
+        "role": "assistant",
+        "content": "I found the issue",
+        "model": "claude-3"
+      },
+      "expected": {
+        "kind": "message",
+        "content": "I found the issue",
+        "provenance": {
+          "role": "assistant",
+          "model": "claude-3",
+          "length": 17
+        },
+        "scopeIds": {
+          "sessionId": "oc-session-1",
+          "repoId": "/repo"
+        }
+      }
+    }
+  ]
+}
