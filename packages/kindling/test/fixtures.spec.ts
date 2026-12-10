@@ -17,8 +17,10 @@ import type { ObservationKind, ScopeIds } from '../src/generated/index.js';
 
 // The published, versioned artifact (the npm-shipped copy under the package).
 import fixtures from '../fixtures/hook-payloads/claude-code.json';
+import opencodeFixtures from '../fixtures/hook-payloads/opencode.json';
 // The internal source of truth the published fixtures are derived from.
 import internalCases from '../../../crates/kindling/tests/fixtures/capture-cases.json';
+import opencodeCases from '../../kindling-adapter-opencode/test/fixtures/hook-payload-cases.json';
 
 // Runtime allow-list of observation kinds, kept in lock-step with the generated
 // `ObservationKind` union: `satisfies` makes an invalid literal a compile error,
@@ -118,5 +120,35 @@ describe('published hook-payload fixtures', () => {
     // The published `cases` must be byte-equal (structurally) to the internal
     // source. If this fails, run `pnpm --filter @eddacraft/kindling sync-fixtures`.
     expect(cases).toEqual(internalCases);
+  });
+});
+
+describe('published OpenCode hook-payload fixtures', () => {
+  const openCodeCases = opencodeFixtures.cases as FixtureCase[];
+
+  it('carries the OpenCode envelope', () => {
+    expect(opencodeFixtures.version).toBe('1.0');
+    expect(opencodeFixtures.adapter).toBe('opencode');
+    expect(opencodeFixtures.source).toBe(
+      'packages/kindling-adapter-opencode/test/fixtures/hook-payload-cases.json',
+    );
+  });
+
+  it('covers every observation-producing event type', () => {
+    const kinds = new Set(openCodeCases.map((c) => c.expected.kind));
+    expect(kinds).toEqual(new Set(['tool_call', 'command', 'file_diff', 'error', 'message']));
+  });
+
+  it.each(openCodeCases.map((c) => [c.name, c] as const))(
+    'case %s has a valid, JSON-round-trippable expected observation',
+    (_name, c) => {
+      expect(OBSERVATION_KINDS as readonly string[]).toContain(c.expected.kind);
+      expect(isPlainObject(c.expected.scopeIds)).toBe(true);
+      expect(JSON.parse(JSON.stringify(c))).toEqual(c);
+    },
+  );
+
+  it('has not drifted from the OpenCode source fixtures', () => {
+    expect(openCodeCases).toEqual(opencodeCases);
   });
 });
