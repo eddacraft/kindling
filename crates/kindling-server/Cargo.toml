@@ -23,9 +23,9 @@ name = "failpoints"
 required-features = ["test-failpoints"]
 
 [dependencies]
-kindling-types = { path = "../kindling-types", version = "0.4.1" }
-kindling-store = { path = "../kindling-store", version = "0.4.1" }
-kindling-service = { path = "../kindling-service", version = "0.4.1" }
+kindling-types = { path = "../kindling-types", version = "0.5.0" }
+kindling-store = { path = "../kindling-store", version = "0.5.0" }
+kindling-service = { path = "../kindling-service", version = "0.5.0" }
 axum = "0.8"
 mime = "0.3"
 tokio = { version = "1", features = [
