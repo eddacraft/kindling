@@ -277,6 +277,35 @@ async fn via_daemon_subdir_routes_to_the_hook_project_db() {
     })
     .await
     .unwrap();
+
+    // Transport-level proof: the daemon itself served the `--via-daemon`
+    // writes. Every data request opens its project in the daemon's own
+    // per-session registry, so `/v1/health` records the repo's project id,
+    // a side effect only the daemon can produce. If `--via-daemon` had
+    // silently fallen back to embedded writes, the daemon would have served
+    // nothing and this list would be empty.
+    let client = kindling_client::Client::with_config(kindling_client::ClientConfig {
+        socket_path: socket.clone(),
+        port_path: kindling_home.join("kindling.port"),
+        project_root: ws.git_root(),
+        expected_schema_version: kindling_store::wire_version(),
+        connect_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(10),
+        spawn: kindling_client::Spawner::custom(|| {
+            panic!("the daemon is already running; the client must not spawn it")
+        }),
+        transport: kindling_client::Transport::Uds,
+        spawn_log_path: None,
+    });
+    let health = client.health().await.expect("daemon health");
+    assert!(
+        health
+            .projects
+            .contains(&kindling_store::project_id(&ws.git_root())),
+        "the daemon did not serve the --via-daemon writes: projects = {:?}",
+        health.projects
+    );
+
     handle.abort();
     let _ = handle.await;
 
