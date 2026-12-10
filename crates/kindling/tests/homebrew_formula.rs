@@ -201,12 +201,16 @@ fn assert_success(out: &Output) {
     );
 }
 
-const PLATFORM_TARGETS: [&str; 4] = [
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-gnu",
-];
+fn platform_checksums(
+    [aarch64_apple, x86_64_apple, aarch64_linux, x86_64_linux]: [&str; 4],
+) -> [(&str, &str); 4] {
+    [
+        ("aarch64-apple-darwin", aarch64_apple),
+        ("x86_64-apple-darwin", x86_64_apple),
+        ("aarch64-unknown-linux-gnu", aarch64_linux),
+        ("x86_64-unknown-linux-gnu", x86_64_linux),
+    ]
+}
 
 fn platform_sha256(text: &str, target: &str) -> Option<String> {
     let url_fragment = format!("{target}.tar.gz");
@@ -246,7 +250,7 @@ fn assert_formula_checksums(text: &str, version: &str, hashes: [&str; 4]) {
         !text.contains("==>"),
         "diagnostic marker leaked into the formula:\n{text}"
     );
-    for (target, expected) in PLATFORM_TARGETS.iter().zip(hashes) {
+    for (target, expected) in platform_checksums(hashes) {
         let actual = platform_sha256(text, target)
             .unwrap_or_else(|| panic!("missing sha256 in the {target} platform block:\n{text}"));
         assert_eq!(
@@ -419,7 +423,7 @@ fn checksum_assertion_rejects_hashes_swapped_between_platform_blocks() {
         SHA_AARCH64_LINUX,
         SHA_X86_64_LINUX,
     ];
-    for (target, expected) in PLATFORM_TARGETS.into_iter().zip(swapped_hashes) {
+    for (target, expected) in platform_checksums(swapped_hashes) {
         assert_eq!(
             platform_sha256(&swapped, target).as_deref(),
             Some(expected),

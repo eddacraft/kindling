@@ -105,24 +105,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 times.push(started.elapsed());
             }
         }
-        times.sort();
+        let summary = LatencySummary::from_samples(&times, Duration::ZERO);
         println!(
             "{}",
             serde_json::json!({
                 "query": query,
-                "p50_ms": p50_ms(&times),
-                "min_ms": times[0].as_secs_f64() * 1e3,
-                "max_ms": times[times.len() - 1].as_secs_f64() * 1e3,
+                "p50_ms": summary.p50_us / 1e3,
+                "min_ms": summary.min_us / 1e3,
+                "max_ms": summary.max_us / 1e3,
                 "candidates": ids.len(),
                 "ids": ids,
             })
         );
     }
     Ok(())
-}
-
-fn p50_ms(samples: &[Duration]) -> f64 {
-    LatencySummary::from_samples(samples, Duration::ZERO).p50_us / 1e3
 }
 
 #[cfg(test)]
@@ -138,7 +134,7 @@ mod tests {
             Duration::from_millis(4),
         ];
 
-        let p50 = p50_ms(&samples);
+        let p50 = LatencySummary::from_samples(&samples, Duration::ZERO).p50_us / 1e3;
 
         assert!((p50 - 2.0).abs() < 1e-9, "p50 was {p50}");
     }

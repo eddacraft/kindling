@@ -190,8 +190,9 @@ fn strip_comments(source: &str, syntax: SourceSyntax) -> String {
             continue;
         }
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_block_comment(bytes, i, syntax);
-            active.push(' ');
+            let (end, kept) = skip_block_comment(bytes, i, syntax);
+            active.push_str(&kept);
+            i = end;
             continue;
         }
         if syntax == SourceSyntax::Rust && bytes[i] == b'r' {
@@ -223,9 +224,12 @@ fn strip_comments(source: &str, syntax: SourceSyntax) -> String {
     active
 }
 
-fn skip_block_comment(bytes: &[u8], start: usize, syntax: SourceSyntax) -> usize {
+/// Skip a block comment and keep its newlines (plus one space) so later tokens
+/// stay on the same lines as in the original source.
+fn skip_block_comment(bytes: &[u8], start: usize, syntax: SourceSyntax) -> (usize, String) {
     let mut depth = 1;
     let mut i = start + 2;
+    let mut kept = String::from(" ");
     while i < bytes.len() && depth > 0 {
         if syntax == SourceSyntax::Rust && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             depth += 1;
@@ -234,10 +238,13 @@ fn skip_block_comment(bytes: &[u8], start: usize, syntax: SourceSyntax) -> usize
             depth -= 1;
             i += 2;
         } else {
+            if bytes[i] == b'\n' {
+                kept.push('\n');
+            }
             i += 1;
         }
     }
-    i
+    (i, kept)
 }
 
 /// End of a quoted string starting at `start`, including its closing quote.
@@ -506,6 +513,16 @@ fn evidence_check_ignores_comment_markers_inside_strings() {
         "'also dead'",
         SourceSyntax::Script
     ));
+}
+
+#[test]
+fn strip_comments_keeps_newlines_inside_block_comments() {
+    let stripped = strip_comments(
+        "fn live() {}\n/*\nfn retired_test() {}\n*/\nfn other() {}\n",
+        SourceSyntax::Rust,
+    );
+    assert_eq!(stripped, "fn live() {}\n \n\n\nfn other() {}\n");
+    assert!(!stripped.contains("fn retired_test"));
 }
 
 #[test]
