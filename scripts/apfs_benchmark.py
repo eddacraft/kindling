@@ -27,6 +27,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -103,6 +104,8 @@ PRE_FILES = (
     "filesystem.json",
     "host.json",
     "toolchain.json",
+    "toolchain-provision.json",
+    "isolation.json",
     "command.json",
     "candidate-head.txt",
     "candidate-status.txt",
@@ -115,6 +118,7 @@ BUILD_FILES = (
     "build.stderr.log",
     "candidate-head.txt",
     "candidate-status.txt",
+    "isolation.json",
 )
 RAW_FILES = (
     "benchmark.exit",
@@ -122,6 +126,7 @@ RAW_FILES = (
     "benchmark.stderr.log",
     "benchmark.filesystem.json",
     "benchmark.command.json",
+    "isolation.json",
 )
 
 
@@ -299,11 +304,205 @@ def parse_exit(path, label):
     raise Failure(f"{label}: invalid exit status")
 
 
+def _runner_home_roots():
+    home = pathlib.Path.home()
+    roots = {home, pathlib.Path(os.path.realpath(home))}
+    return [root for root in roots if str(root) not in {"", os.sep}]
+
+
+def _path_is_within(path, roots):
+    path = pathlib.Path(path)
+    for root in roots:
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _inside_untraversable_runner_home(path):
+    for root in _runner_home_roots():
+        if not _path_is_within(path, [root]):
+            continue
+        try:
+            mode = os.stat(root).st_mode
+        except OSError:
+            continue
+        if not mode & 0o001:
+            return True
+    return False
+
+
+def prepare_work_dir(work_dir):
+    """Create a fresh world-traversable work root outside the runner home.
+
+    GitHub-hosted macOS runner homes are mode 0700, so the unprivileged
+    candidate cannot reach anything below ~/work or the runner's cargo and
+    rustup homes. The work root is 0711: the candidate can traverse to its
+    explicitly writable children but cannot enumerate or replace siblings.
+    """
+    work_dir = pathlib.Path(work_dir)
+    absolute = work_dir.absolute()
+    if _inside_untraversable_runner_home(absolute):
+        raise Failure("work directory must not be inside the runner home")
+    if work_dir.is_symlink() or work_dir.exists():
+        raise Failure("work directory already exists")
+    if not work_dir.parent.is_dir():
+        raise Failure("work directory parent is missing")
+    try:
+        work_dir.mkdir(mode=0o711)
+        os.chmod(work_dir, 0o711)
+    except OSError:
+        raise Failure("could not create the work directory")
+    if os.path.realpath(work_dir) != str(work_dir.absolute()):
+        raise Failure("work directory path contains a symlink")
+    return work_dir
+
+
+def ensure_work_dir(work_dir):
+    """Fail closed unless the prepared work root is still runner-owned."""
+    work_dir = pathlib.Path(work_dir)
+    try:
+        info = os.lstat(work_dir)
+    except OSError:
+        raise Failure("work directory is missing")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise Failure("work directory is missing or is a symlink")
+    if info.st_mode & 0o022:
+        raise Failure("work directory is writable by group or other users")
+    if info.st_uid != os.getuid():
+        raise Failure("work directory is not owned by the runner user")
+    if os.path.realpath(work_dir) != str(work_dir.absolute()):
+        raise Failure("work directory path contains a symlink")
+    return work_dir
+
+
+def toolchain_sysroot():
+    """Locate the runner-installed toolchain through its rustc proxy."""
+    rustc = shutil.which("rustc")
+    if not rustc:
+        raise Failure("rustc is not available on the runner")
+    try:
+        completed = subprocess.run(
+            [rustc, "--print", "sysroot"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise Failure("could not locate the installed Rust toolchain")
+    if completed.returncode != 0:
+        raise Failure("could not locate the installed Rust toolchain")
+    text = _probe_output(completed.stdout).strip()
+    if not text:
+        raise Failure("could not locate the installed Rust toolchain")
+    return pathlib.Path(text)
+
+
+def _verify_read_only_toolchain(root):
+    root = pathlib.Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise Failure("isolated toolchain is missing or is a symlink")
+    for name in ("cargo", "rustc"):
+        if not (root / "bin" / name).is_file():
+            raise Failure("isolated toolchain is incomplete")
+    try:
+        for current, directories, files in os.walk(root, followlinks=False):
+            for name in list(directories) + files:
+                path = pathlib.Path(current) / name
+                info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode):
+                    raise Failure("isolated toolchain contains a symlink")
+                if info.st_mode & 0o022:
+                    raise Failure("isolated toolchain is writable")
+        if root.stat().st_mode & 0o022:
+            raise Failure("isolated toolchain is writable")
+    except OSError:
+        raise Failure("isolated toolchain is not readable")
+
+
+def prepare_toolchain(work_dir, source_sysroot=None):
+    """Copy the runner toolchain into a read-only candidate-visible tree.
+
+    The source is the toolchain the trusted workflow installed. The
+    candidate receives only the copy, which is owned by the runner and has
+    no group/other write bits; it never reads the runner's cargo/rustup
+    home.
+    """
+    work_dir = pathlib.Path(work_dir)
+    destination = work_dir / "toolchain"
+    if destination.exists() or destination.is_symlink():
+        _verify_read_only_toolchain(destination)
+        return {
+            "toolchainDir": str(destination),
+            "cargo": str(destination / "bin" / "cargo"),
+            "rustc": str(destination / "bin" / "rustc"),
+            "reused": True,
+        }
+    source = pathlib.Path(source_sysroot) if source_sysroot else toolchain_sysroot()
+    source = pathlib.Path(os.path.realpath(source))
+    if not source.is_dir():
+        raise Failure("installed Rust toolchain is missing")
+    for name in ("cargo", "rustc"):
+        if not (source / "bin" / name).is_file():
+            raise Failure("installed Rust toolchain is incomplete")
+    try:
+        staging = pathlib.Path(
+            tempfile.mkdtemp(prefix=".toolchain-", dir=work_dir)
+        )
+    except OSError:
+        raise Failure("could not prepare the isolated Rust toolchain")
+    copied = staging / "toolchain"
+    try:
+        shutil.copytree(source, copied, symlinks=False, copy_function=shutil.copyfile)
+        for current, directories, files in os.walk(copied, followlinks=False):
+            for name in list(directories) + files:
+                if (pathlib.Path(current) / name).is_symlink():
+                    raise Failure("isolated toolchain contains a symlink")
+        for current, directories, files in os.walk(copied, followlinks=False):
+            for name in directories:
+                os.chmod(pathlib.Path(current) / name, 0o755)
+            for name in files:
+                path = pathlib.Path(current) / name
+                relative = path.relative_to(copied)
+                source_mode = os.lstat(source / relative).st_mode
+                mode = 0o755 if source_mode & 0o111 else 0o644
+                os.chmod(path, mode)
+        os.chmod(copied, 0o755)
+        _verify_read_only_toolchain(copied)
+        os.rename(copied, destination)
+    except Failure:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise Failure("could not prepare the isolated Rust toolchain")
+    shutil.rmtree(staging, ignore_errors=True)
+    _verify_read_only_toolchain(destination)
+    return {
+        "sourceSysroot": str(source),
+        "toolchainDir": str(destination),
+        "cargo": str(destination / "bin" / "cargo"),
+        "rustc": str(destination / "bin" / "rustc"),
+        "reused": False,
+    }
+
+
 def minimal_env(work_dir):
-    """Environment without Actions, cloud, or user credentials."""
+    """Environment without Actions, cloud, user credentials, or runner-home paths.
+
+    The candidate runs as `nobody`. GitHub-hosted macOS runner homes are
+    mode 0700, so PATH and the toolchain must not point at the runner's
+    cargo/rustup homes. The candidate uses the read-only toolchain copy in
+    the world-traversable work directory instead.
+    """
     work_dir = pathlib.Path(work_dir)
     home = work_dir / "home"
     cargo_home = work_dir / "cargo-home"
+    rustup_home = work_dir / "rustup-home"
     tmp = work_dir / "tmp"
     target = work_dir / "target"
     for directory in (home, cargo_home, tmp, target):
@@ -311,19 +510,34 @@ def minimal_env(work_dir):
         # The candidate runs as an unprivileged user and owns only these
         # writable directories, never the runner command-file directory.
         os.chmod(directory, 0o777)
+    rustup_home.mkdir(parents=True, exist_ok=True)
+    os.chmod(rustup_home, 0o755)
+    toolchain_dir = work_dir / "toolchain"
+    toolchain_bin = toolchain_dir / "bin"
     original_home = pathlib.Path.home()
     original_cargo_home = pathlib.Path(
         os.environ.get("CARGO_HOME", str(original_home / ".cargo"))
     )
-    rustup_home = pathlib.Path(
+    original_rustup_home = pathlib.Path(
         os.environ.get("RUSTUP_HOME", str(original_home / ".rustup"))
     )
-    path = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-    cargo_bin = str(original_cargo_home / "bin")
-    if cargo_bin not in path.split(":"):
-        path = cargo_bin + ":" + path
+    excluded = _runner_home_roots() + [original_cargo_home, original_rustup_home]
+    entries = [str(toolchain_bin)]
+    for entry in os.environ.get(
+        "PATH", "/usr/bin:/bin:/usr/sbin:/sbin"
+    ).split(":"):
+        if not entry or not entry.startswith("/"):
+            continue
+        if entry in entries:
+            continue
+        if _path_is_within(pathlib.Path(os.path.abspath(entry)), excluded):
+            continue
+        entries.append(entry)
+    for entry in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        if entry not in entries:
+            entries.append(entry)
     return {
-        "PATH": path,
+        "PATH": ":".join(entries),
         "HOME": str(home),
         "USER": "runner",
         "LOGNAME": "runner",
@@ -331,11 +545,15 @@ def minimal_env(work_dir):
         "LC_ALL": "C",
         "TMPDIR": str(tmp),
         "CARGO_HOME": str(cargo_home),
-        "CARGO_TARGET_DIR": str(work_dir / "target"),
+        "CARGO_TARGET_DIR": str(target),
         "CARGO_TERM_COLOR": "never",
         "RUSTUP_AUTO_INSTALL": "0",
         "RUSTUP_NO_UPDATE_CHECK": "1",
         "RUSTUP_HOME": str(rustup_home),
+        "TOOLCHAIN_DIR": str(toolchain_dir),
+        "TOOLCHAIN_BIN": str(toolchain_bin),
+        "RUSTC": str(toolchain_bin / "rustc"),
+        "WORK_DIR": str(work_dir),
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
@@ -345,54 +563,173 @@ def minimal_env(work_dir):
 CANDIDATE_USER = "nobody"
 
 
-def ensure_candidate_isolation(env):
+def _probe_output(value, limit=4096):
+    if not isinstance(value, (bytes, str)):
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    return value[:limit]
+
+
+def _path_probe(path):
+    path = pathlib.Path(path)
+    result = {"path": str(path)}
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        result["error"] = str(error)
+        return result
+    result.update(
+        {
+            "exists": True,
+            "isSymlink": stat.S_ISLNK(info.st_mode),
+            "isDirectory": stat.S_ISDIR(info.st_mode),
+            "mode": format(stat.S_IMODE(info.st_mode), "04o"),
+            "uid": info.st_uid,
+            "gid": info.st_gid,
+            "realpath": os.path.realpath(path),
+        }
+    )
+    return result
+
+
+def _run_isolation_probe(name, argv, cwd, timeout=60):
+    result = {"name": name, "argv": list(argv)}
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=timeout,
+        )
+        result["exitCode"] = completed.returncode
+        result["stdout"] = _probe_output(completed.stdout)
+        result["stderr"] = _probe_output(completed.stderr)
+    except subprocess.TimeoutExpired as error:
+        result["timedOut"] = True
+        result["stdout"] = _probe_output(error.stdout)
+        result["stderr"] = _probe_output(error.stderr)
+    except OSError as error:
+        result["error"] = str(error)
+    return result
+
+
+def ensure_candidate_isolation(env, diagnostics_path=None):
     """Prove the untrusted candidate can run as an unprivileged user.
 
     The runner command files, controller checkout, Actions cache and runner
     process environment belong to the runner user. A different uid cannot
     write them, replace the controller, or read a runner process environment.
+    Probe stdout/stderr and path metadata are retained at diagnostics_path,
+    including when the probe fails.
     """
-    if sys.platform != "darwin":
-        raise Failure("candidate isolation requires GitHub-hosted macOS")
-    sudo = shutil.which("sudo")
-    env_bin = shutil.which("env")
-    if not sudo or not env_bin:
-        raise Failure("candidate isolation needs sudo and env")
-    probe = subprocess.run(
-        [
-            sudo,
-            "-n",
-            "-u",
-            CANDIDATE_USER,
-            "--",
-            env_bin,
-            "-i",
-            "PATH=/usr/bin:/bin",
-            "/usr/bin/true",
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-        timeout=30,
+    diagnostics = {
+        "schemaVersion": SCHEMA_VERSION,
+        "candidateUser": CANDIDATE_USER,
+        "ok": False,
+        "paths": {},
+        "probes": [],
+    }
+    probe_cwd = pathlib.Path(
+        env.get("WORK_DIR") or env.get("TMPDIR") or env.get("HOME") or "/tmp"
     )
-    if probe.returncode != 0:
-        raise Failure("cannot run the candidate as an unprivileged user")
-    for key in ("HOME", "CARGO_HOME", "TMPDIR", "CARGO_TARGET_DIR"):
-        directory = pathlib.Path(env[key])
-        directory.mkdir(parents=True, exist_ok=True)
-        os.chmod(directory, 0o777)
-    for tool in ("cargo", "rustc"):
-        probe = subprocess.run(
-            isolated_candidate_command([tool, "--version"], env),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=60,
+    try:
+        if sys.platform != "darwin":
+            raise Failure("candidate isolation requires GitHub-hosted macOS")
+        sudo = shutil.which("sudo")
+        env_bin = shutil.which("env")
+        if not sudo or not env_bin:
+            raise Failure("candidate isolation needs sudo and env")
+        for key in (
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "TMPDIR",
+            "CARGO_TARGET_DIR",
+            "TOOLCHAIN_DIR",
+            "TOOLCHAIN_BIN",
+            "WORK_DIR",
+        ):
+            value = env.get(key)
+            if value:
+                diagnostics["paths"][key] = _path_probe(value)
+        true_probe = _run_isolation_probe(
+            "sudo-true",
+            [
+                sudo,
+                "-n",
+                "-u",
+                CANDIDATE_USER,
+                "--",
+                env_bin,
+                "-i",
+                "PATH=/usr/bin:/bin",
+                "/usr/bin/true",
+            ],
+            probe_cwd,
+            timeout=30,
         )
-        if probe.returncode != 0:
-            raise Failure(f"the candidate user cannot run {tool}")
+        diagnostics["probes"].append(true_probe)
+        if true_probe.get("exitCode") != 0:
+            raise Failure("cannot run the candidate as an unprivileged user")
+        for key in ("HOME", "CARGO_HOME", "TMPDIR", "CARGO_TARGET_DIR"):
+            directory = pathlib.Path(env[key])
+            directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, 0o777)
+        id_probe = _run_isolation_probe(
+            "candidate-id",
+            isolated_candidate_command(["/usr/bin/id"], env),
+            probe_cwd,
+            timeout=30,
+        )
+        diagnostics["probes"].append(id_probe)
+        stat_paths = [
+            env[key]
+            for key in (
+                "HOME",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "TMPDIR",
+                "CARGO_TARGET_DIR",
+                "TOOLCHAIN_DIR",
+                "WORK_DIR",
+            )
+            if env.get(key)
+        ]
+        path_probe = _run_isolation_probe(
+            "candidate-paths",
+            isolated_candidate_command(
+                ["/usr/bin/stat", "-f", "%Sp %Su %Sg %N"] + stat_paths, env
+            ),
+            probe_cwd,
+            timeout=30,
+        )
+        diagnostics["probes"].append(path_probe)
+        if path_probe.get("exitCode") != 0:
+            raise Failure("the candidate user cannot access the benchmark paths")
+        for tool in ("cargo", "rustc"):
+            probe = _run_isolation_probe(
+                f"candidate-{tool}",
+                isolated_candidate_command([tool, "--version"], env),
+                probe_cwd,
+            )
+            diagnostics["probes"].append(probe)
+            if probe.get("exitCode") != 0:
+                raise Failure(f"the candidate user cannot run {tool}")
+        diagnostics["ok"] = True
+    except Failure as error:
+        diagnostics["errors"] = list(error.errors)
+        raise
+    finally:
+        if diagnostics_path is not None:
+            try:
+                write_json(diagnostics_path, diagnostics)
+            except OSError as error:
+                # Diagnostics must never mask the isolation result.
+                diagnostics["writeError"] = str(error)
 
 
 def isolated_candidate_command(command, env):
@@ -513,7 +850,13 @@ def stage_files(source_dir, destination_dir, names):
         write_bytes(destination_dir / name, data)
 
 
-def cargo_path():
+def cargo_path(env=None):
+    if env is not None:
+        toolchain_bin = env.get("TOOLCHAIN_BIN")
+        cargo = pathlib.Path(toolchain_bin) / "cargo" if toolchain_bin else None
+        if cargo is None or not cargo.is_file():
+            raise Failure("cargo is not available on the runner")
+        return str(cargo)
     found = shutil.which("cargo")
     if not found:
         raise Failure("cargo is not available on the runner")
@@ -782,15 +1125,27 @@ def command_prepare(args):
     controller_dir = pathlib.Path(args.controller_dir)
     data_dir = work_dir / "data"
     candidate_dir = work_dir / "candidate"
-    for directory in (work_dir, pre_dir):
-        directory.mkdir(parents=True, exist_ok=True)
+    prepare_work_dir(work_dir)
+    ensure_work_dir(work_dir)
+    pre_dir.mkdir(mode=0o700)
     os.chmod(pre_dir, 0o700)
     if data_dir.exists():
         raise Failure("fresh data directory path already exists")
     data_dir.mkdir(mode=0o777)
     os.chmod(data_dir, 0o777)
+    try:
+        toolchain_info = prepare_toolchain(work_dir)
+    except Failure as error:
+        write_json(
+            pre_dir / "toolchain-provision.json",
+            {"ok": False, "errors": list(error.errors)},
+        )
+        raise
+    write_json(
+        pre_dir / "toolchain-provision.json", {"ok": True, **toolchain_info}
+    )
     env = minimal_env(work_dir)
-    ensure_candidate_isolation(env)
+    ensure_candidate_isolation(env, diagnostics_path=pre_dir / "isolation.json")
 
     evidence = verify_apfs(data_dir, require_empty=True)
     write_json(pre_dir / "filesystem.json", evidence)
@@ -816,7 +1171,7 @@ def command_prepare(args):
 
     host = collect_host()
     toolchain = collect_toolchain(env)
-    cargo = cargo_path()
+    cargo = cargo_path(env)
     build = build_command(cargo)
     bench = benchmark_command(cargo, data_dir)
     write_json(pre_dir / "host.json", host)
@@ -870,14 +1225,20 @@ def _verify_candidate_checkout(
 def command_execute_build(args):
     if not SHA_RE.fullmatch(args.candidate_sha):
         raise Failure("candidate_sha must be exactly 40 lowercase hex characters")
-    work_dir = pathlib.Path(args.work_dir)
+    work_dir = ensure_work_dir(pathlib.Path(args.work_dir))
     candidate_dir = work_dir / "candidate"
     capture_dir = pathlib.Path(args.capture_dir)
     out_dir = pathlib.Path(args.out_dir)
     capture_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(capture_dir, 0o700)
     env = minimal_env(work_dir)
-    ensure_candidate_isolation(env)
+    try:
+        ensure_candidate_isolation(
+            env, diagnostics_path=capture_dir / "isolation.json"
+        )
+    except Failure:
+        stage_files(capture_dir, out_dir, ("isolation.json",))
+        raise
     if not _verify_candidate_checkout(
         candidate_dir, args.candidate_sha, env, capture_dir, require_clean=True
     ):
@@ -887,7 +1248,7 @@ def command_execute_build(args):
         stage_files(capture_dir, out_dir, BUILD_FILES)
         return 0
     try:
-        cargo = cargo_path()
+        cargo = cargo_path(env)
         command = build_command(cargo)
     except Failure:
         write_text(capture_dir / "build.exit", "internal-error\n")
@@ -913,7 +1274,7 @@ def command_execute_build(args):
 def command_execute_benchmark(args):
     if not SHA_RE.fullmatch(args.candidate_sha):
         raise Failure("candidate_sha must be exactly 40 lowercase hex characters")
-    work_dir = pathlib.Path(args.work_dir)
+    work_dir = ensure_work_dir(pathlib.Path(args.work_dir))
     candidate_dir = work_dir / "candidate"
     capture_dir = pathlib.Path(args.capture_dir)
     out_dir = pathlib.Path(args.out_dir)
@@ -927,7 +1288,13 @@ def command_execute_benchmark(args):
         write_text(capture_dir / "benchmark.stderr.log", "")
         stage_files(capture_dir, out_dir, RAW_FILES)
         return 0
-    ensure_candidate_isolation(env)
+    try:
+        ensure_candidate_isolation(
+            env, diagnostics_path=capture_dir / "isolation.json"
+        )
+    except Failure:
+        stage_files(capture_dir, out_dir, ("isolation.json",))
+        raise
     if not _verify_candidate_checkout(
         candidate_dir, args.candidate_sha, env, capture_dir, require_clean=True
     ):
@@ -946,7 +1313,7 @@ def command_execute_benchmark(args):
         stage_files(capture_dir, out_dir, RAW_FILES)
         return 0
     try:
-        cargo = cargo_path()
+        cargo = cargo_path(env)
         command = benchmark_command(cargo, data_dir)
     except Failure:
         write_text(capture_dir / "benchmark.exit", "internal-error\n")

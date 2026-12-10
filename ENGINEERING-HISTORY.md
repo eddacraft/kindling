@@ -39,7 +39,16 @@ at each release; older distribution approaches may now be superseded.
   results are not power-loss proof. Raw artifacts are untrusted; the step
   summary is restricted to validated values. The workflow must reach the
   default branch before it can be dispatched; adding it does not itself
-  produce an APFS result.
+  produce an APFS result. The first hosted run exposed a prepare-time
+  permission failure: GitHub-hosted macOS runner homes are mode 0700, so the
+  `nobody` candidate could not reach the runner-owned cargo/rustup paths, and
+  `$RUNNER_TEMP` would have been the next inaccessible path. The controller
+  now creates a fresh 0711 work root under world-traversable `/private/tmp`,
+  copies the workflow-installed toolchain into a runner-owned read-only
+  `toolchain` directory there, and keeps all candidate-writable directories
+  beneath that root. `prepare` writes `isolation.json` with path metadata and
+  each sudo/cargo/rustc probe's exit status, stdout, and stderr before it can
+  fail, so the pre-candidate artifact retains actionable diagnostics.
 
 - **`keyed-durable` bench group and the ext4 release gate (KINTEG-015e; spec
   "Performance contract and bench (T3, G-2)").** `kindling-bench` gains the
