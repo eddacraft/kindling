@@ -214,12 +214,12 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
 async fn a_large_backlog_is_swept_without_delaying_requests() {
     let daemon = TestDaemon::start().await;
     let db_path = kindling_store::project_db_path(&daemon.kindling_home, PROJECT);
-    {
+    let seeded: Vec<String> = {
         let svc = KindlingService::open(&db_path).unwrap();
-        for i in 0..500 {
-            seed(&svc, session(&format!("s-backlog-{i}")), 30, 25);
-        }
-    }
+        (0..500)
+            .map(|i| seed(&svc, session(&format!("s-backlog-{i}")), 30, 25))
+            .collect()
+    };
     let open_count = |svc: &KindlingService| -> i64 {
         svc.store()
             .connection()
@@ -292,4 +292,31 @@ async fn a_large_backlog_is_swept_without_delaying_requests() {
         )
         .unwrap();
     assert_eq!(notes, 500, "one recovery note per capsule");
+
+    // The count above proves there is one recovery note per capsule; it does
+    // not prove each note was attached to the capsule it was written for. Join
+    // the notes back to their capsules and require an exact 1:1 match against
+    // the seeded capsule ids.
+    let note_capsules: Vec<String> = {
+        let mut stmt = svc
+            .store()
+            .connection()
+            .prepare(
+                "SELECT co.capsule_id
+                 FROM capsule_observations co
+                 JOIN observations o ON o.id = co.observation_id
+                 WHERE json_extract(o.provenance, '$.sourceEvent') = 'recovery-close'",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    let mut note_capsules = note_capsules;
+    note_capsules.sort_unstable();
+    let mut expected = seeded;
+    expected.sort_unstable();
+    assert_eq!(
+        note_capsules, expected,
+        "every recovery note attaches to exactly its own seeded capsule"
+    );
 }
