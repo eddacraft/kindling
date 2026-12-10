@@ -411,6 +411,25 @@ fn scope_ids_grammar_boundaries() {
         ..Default::default()
     })
     .is_err());
+
+    // Multi-byte UTF-8: the limit counts bytes, not characters. `€` (U+20AC) is
+    // 3 bytes in UTF-8, so 85 × `€` (255 bytes) is valid while 86 × `€` (258
+    // bytes) is invalid — far under any char-count limit, so this fails if the
+    // validator ever switched from a byte count to a char count.
+    let euro_255 = "€".repeat(85);
+    assert_eq!(euro_255.len(), 255);
+    assert!(validate_generic_event_scope_ids(&ScopeIds {
+        session_id: Some(euro_255),
+        ..Default::default()
+    })
+    .is_ok());
+    let euro_258 = "€".repeat(86);
+    assert_eq!(euro_258.len(), 258);
+    assert!(validate_generic_event_scope_ids(&ScopeIds {
+        session_id: Some(euro_258),
+        ..Default::default()
+    })
+    .is_err());
 }
 
 #[test]
