@@ -705,6 +705,9 @@ async fn via_daemon_pin_is_in_post_compaction_context_for_its_project_only() {
                 &["--via-daemon", "log", "alpha decision", "--json"],
             );
             assert_success(&log);
+            // Something in beta too, so beta's compact context is not empty
+            // merely because beta has no memory at all.
+            assert_success(&ws.run(&ws.beta, &["--via-daemon", "log", "beta work"]));
             let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
             let pin = ws.run(
                 &ws.alpha,
@@ -736,6 +739,10 @@ async fn via_daemon_pin_is_in_post_compaction_context_for_its_project_only() {
             .count(),
         1,
         "alpha's post-compaction context should list the pin once, got: {alpha_ctx:?}"
+    );
+    assert!(
+        beta_ctx.contains("beta work"),
+        "beta's post-compaction context should include beta's own memory, got: {beta_ctx:?}"
     );
     assert!(
         !beta_ctx.contains("survive compaction"),
