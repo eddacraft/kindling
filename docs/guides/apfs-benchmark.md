@@ -38,13 +38,17 @@ The `benchmark` job runs on `macos-latest`:
    `persist-credentials: false`. This is the trusted controller.
 2. Installs the repository's Rust toolchain, then runs
    `scripts/apfs_benchmark.py prepare`. That helper:
-   - creates a new empty data directory under the runner temp directory;
+   - creates a fresh 0711 work root under world-traversable `/private/tmp`
+     (not `$RUNNER_TEMP`, which is under the mode-0700 runner home), copies the
+     installed toolchain into a runner-owned read-only `toolchain` directory
+     there, and creates a new empty data directory inside the work root;
    - proves the actual directory is APFS with `/bin/df -P`, the df device, and
      `/usr/sbin/diskutil info -plist <device>` (personality/type, mount point,
      and `st_dev` agreement), failing closed on any mismatch;
    - fetches and checks out the exact candidate without credentials;
    - records candidate/workflow SHAs, controller head, host/toolchain,
-     filesystem evidence, and the exact build/benchmark commands.
+     filesystem evidence, isolation probe diagnostics, and the exact
+     build/benchmark commands.
 3. Uploads that pre-candidate evidence before any candidate code runs.
 4. Builds with `cargo build --locked --release -p kindling-bench --bin
    kindling-bench`, capturing stdout, stderr, and the exit status.
@@ -74,21 +78,26 @@ invoked.
   workflow inputs beyond the validated 40-hex SHA.
 - Candidate execution receives a minimal environment: no `GITHUB_*`,
   `ACTIONS_*`, runtime token, cloud credential, or checkout token variables;
-  empty `HOME`/`CARGO_HOME`; no global/system git config; and a `PATH` that does
-  not include candidate helpers. The build and benchmark steps also clear
-  Actions, GitHub, cloud, and package-registry variables from their shell
-  before launching the controller.
+  empty `HOME`/`CARGO_HOME`; no global/system git config; and a `PATH` that
+  starts with the read-only toolchain copy and excludes candidate helpers and
+  runner-home paths. The build and benchmark steps also clear Actions,
+  GitHub, cloud, and package-registry variables from their shell before
+  launching the controller.
 - The candidate runs as the unprivileged `nobody` user through `sudo -n`.
   Only its home, Cargo home/target, temp directory, and the fresh data
-  directory are writable. The controller checkout, installed toolchain,
-  Actions cache, runner command files, and runner process environments stay
-  owned by the runner user, so the candidate cannot replace the controller,
-  write command files, inject `NODE_OPTIONS` into a later action, or read a
-  runner token from another uid's environment. The toolchain is read-only:
-  rustup auto-install and update checks are disabled, so a candidate must use
-  the toolchain the workflow preinstalls. Candidate processes are started in
-  their own process group and get best-effort cleanup; a process that escapes
-  the group still cannot write runner-owned files.
+  directory are writable. The controller checkout, the runner's original
+  toolchain, Actions cache, runner command files, and runner process
+  environments stay owned by the runner user, so the candidate cannot replace
+  the controller, write command files, inject `NODE_OPTIONS` into a later
+  action, or read a runner token from another uid's environment. Because a
+  GitHub-hosted macOS runner home is mode 0700, the work root and the
+  candidate's read-only toolchain copy live under `/private/tmp`; the candidate
+  never traverses `/Users/runner` or the runner-owned cargo/rustup paths. The
+  copied toolchain is read-only and rustup auto-install and update checks are
+  disabled, so a candidate must use the toolchain the workflow preinstalls.
+  Candidate processes are started in their own process group and get
+  best-effort cleanup; a process that escapes the group still cannot write
+  runner-owned files.
 - Candidate stdout/stderr are redirected to regular files. They are never
   printed to the Actions log and are never written to the runner's command
   environment, output, summary, or path files. Staging copies only fixed
@@ -140,8 +149,10 @@ python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 They cover the five-run schema and durability invariants, mocked
 df/diskutil APFS acceptance and fail-closed cases, credential stripping,
-hostile `::`/command output exclusion, symlink-safe artifact staging, exact
-locked command construction, and static workflow policy (manual macOS only,
+runner-home path exclusion, world-traversable work-root creation, read-only
+toolchain copies, captured isolation probe diagnostics, hostile
+`::`/command output exclusion, symlink-safe artifact staging, exact locked
+command construction, and static workflow policy (manual macOS only,
 least permissions, pinned actions, no cache, no command-file writes).
 
 When a hosted run is used for release preparation, record the run URL,

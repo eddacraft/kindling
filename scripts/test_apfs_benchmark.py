@@ -299,13 +299,19 @@ class HostileOutputTests(unittest.TestCase):
                     "AWS_SECRET_ACCESS_KEY": "aws-secret",
                     "CARGO_HOME": "/runner/cargo",
                     "RUSTUP_HOME": "/runner/rustup",
+                    "PATH": "/runner/cargo/bin:/usr/bin:/bin",
                 },
                 clear=False,
             ):
                 env = apfs.minimal_env(tmp)
             self.assertEqual(env["HOME"], str(pathlib.Path(tmp) / "home"))
             self.assertEqual(env["CARGO_HOME"], str(pathlib.Path(tmp) / "cargo-home"))
-            self.assertEqual(env["RUSTUP_HOME"], "/runner/rustup")
+            self.assertEqual(env["RUSTUP_HOME"], str(pathlib.Path(tmp) / "rustup-home"))
+            self.assertEqual(
+                env["TOOLCHAIN_BIN"], str(pathlib.Path(tmp) / "toolchain" / "bin")
+            )
+            self.assertEqual(env["PATH"].split(":")[0], env["TOOLCHAIN_BIN"])
+            self.assertNotIn("/runner/cargo/bin", env["PATH"].split(":"))
             self.assertNotIn("GITHUB_ENV", env)
             self.assertNotIn("GITHUB_OUTPUT", env)
             self.assertNotIn("GITHUB_STEP_SUMMARY", env)
@@ -372,6 +378,251 @@ class HostileOutputTests(unittest.TestCase):
                 apfs.ensure_candidate_isolation(env)
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
             self.assertTrue((scratch / "link").is_symlink())
+
+    def test_prepare_toolchain_copies_read_only_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            source = root / "source"
+            work = root / "work"
+            work.mkdir(mode=0o711)
+            (source / "bin").mkdir(parents=True)
+            (source / "lib").mkdir()
+            for name in ("cargo", "rustc"):
+                binary = source / "bin" / name
+                binary.write_bytes(b"#!/bin/sh\n")
+                binary.chmod(0o755)
+            library = source / "lib" / "libstd.rlib"
+            library.write_bytes(b"stdlib")
+            library.chmod(0o664)
+            outside = root / "outside"
+            outside.write_text("copied, not linked", encoding="utf-8")
+            (source / "bin" / "linked").symlink_to(outside)
+
+            info = apfs.prepare_toolchain(work, source_sysroot=source)
+
+            destination = pathlib.Path(info["toolchainDir"])
+            self.assertEqual(destination, work / "toolchain")
+            self.assertFalse(info["reused"])
+            self.assertEqual(
+                (destination / "bin" / "cargo").read_bytes(), b"#!/bin/sh\n"
+            )
+            self.assertTrue((destination / "bin" / "cargo").stat().st_mode & 0o111)
+            self.assertFalse((destination / "bin" / "linked").is_symlink())
+            self.assertEqual(
+                (destination / "bin" / "linked").read_text(encoding="utf-8"),
+                "copied, not linked",
+            )
+            for current, directories, files in os.walk(destination):
+                for name in list(directories) + files:
+                    mode = os.lstat(pathlib.Path(current) / name).st_mode
+                    self.assertEqual(mode & 0o022, 0, pathlib.Path(current) / name)
+
+            reused = apfs.prepare_toolchain(work, source_sysroot=source)
+            self.assertTrue(reused["reused"])
+
+    def test_cargo_path_uses_only_the_isolated_toolchain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            env = apfs.minimal_env(root)
+            cargo = root / "toolchain" / "bin" / "cargo"
+            cargo.parent.mkdir(parents=True)
+            cargo.write_text("#!/bin/sh\n", encoding="utf-8")
+            with mock.patch.object(
+                apfs.shutil, "which", return_value="/Users/runner/.cargo/bin/cargo"
+            ):
+                self.assertEqual(apfs.cargo_path(env), str(cargo))
+            cargo.unlink()
+            with self.assertRaises(apfs.Failure):
+                apfs.cargo_path(env)
+
+    def test_prepare_work_dir_rejects_runner_home_and_existing(self):
+        tmp_root = (
+            pathlib.Path("/private/tmp")
+            if pathlib.Path("/private/tmp").is_dir()
+            else pathlib.Path("/tmp")
+        )
+        with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+            root = pathlib.Path(tmp)
+            work = root / "work"
+            apfs.prepare_work_dir(work)
+            self.assertEqual(work.stat().st_mode & 0o777, 0o711)
+            with self.assertRaises(apfs.Failure):
+                apfs.prepare_work_dir(work)
+            fake_home = root / "runner-home"
+            fake_home.mkdir(mode=0o700)
+            fake_home.chmod(0o700)
+            home_child = fake_home / f".apfs-work-test-{os.getpid()}"
+            with mock.patch.object(
+                apfs, "_runner_home_roots", return_value=[fake_home]
+            ):
+                with self.assertRaises(apfs.Failure):
+                    apfs.prepare_work_dir(home_child)
+            self.assertFalse(home_child.exists())
+
+    def test_isolation_failure_captures_probe_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = apfs.minimal_env(tmp)
+            diagnostics_path = pathlib.Path(tmp) / "isolation.json"
+            calls = []
+
+            def fake_run(argv, **kwargs):
+                calls.append((argv, kwargs))
+                if argv[-1] == "/usr/bin/true":
+                    return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+                if list(argv[-2:]) == ["cargo", "--version"]:
+                    return mock.Mock(
+                        returncode=1,
+                        stdout=b"",
+                        stderr=b"error: could not create temp file: Permission denied",
+                    )
+                return mock.Mock(returncode=0, stdout=b"uid=65534(nobody)", stderr=b"")
+
+            with mock.patch.object(apfs.sys, "platform", "darwin"), mock.patch.object(
+                apfs.shutil,
+                "which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ), mock.patch.object(
+                apfs.subprocess, "run", side_effect=fake_run
+            ):
+                with self.assertRaises(apfs.Failure) as caught:
+                    apfs.ensure_candidate_isolation(env, diagnostics_path)
+            self.assertIn(
+                "the candidate user cannot run cargo", caught.exception.errors
+            )
+            diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+            self.assertFalse(diagnostics["ok"])
+            self.assertIn("cannot run cargo", diagnostics["errors"][0])
+            self.assertEqual(
+                diagnostics["paths"]["TOOLCHAIN_BIN"]["path"],
+                env["TOOLCHAIN_BIN"],
+            )
+            cargo_probe = next(
+                probe
+                for probe in diagnostics["probes"]
+                if probe["name"] == "candidate-cargo"
+            )
+            self.assertIn("Permission denied", cargo_probe["stderr"])
+            self.assertTrue(calls)
+            for _, kwargs in calls:
+                self.assertTrue(
+                    str(kwargs["cwd"]).startswith(str(pathlib.Path(tmp)))
+                )
+
+    def test_isolation_success_records_probe_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = apfs.minimal_env(tmp)
+            diagnostics_path = pathlib.Path(tmp) / "isolation.json"
+            with mock.patch.object(apfs.sys, "platform", "darwin"), mock.patch.object(
+                apfs.shutil,
+                "which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ), mock.patch.object(
+                apfs.subprocess,
+                "run",
+                return_value=mock.Mock(
+                    returncode=0, stdout=b"cargo 1.100.1", stderr=b""
+                ),
+            ):
+                apfs.ensure_candidate_isolation(env, diagnostics_path)
+            diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+            self.assertTrue(diagnostics["ok"])
+            cargo_probe = next(
+                probe
+                for probe in diagnostics["probes"]
+                if probe["name"] == "candidate-cargo"
+            )
+            self.assertIn("cargo 1.100.1", cargo_probe["stdout"])
+
+    def test_prepare_failure_retains_isolation_and_toolchain_evidence(self):
+        tmp_root = (
+            pathlib.Path("/private/tmp")
+            if pathlib.Path("/private/tmp").is_dir()
+            else pathlib.Path("/tmp")
+        )
+        with tempfile.TemporaryDirectory(dir=tmp_root) as tmp:
+            root = pathlib.Path(tmp)
+            work = root / "work"
+            pre = work / "pre"
+            controller = root / "controller"
+            controller.mkdir()
+            args = mock.Mock(
+                candidate_sha=CANDIDATE,
+                workflow_sha=WORKFLOW,
+                repository=REPOSITORY,
+                run_id="123",
+                run_attempt="1",
+                work_dir=str(work),
+                pre_dir=str(pre),
+                controller_dir=str(controller),
+            )
+
+            def fake_run(argv, **kwargs):
+                if argv[-1] == "/usr/bin/true":
+                    return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+                if list(argv[-2:]) == ["cargo", "--version"]:
+                    return mock.Mock(
+                        returncode=1,
+                        stdout=b"",
+                        stderr=b"permission denied",
+                    )
+                return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+            toolchain_info = {
+                "toolchainDir": str(work / "toolchain"),
+                "cargo": str(work / "toolchain" / "bin" / "cargo"),
+                "rustc": str(work / "toolchain" / "bin" / "rustc"),
+                "reused": False,
+            }
+            with mock.patch.object(
+                apfs, "prepare_toolchain", return_value=toolchain_info
+            ), mock.patch.object(apfs.sys, "platform", "darwin"), mock.patch.object(
+                apfs.shutil,
+                "which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ), mock.patch.object(
+                apfs.subprocess, "run", side_effect=fake_run
+            ):
+                with self.assertRaises(apfs.Failure):
+                    apfs.command_prepare(args)
+            self.assertTrue((pre / "toolchain-provision.json").is_file())
+            self.assertTrue((pre / "isolation.json").is_file())
+            diagnostics = json.loads(
+                (pre / "isolation.json").read_text(encoding="utf-8")
+            )
+            self.assertFalse(diagnostics["ok"])
+            self.assertIn(
+                "the candidate user cannot run cargo", diagnostics["errors"]
+            )
+
+    def test_isolation_path_probe_failure_blocks_before_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = apfs.minimal_env(tmp)
+            diagnostics_path = pathlib.Path(tmp) / "isolation.json"
+
+            def fake_run(argv, **kwargs):
+                if "/usr/bin/stat" in argv:
+                    return mock.Mock(
+                        returncode=1,
+                        stdout=b"",
+                        stderr=b"stat: Permission denied",
+                    )
+                return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+            with mock.patch.object(apfs.sys, "platform", "darwin"), mock.patch.object(
+                apfs.shutil,
+                "which",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ), mock.patch.object(
+                apfs.subprocess, "run", side_effect=fake_run
+            ):
+                with self.assertRaises(apfs.Failure) as caught:
+                    apfs.ensure_candidate_isolation(env, diagnostics_path)
+            self.assertIn(
+                "the candidate user cannot access the benchmark paths",
+                caught.exception.errors,
+            )
+            diagnostics = json.loads(diagnostics_path.read_text(encoding="utf-8"))
+            self.assertFalse(diagnostics["ok"])
 
     def test_malicious_exit_file_is_rejected_without_echo(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,6 +766,18 @@ class WorkflowPolicyTests(unittest.TestCase):
                     line.strip(),
                     r"^[A-Z_]+: \$\{\{ inputs\.[a-z_]+ \}\}$",
                 )
+
+    def test_candidate_work_root_is_world_traversable_not_runner_home(self):
+        self.assertIn(
+            "APFS_WORK_DIR: /private/tmp/apfs-benchmark-"
+            "${{ github.run_id }}-${{ github.run_attempt }}",
+            self.workflow,
+        )
+        self.assertNotIn("runner.temp", self.workflow)
+        self.assertIn("/pre/isolation.json", self.workflow)
+        self.assertIn("/pre/toolchain-provision.json", self.workflow)
+        self.assertIn("/build/isolation.json", self.workflow)
+        self.assertIn("/raw/isolation.json", self.workflow)
 
     def test_all_actions_are_sha_pinned_and_candidate_is_an_input(self):
         self.assertIn("candidate_sha:", self.workflow)
