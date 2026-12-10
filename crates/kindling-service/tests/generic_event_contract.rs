@@ -348,6 +348,42 @@ fn detector_matches_all_fixture_vectors_and_non_utf8_bytes() {
 }
 
 #[test]
+fn detect_generic_event_secrets_forwards_key_and_payload_surfaces() {
+    // Key surface: a key-surface secret is detected with `field == "key"` and
+    // the key-surface classes. Dropping the `scan_generic_event_key` call from
+    // `detect_generic_event_secrets` would leave this secret undetected.
+    let key_event = GenericEvent {
+        envelope_version: 1,
+        schema_name: "example.audit".to_string(),
+        schema_version: 1,
+        key: "approval:sk-0000000000000000000000000000000000000000".to_string(),
+        scope_ids: ScopeIds::default(),
+        payload: b"clean".to_vec(),
+    };
+    let key_hit = detect_generic_event_secrets(&key_event).expect("key-surface secret detected");
+    assert_eq!(key_hit.field, "key");
+    assert_eq!(key_hit.classes, vec!["openaiKey"]);
+    assert_eq!(key_hit.detector_version, GENERIC_EVENT_DETECTOR_VERSION);
+
+    // Payload surface: a payload-only secret (credentialField never applies to
+    // the key surface) is detected with `field == "payload"`. Dropping the
+    // `scan_generic_event_bytes("payload", ..)` call would leave it undetected.
+    let payload_event = GenericEvent {
+        envelope_version: 1,
+        schema_name: "example.audit".to_string(),
+        schema_version: 1,
+        key: "kfit/run-42/evt-7".to_string(),
+        scope_ids: ScopeIds::default(),
+        payload: b"API_KEY=abcdefgh1234".to_vec(),
+    };
+    let payload_hit =
+        detect_generic_event_secrets(&payload_event).expect("payload secret detected");
+    assert_eq!(payload_hit.field, "payload");
+    assert_eq!(payload_hit.classes, vec!["credentialField"]);
+    assert_eq!(payload_hit.detector_version, GENERIC_EVENT_DETECTOR_VERSION);
+}
+
+#[test]
 fn observation_masking_shares_core_bodies_and_preserves_output() {
     // Shared core bodies appear in both profiles.
     let obs_patterns: Vec<&str> = OBSERVATION_MASKING_RULES.iter().map(|(p, _)| *p).collect();
