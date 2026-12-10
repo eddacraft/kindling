@@ -2,8 +2,8 @@
 # Semantics: .opencode/skills/dev-loop/references/policy-contract.md
 #
 # Standing grant from the operator (@aneki), 2026-12-10, for GH issues #410,
-# #390, and #405: rebase merge on green for test-coverage hardening.
-# It is bounded by the targets below and expires 2026-12-11.
+# #390, #405, #408, #414, and #415: rebase merge on green for test-coverage
+# hardening. It is bounded by the targets below and expires 2026-12-11.
 # scripts/dev-loop-authority.sh reads this file.
 
 devLoop:
@@ -19,8 +19,8 @@ devLoop:
     issuer: '@aneki'
     issuedAt: 2026-12-10
     expiresAt: 2026-12-11
-    scope: 'Rebase merge on green for GH issues #410, #390, and #405 (test-coverage hardening)'
-    targets: [GH-410, GH-390, GH-405]
+    scope: 'Rebase merge on green for GH issues #410, #390, #405, #408, #414, and #415 (test-coverage hardening)'
+    targets: [GH-410, GH-390, GH-405, GH-408, GH-414, GH-415]
     revokedAt: null
     revokedBy: null
     exceptions: [tag, release, admin-merge]
