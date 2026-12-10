@@ -379,33 +379,96 @@ fn frozen_041_gate_opens_revision_7_db_and_mutates_observations() {
         "0.4.1 gate requires 1 <= user_version <= 6, got {uv}"
     );
 
-    // 0.4.1 INSERT, UPDATE, and DELETE on observations must all succeed.
-    conn.execute(
-        "INSERT INTO observations (id, kind, content, provenance, ts, scope_ids, redacted)
-         VALUES ('obs-041', 'message', 'written by 0.4.1', '{}', 1000, '{}', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE observations SET content = 'updated by 0.4.1' WHERE id = 'obs-041'",
-        [],
-    )
-    .unwrap();
-    conn.execute("DELETE FROM observations WHERE id = 'obs-041'", [])
+    // 0.4.1 INSERT, UPDATE, and DELETE on observations must actually mutate the
+    // rows and write the expected values; a statement that succeeds with no
+    // effect must not pass the gate.
+    let inserted = conn
+        .execute(
+            "INSERT INTO observations (id, kind, content, provenance, ts, scope_ids, redacted)
+             VALUES ('obs-041', 'message', 'written by 0.4.1', '{}', 1000, '{}', 0)",
+            [],
+        )
         .unwrap();
+    assert_eq!(inserted, 1, "0.4.1 INSERT must insert exactly one row");
+    let written: (String, i64, i64) = conn
+        .query_row(
+            "SELECT content, ts, redacted FROM observations WHERE id = 'obs-041'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        written,
+        ("written by 0.4.1".to_string(), 1000, 0),
+        "0.4.1 INSERT must write the expected values"
+    );
 
-    // Soft-redaction (forget) also succeeds.
-    conn.execute(
-        "INSERT INTO observations (id, kind, content, provenance, ts, scope_ids, redacted)
-         VALUES ('obs-041-forget', 'message', 'to redact', '{}', 1001, '{}', 0)",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = 'obs-041-forget'",
-        [],
-    )
-    .unwrap();
+    let updated = conn
+        .execute(
+            "UPDATE observations SET content = 'updated by 0.4.1' WHERE id = 'obs-041'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(updated, 1, "0.4.1 UPDATE must affect exactly one row");
+    let content: String = conn
+        .query_row(
+            "SELECT content FROM observations WHERE id = 'obs-041'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        content, "updated by 0.4.1",
+        "0.4.1 UPDATE must write content"
+    );
+
+    let deleted = conn
+        .execute("DELETE FROM observations WHERE id = 'obs-041'", [])
+        .unwrap();
+    assert_eq!(deleted, 1, "0.4.1 DELETE must remove exactly one row");
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM observations WHERE id = 'obs-041'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0, "0.4.1 DELETE must leave no matching row");
+
+    // Soft-redaction (forget) must also mutate the row it targets.
+    let forget_inserted = conn
+        .execute(
+            "INSERT INTO observations (id, kind, content, provenance, ts, scope_ids, redacted)
+             VALUES ('obs-041-forget', 'message', 'to redact', '{}', 1001, '{}', 0)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        forget_inserted, 1,
+        "soft-redaction INSERT must insert exactly one row"
+    );
+    let forget_updated = conn
+        .execute(
+            "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = 'obs-041-forget'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        forget_updated, 1,
+        "soft-redaction UPDATE must affect exactly one row"
+    );
+    let redacted_row: (String, i64) = conn
+        .query_row(
+            "SELECT content, redacted FROM observations WHERE id = 'obs-041-forget'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        redacted_row,
+        ("[redacted]".to_string(), 1),
+        "soft-redaction UPDATE must write the expected values"
+    );
 
     // Generic event row is untouched.
     let ge_count: i64 = conn
