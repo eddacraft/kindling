@@ -9,8 +9,9 @@
 //!
 //! Prints one JSON line per query with p50, min and max in milliseconds, the
 //! candidate count and the ordered candidate ids, so two builds can be
-//! compared for both speed and identical results. The first rep of each query
-//! is a warm-up and is not timed. The open is timed separately on stderr,
+//! compared for both speed and identical results. p50 uses the shared
+//! nearest-rank semantics (`LatencySummary`). The first rep of each query is
+//! a warm-up and is not timed. The open is timed separately on stderr,
 //! because a writable open runs any pending schema migration.
 //!
 //! The database is opened writable: point it at a copy you are happy to

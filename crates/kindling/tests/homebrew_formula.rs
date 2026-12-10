@@ -413,6 +413,20 @@ fn checksum_assertion_rejects_hashes_swapped_between_platform_blocks() {
         .replace(SHA_X86_64_APPLE, SHA_AARCH64_APPLE)
         .replace("swap-placeholder", SHA_X86_64_APPLE);
 
+    let swapped_hashes = [
+        SHA_X86_64_APPLE,
+        SHA_AARCH64_APPLE,
+        SHA_AARCH64_LINUX,
+        SHA_X86_64_LINUX,
+    ];
+    for (target, expected) in PLATFORM_TARGETS.into_iter().zip(swapped_hashes) {
+        assert_eq!(
+            platform_sha256(&swapped, target).as_deref(),
+            Some(expected),
+            "unexpected checksum for {target} in the swapped fixture"
+        );
+    }
+
     let rejected = std::panic::catch_unwind(|| {
         assert_formula_checksums(
             &swapped,
