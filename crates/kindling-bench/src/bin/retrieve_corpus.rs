@@ -88,8 +88,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut ids = Vec::new();
         let mut times = Vec::with_capacity(reps);
         for rep in 0..=reps {
+            let opts = options.clone();
             let started = Instant::now();
-            let result = service.retrieve_at(options.clone(), now)?;
+            let result = service.retrieve_at(opts, now)?;
             if rep == 0 {
                 ids = result
                     .candidates
