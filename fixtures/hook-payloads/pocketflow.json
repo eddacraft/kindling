@@ -1,0 +1,186 @@
+{
+  "version": "1.0",
+  "description": "Public hook-payload fixtures for kindling adapter authors. Each case drives the real PocketFlow KindlingNode/KindlingFlow lifecycle and carries the exact observation inputs it emits. Derived from the adapter source fixtures; do not edit by hand.",
+  "adapter": "pocketflow",
+  "source": "packages/kindling-adapter-pocketflow/test/fixtures/hook-payload-cases.json",
+  "generator": "packages/kindling/scripts/sync-fixtures.mjs",
+  "cases": [
+    {
+      "name": "node_success",
+      "scenario": "node",
+      "node": {
+        "name": "run-tests",
+        "intent": "test"
+      },
+      "maxRetries": 1,
+      "params": {
+        "target": "unit"
+      },
+      "scopeIds": {
+        "sessionId": "pf-session",
+        "repoId": "/repo"
+      },
+      "startedAt": 1767225700000,
+      "finishedAt": 1767225700012,
+      "execResult": {
+        "passed": 12,
+        "failed": 0
+      },
+      "expected": [
+        {
+          "kind": "node_start",
+          "content": "Node \"run-tests\" started",
+          "provenance": {
+            "nodeName": "run-tests",
+            "intent": "test",
+            "params": {
+              "target": "unit"
+            }
+          },
+          "scopeIds": {
+            "sessionId": "pf-session",
+            "repoId": "/repo"
+          }
+        },
+        {
+          "kind": "node_output",
+          "content": "{\"passed\":12,\"failed\":0}",
+          "provenance": {
+            "nodeName": "run-tests",
+            "outputType": "object",
+            "duration": 12
+          },
+          "scopeIds": {
+            "sessionId": "pf-session",
+            "repoId": "/repo"
+          }
+        },
+        {
+          "kind": "node_end",
+          "content": "Node \"run-tests\" completed successfully",
+          "provenance": {
+            "nodeName": "run-tests",
+            "duration": 12,
+            "status": "success"
+          },
+          "scopeIds": {
+            "sessionId": "pf-session",
+            "repoId": "/repo"
+          }
+        }
+      ]
+    },
+    {
+      "name": "node_failure",
+      "scenario": "node",
+      "node": {
+        "name": "deploy-production",
+        "intent": "deploy"
+      },
+      "maxRetries": 2,
+      "params": {
+        "environment": "prod"
+      },
+      "scopeIds": {
+        "sessionId": "pf-session",
+        "repoId": "/repo"
+      },
+      "startedAt": 1767225800000,
+      "finishedAt": 1767225800025,
+      "error": {
+        "name": "Error",
+        "message": "boom",
+        "stack": "Error: boom\n    at deploy (deploy.ts:10:5)"
+      },
+      "retryCount": 1,
+      "expected": [
+        {
+          "kind": "node_start",
+          "content": "Node \"deploy-production\" started",
+          "provenance": {
+            "nodeName": "deploy-production",
+            "intent": "deploy",
+            "params": {
+              "environment": "prod"
+            }
+          },
+          "scopeIds": {
+            "sessionId": "pf-session",
+            "repoId": "/repo"
+          }
+        },
+        {
+          "kind": "node_error",
+          "content": "Node \"deploy-production\" failed: boom",
+          "provenance": {
+            "nodeName": "deploy-production",
+            "errorType": "Error",
+            "errorMessage": "boom",
+            "stack": "Error: boom\n    at deploy (deploy.ts:10:5)",
+            "retryCount": 1
+          },
+          "scopeIds": {
+            "sessionId": "pf-session",
+            "repoId": "/repo"
+          }
+        },
+        {
+          "kind": "node_end",
+          "content": "Node \"deploy-production\" failed after 2 attempt(s)",
+          "provenance": {
+            "nodeName": "deploy-production",
+            "duration": 25,
+            "status": "error"
+          },
+          "scopeIds": {
+            "sessionId": "pf-session",
+            "repoId": "/repo"
+          }
+        }
+      ]
+    },
+    {
+      "name": "flow_success",
+      "scenario": "flow",
+      "flow": {
+        "name": "ci-pipeline",
+        "intent": "workflow"
+      },
+      "scopeIds": {
+        "sessionId": "pf-flow-session",
+        "repoId": "/repo"
+      },
+      "startedAt": 1767225900000,
+      "finishedAt": 1767225900005,
+      "expected": [
+        {
+          "kind": "node_start",
+          "content": "Flow \"ci-pipeline\" started",
+          "provenance": {
+            "nodeName": "ci-pipeline",
+            "nodeType": "flow",
+            "intent": "workflow"
+          },
+          "scopeIds": {
+            "sessionId": "pf-flow-session",
+            "repoId": "/repo"
+          }
+        },
+        {
+          "kind": "node_end",
+          "content": "Flow \"ci-pipeline\" completed",
+          "provenance": {
+            "nodeName": "ci-pipeline",
+            "nodeType": "flow",
+            "duration": 5,
+            "status": "success"
+          },
+          "scopeIds": {
+            "sessionId": "pf-flow-session",
+            "repoId": "/repo"
+          }
+        }
+      ]
+    }
+  ]
+}

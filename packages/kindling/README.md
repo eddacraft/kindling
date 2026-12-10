@@ -110,21 +110,39 @@ All persistence, FTS retrieval, and concurrency are handled by the Rust daemon, 
 
 Building an adapter? Test your capture pipeline against the engine's **published,
 versioned** hook-payload fixtures instead of hand-copying doc examples. Each case
-pairs a captured hook input with the exact observation kindling produces, and the
-set is derived from (and drift-gated against) the engine's internal source of truth.
+pairs an adapter input with the exact observation(s) kindling produces, and every
+family is derived from and drift-gated against the in-repository adapter source.
+Three families ship:
+
+| Family      | Import                                     | Case shape                                                           |
+| ----------- | ------------------------------------------ | -------------------------------------------------------------------- |
+| Claude Code | `@eddacraft/kindling/fixtures/claude-code` | `hookType`, `hookInput`, one `expected` observation                  |
+| OpenCode    | `@eddacraft/kindling/fixtures/opencode`    | `eventType`, `event`, one `expected` observation input               |
+| PocketFlow  | `@eddacraft/kindling/fixtures/pocketflow`  | Node/flow lifecycle inputs and an `expected` observation-input array |
 
 ```typescript
-// The published fixtures ship with the package and carry a pinnable `version`.
-import fixtures from '@eddacraft/kindling/fixtures' with { type: 'json' };
+import claudeCode from '@eddacraft/kindling/fixtures/claude-code' with { type: 'json' };
+import openCode from '@eddacraft/kindling/fixtures/opencode' with { type: 'json' };
+import pocketFlow from '@eddacraft/kindling/fixtures/pocketflow' with { type: 'json' };
 
-for (const { name, hookInput, expected } of fixtures.cases) {
-  const observation = myAdapter.map(hookInput);
-  expect(observation).toMatchObject(expected); // { kind, content, provenance, scopeIds }
+for (const { name, hookInput, expected } of claudeCode.cases) {
+  const observation = myClaudeAdapter.map(hookInput);
+  expect(observation).toMatchObject(expected);
+}
+
+for (const { name, event, expected } of openCode.cases) {
+  expect(myOpenCodeAdapter.map(event)).toMatchObject(expected);
+}
+
+for (const { name, scenario, expected } of pocketFlow.cases) {
+  expect(await myPocketFlowRunner.run(scenario)).toMatchObject(expected);
 }
 ```
 
-The same JSON is published at the repo root under `fixtures/hook-payloads/` for
-non-npm consumers. Pin on `fixtures.version` to detect format changes.
+The original `@eddacraft/kindling/fixtures` export remains an alias for the
+Claude Code family. The same JSON is published at the repo root under
+`fixtures/hook-payloads/` for non-npm consumers. Pin on `fixtures.version` to
+detect format changes.
 
 ## Adapters
 

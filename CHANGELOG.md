@@ -26,6 +26,8 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 
 ### Added
 
+- **Published OpenCode and PocketFlow adapter fixtures (KINTEG-007).** `fixtures/hook-payloads/opencode.json` and `pocketflow.json`, with matching package copies and dedicated `@eddacraft/kindling/fixtures/opencode` and `@eddacraft/kindling/fixtures/pocketflow` exports, complete the adapter-fixture set. OpenCode cases run through `mapEvent`; PocketFlow cases run through the real `KindlingNode`/`KindlingFlow` lifecycle against a fake client. The consumer suite loads all three families, validates observation kinds and scopes, and round-trips them. The existing export-bundle compatibility guarantee remains in `docs/data-model.md`.
+
 - `kindling wrap -- <command>` runs a command, streams its output, and preserves its exit code. It records the command, exit code and bounded stdout/stderr as a searchable command observation.
 - `kindling search` accepts `--kind`, `--after` and `--before` to narrow ranked results by observation kind and time.
 - Added daemon append, lookup and forget routes for keyed generic events and Rust client methods with per-attempt deadlines. An ambiguous append retries the same key once and reports an indeterminate outcome if the daemon cannot confirm it. Forget is idempotent, keeps the key reserved and re-sends once after an ambiguous result. It is logical: it does not erase residual bytes.
