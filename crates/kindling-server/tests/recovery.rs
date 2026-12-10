@@ -17,6 +17,13 @@ use support::TestDaemon;
 
 const PROJECT: &str = "/tmp/kindling-test/recovery";
 const HOUR_MS: i64 = 3_600_000;
+/// Outer bound so a stuck HTTP exchange fails the test instead of hanging the
+/// suite. Recovery assertions still check elapsed after a completed request;
+/// this deadline covers a request that never returns.
+const REQUEST_GUARD: Duration = Duration::from_secs(5);
+/// Per-request budget for a hook (the hook's capsule lookup gives up after
+/// 500 ms).
+const HOOK_BUDGET: Duration = Duration::from_millis(500);
 
 fn wall_now() -> i64 {
     std::time::SystemTime::now()
@@ -83,6 +90,20 @@ fn seed_with_intent(
     capsule.id
 }
 
+/// Send one request, failing the test if it has not returned by `bound`.
+async fn send_within(
+    client: &mut support::Client,
+    method: &str,
+    path: &str,
+    project: Option<&str>,
+    body: Option<serde_json::Value>,
+    bound: Duration,
+) -> support::TestResponse {
+    tokio::time::timeout(bound, client.send(method, path, project, body))
+        .await
+        .unwrap_or_else(|_| panic!("{method} {path} hung past {bound:?}"))
+}
+
 #[tokio::test]
 async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
     let daemon = TestDaemon::start().await;
@@ -109,32 +130,35 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
     let mut c = daemon.connect().await;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let resp = c
-            .send(
-                "GET",
-                "/v1/capsules/open?sessionId=s-crashed",
-                Some(PROJECT),
-                None,
-            )
-            .await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "the abandoned capsule was never closed"
+        );
+        let resp = send_within(
+            &mut c,
+            "GET",
+            "/v1/capsules/open?sessionId=s-crashed",
+            Some(PROJECT),
+            None,
+            remaining,
+        )
+        .await;
         assert_eq!(resp.status, StatusCode::OK);
         if resp.json().is_null() {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the abandoned capsule was never closed"
-        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let resp = c
-        .send(
-            "GET",
-            "/v1/capsules/open?sessionId=s-live",
-            Some(PROJECT),
-            None,
-        )
-        .await;
+    let resp = send_within(
+        &mut c,
+        "GET",
+        "/v1/capsules/open?sessionId=s-live",
+        Some(PROJECT),
+        None,
+        REQUEST_GUARD,
+    )
+    .await;
     assert_eq!(resp.json()["id"], json!(live));
 
     // In the database: closed, with the recovery note attached.
@@ -156,14 +180,15 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
     }
 
     // SessionStart recent activity leaves the recovery note out.
-    let resp = c
-        .send(
-            "POST",
-            "/v1/context/session-start",
-            Some(PROJECT),
-            Some(json!({ "maxResults": 10, "scopeIds": { "repoId": PROJECT } })),
-        )
-        .await;
+    let resp = send_within(
+        &mut c,
+        "POST",
+        "/v1/context/session-start",
+        Some(PROJECT),
+        Some(json!({ "maxResults": 10, "scopeIds": { "repoId": PROJECT } })),
+        REQUEST_GUARD,
+    )
+    .await;
     assert_eq!(resp.status, StatusCode::OK);
     let context = resp.json()["additionalContext"]
         .as_str()
@@ -176,10 +201,6 @@ async fn first_request_closes_abandoned_capsules_and_spares_live_ones() {
     assert!(context.contains(&format!("work in {live}")), "{context}");
     assert!(!context.contains("kindling recovery"), "{context}");
 }
-
-/// Per-request budget for a hook (the hook's capsule lookup gives up after
-/// 500 ms).
-const HOOK_BUDGET: Duration = Duration::from_millis(500);
 
 /// A backlog of 500 abandoned capsules does not delay the request that opens
 /// the project, or captures made while the sweep runs; the sweep still
@@ -219,9 +240,15 @@ async fn a_large_backlog_is_swept_without_delaying_requests() {
         })
     };
     let started = Instant::now();
-    let resp = c
-        .send("POST", "/v1/observations", Some(PROJECT), Some(append(0)))
-        .await;
+    let resp = send_within(
+        &mut c,
+        "POST",
+        "/v1/observations",
+        Some(PROJECT),
+        Some(append(0)),
+        HOOK_BUDGET,
+    )
+    .await;
     let first = started.elapsed();
     assert_eq!(resp.status, StatusCode::CREATED);
     assert!(first < HOOK_BUDGET, "first request took {first:?}");
@@ -237,9 +264,15 @@ async fn a_large_backlog_is_swept_without_delaying_requests() {
         }
         assert!(Instant::now() < deadline, "{open} capsules still open");
         let started = Instant::now();
-        let resp = c
-            .send("POST", "/v1/observations", Some(PROJECT), Some(append(i)))
-            .await;
+        let resp = send_within(
+            &mut c,
+            "POST",
+            "/v1/observations",
+            Some(PROJECT),
+            Some(append(i)),
+            HOOK_BUDGET,
+        )
+        .await;
         let took = started.elapsed();
         assert_eq!(resp.status, StatusCode::CREATED);
         assert!(took < HOOK_BUDGET, "append {i} took {took:?}");
