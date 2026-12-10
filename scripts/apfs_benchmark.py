@@ -333,22 +333,21 @@ def _has_symlink_component(path, base=None):
     are checked. This avoids rejecting trusted system firmlinks or symlinks in
     the ancestors of a temporary directory.
     """
-    path = pathlib.Path(path)
-    if not path.is_absolute():
-        path = path.absolute()
+    path = pathlib.Path(os.path.abspath(path))
     if base is not None:
-        base = pathlib.Path(base)
+        base = pathlib.Path(os.path.abspath(base))
+        if base.is_symlink():
+            return True
         try:
             relative = path.relative_to(base)
         except ValueError:
-            relative = None
-        if relative is not None:
-            current = base
-            for part in relative.parts:
-                current = current / part
-                if current.is_symlink():
-                    return True
-            return False
+            return True
+        current = base
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+        return False
     current = pathlib.Path(path.anchor)
     for part in path.parts[1:]:
         current = current / part
@@ -392,7 +391,7 @@ def prepare_work_dir(work_dir):
     rustup homes. The work root is 0711: the candidate can traverse to its
     explicitly writable children but cannot enumerate or replace siblings.
     """
-    work_dir = pathlib.Path(work_dir)
+    work_dir = pathlib.Path(os.path.abspath(work_dir))
     absolute = work_dir.absolute()
     if _inside_untraversable_runner_home(absolute):
         raise Failure("work directory must not be inside the runner home")
@@ -414,7 +413,7 @@ def prepare_work_dir(work_dir):
 
 def ensure_work_dir(work_dir):
     """Fail closed unless the prepared work root is still runner-owned."""
-    work_dir = pathlib.Path(work_dir)
+    work_dir = pathlib.Path(os.path.abspath(work_dir))
     try:
         info = os.lstat(work_dir)
     except OSError:
@@ -484,7 +483,7 @@ def prepare_toolchain(work_dir, source_sysroot=None):
     no group/other write bits; it never reads the runner's cargo/rustup
     home.
     """
-    work_dir = pathlib.Path(work_dir)
+    work_dir = pathlib.Path(os.path.abspath(work_dir))
     destination = work_dir / "toolchain"
     if destination.exists() or destination.is_symlink():
         _verify_read_only_toolchain(destination)
@@ -551,7 +550,7 @@ def minimal_env(work_dir):
     cargo/rustup homes. The candidate uses the read-only toolchain copy in
     the world-traversable work directory instead.
     """
-    work_dir = pathlib.Path(work_dir)
+    work_dir = pathlib.Path(os.path.abspath(work_dir))
     home = work_dir / "home"
     cargo_home = work_dir / "cargo-home"
     rustup_home = work_dir / "rustup-home"
@@ -684,7 +683,11 @@ def ensure_candidate_isolation(env, diagnostics_path=None):
         "probes": [],
     }
     probe_cwd = pathlib.Path(
-        env.get("WORK_DIR") or env.get("TMPDIR") or env.get("HOME") or "/tmp"
+        env.get("TOOLCHAIN_DIR")
+        or env.get("TMPDIR")
+        or env.get("WORK_DIR")
+        or env.get("HOME")
+        or "/tmp"
     )
     try:
         if sys.platform != "darwin":

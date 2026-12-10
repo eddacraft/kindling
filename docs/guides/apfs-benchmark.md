@@ -98,7 +98,8 @@ invoked.
   copied toolchain is read-only and rustup auto-install and update checks are
   disabled, so a candidate must use the toolchain the workflow preinstalls.
   Candidate processes are started in their own process group and get
-  best-effort cleanup; a process that escapes the group still cannot write
+  best-effort cleanup; the cleanup helper runs with an empty environment and
+  `/` as its cwd. A process that escapes the group still cannot write
   runner-owned files.
 - Candidate stdout/stderr are redirected to regular files. They are never
   printed to the Actions log and are never written to the runner's command

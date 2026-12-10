@@ -360,12 +360,13 @@ class HostileOutputTests(unittest.TestCase):
             work = root / "work"
             work.mkdir()
             target = root / "runner-owned"
-            target.write_text("do not chmod", encoding="utf-8")
-            target.chmod(0o600)
+            target.mkdir()
+            target.chmod(0o700)
+            (target / "marker").write_text("do not chmod", encoding="utf-8")
             (work / "home").symlink_to(target, target_is_directory=True)
             with self.assertRaises(apfs.Failure):
                 apfs.minimal_env(work)
-            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
 
     def test_isolation_does_not_chmod_rustup_home_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -471,6 +472,16 @@ class HostileOutputTests(unittest.TestCase):
                 with self.assertRaises(apfs.Failure):
                     apfs.prepare_work_dir(home_child)
             self.assertFalse(home_child.exists())
+
+    def test_work_dir_rejects_symlinked_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            real = root / "real"
+            real.mkdir()
+            link = root / "link"
+            link.symlink_to(real, target_is_directory=True)
+            with self.assertRaises(apfs.Failure):
+                apfs.prepare_work_dir(link / "work")
 
     def test_isolation_failure_captures_probe_diagnostics(self):
         with tempfile.TemporaryDirectory() as tmp:
