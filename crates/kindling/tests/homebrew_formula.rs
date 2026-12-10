@@ -201,16 +201,19 @@ fn assert_success(out: &Output) {
     );
 }
 
-fn platform_checksums(
-    [aarch64_apple, x86_64_apple, aarch64_linux, x86_64_linux]: [&str; 4],
-) -> [(&str, &str); 4] {
-    [
-        ("aarch64-apple-darwin", aarch64_apple),
-        ("x86_64-apple-darwin", x86_64_apple),
-        ("aarch64-unknown-linux-gnu", aarch64_linux),
-        ("x86_64-unknown-linux-gnu", x86_64_linux),
-    ]
-}
+const LATEST_CHECKSUMS: [(&str, &str); 4] = [
+    ("aarch64-apple-darwin", SHA_AARCH64_APPLE),
+    ("x86_64-apple-darwin", SHA_X86_64_APPLE),
+    ("aarch64-unknown-linux-gnu", SHA_AARCH64_LINUX),
+    ("x86_64-unknown-linux-gnu", SHA_X86_64_LINUX),
+];
+
+const RERUN_CHECKSUMS: [(&str, &str); 4] = [
+    ("aarch64-apple-darwin", SHA_AARCH64_APPLE_RERUN),
+    ("x86_64-apple-darwin", SHA_X86_64_APPLE_RERUN),
+    ("aarch64-unknown-linux-gnu", SHA_AARCH64_LINUX_RERUN),
+    ("x86_64-unknown-linux-gnu", SHA_X86_64_LINUX_RERUN),
+];
 
 fn platform_sha256(text: &str, target: &str) -> Option<String> {
     let url_fragment = format!("{target}.tar.gz");
@@ -237,7 +240,7 @@ fn platform_sha256(text: &str, target: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn assert_formula_checksums(text: &str, version: &str, hashes: [&str; 4]) {
+fn assert_formula_checksums(text: &str, version: &str, checksums: [(&str, &str); 4]) {
     assert!(
         text.contains(&format!("version \"{version}\"")),
         "missing version {version} in:\n{text}"
@@ -250,7 +253,7 @@ fn assert_formula_checksums(text: &str, version: &str, hashes: [&str; 4]) {
         !text.contains("==>"),
         "diagnostic marker leaked into the formula:\n{text}"
     );
-    for (target, expected) in platform_checksums(hashes) {
+    for (target, expected) in checksums {
         let actual = platform_sha256(text, target)
             .unwrap_or_else(|| panic!("missing sha256 in the {target} platform block:\n{text}"));
         assert_eq!(
@@ -320,16 +323,7 @@ fn default_tag_resolution_does_not_capture_diagnostics() {
     );
 
     let formula = h.formula_text();
-    assert_formula_checksums(
-        &formula,
-        LATEST_VERSION,
-        [
-            SHA_AARCH64_APPLE,
-            SHA_X86_64_APPLE,
-            SHA_AARCH64_LINUX,
-            SHA_X86_64_LINUX,
-        ],
-    );
+    assert_formula_checksums(&formula, LATEST_VERSION, LATEST_CHECKSUMS);
 
     let urls = h.curl_urls();
     assert!(
@@ -359,16 +353,7 @@ fn explicit_tag_rewrites_placeholders_and_existing_checksums() {
 
     let first = h.run(&[LATEST_TAG], &[]);
     assert_success(&first);
-    assert_formula_checksums(
-        &h.formula_text(),
-        LATEST_VERSION,
-        [
-            SHA_AARCH64_APPLE,
-            SHA_X86_64_APPLE,
-            SHA_AARCH64_LINUX,
-            SHA_X86_64_LINUX,
-        ],
-    );
+    assert_formula_checksums(&h.formula_text(), LATEST_VERSION, LATEST_CHECKSUMS);
 
     // Re-run with new sidecars: the GNU `/,+1` path used to update hashes that
     // were already filled in. awk must do the same on BSD sed.
@@ -384,16 +369,7 @@ fn explicit_tag_rewrites_placeholders_and_existing_checksums() {
     );
     let second = h.run(&[LATEST_TAG], &[]);
     assert_success(&second);
-    assert_formula_checksums(
-        &h.formula_text(),
-        LATEST_VERSION,
-        [
-            SHA_AARCH64_APPLE_RERUN,
-            SHA_X86_64_APPLE_RERUN,
-            SHA_AARCH64_LINUX_RERUN,
-            SHA_X86_64_LINUX_RERUN,
-        ],
-    );
+    assert_formula_checksums(&h.formula_text(), LATEST_VERSION, RERUN_CHECKSUMS);
 }
 
 #[test]
@@ -417,13 +393,13 @@ fn checksum_assertion_rejects_hashes_swapped_between_platform_blocks() {
         .replace(SHA_X86_64_APPLE, SHA_AARCH64_APPLE)
         .replace("swap-placeholder", SHA_X86_64_APPLE);
 
-    let swapped_hashes = [
-        SHA_X86_64_APPLE,
-        SHA_AARCH64_APPLE,
-        SHA_AARCH64_LINUX,
-        SHA_X86_64_LINUX,
+    let swapped_checksums = [
+        ("aarch64-apple-darwin", SHA_X86_64_APPLE),
+        ("x86_64-apple-darwin", SHA_AARCH64_APPLE),
+        ("aarch64-unknown-linux-gnu", SHA_AARCH64_LINUX),
+        ("x86_64-unknown-linux-gnu", SHA_X86_64_LINUX),
     ];
-    for (target, expected) in platform_checksums(swapped_hashes) {
+    for (target, expected) in swapped_checksums {
         assert_eq!(
             platform_sha256(&swapped, target).as_deref(),
             Some(expected),
@@ -432,16 +408,7 @@ fn checksum_assertion_rejects_hashes_swapped_between_platform_blocks() {
     }
 
     let rejected = std::panic::catch_unwind(|| {
-        assert_formula_checksums(
-            &swapped,
-            LATEST_VERSION,
-            [
-                SHA_AARCH64_APPLE,
-                SHA_X86_64_APPLE,
-                SHA_AARCH64_LINUX,
-                SHA_X86_64_LINUX,
-            ],
-        );
+        assert_formula_checksums(&swapped, LATEST_VERSION, LATEST_CHECKSUMS);
     })
     .is_err();
     assert!(
@@ -469,14 +436,5 @@ fn sync_tap_copies_the_updated_formula() {
     );
     assert_success(&out);
     let copied = fs::read_to_string(tap.join("Formula/kindling.rb")).unwrap();
-    assert_formula_checksums(
-        &copied,
-        LATEST_VERSION,
-        [
-            SHA_AARCH64_APPLE,
-            SHA_X86_64_APPLE,
-            SHA_AARCH64_LINUX,
-            SHA_X86_64_LINUX,
-        ],
-    );
+    assert_formula_checksums(&copied, LATEST_VERSION, LATEST_CHECKSUMS);
 }
