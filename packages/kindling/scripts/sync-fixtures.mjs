@@ -58,6 +58,14 @@ const families = [
       "OpenCode event and the exact observation input the adapter's mapEvent produces. " +
       'Derived from the adapter source fixtures; do not edit by hand.',
   },
+  {
+    adapter: 'pocketflow',
+    sourceRel: 'packages/kindling-adapter-pocketflow/test/fixtures/hook-payload-cases.json',
+    description:
+      'Public hook-payload fixtures for kindling adapter authors. Each case drives ' +
+      'the real PocketFlow KindlingNode/KindlingFlow lifecycle and carries the exact ' +
+      'observation inputs it emits. Derived from the adapter source fixtures; do not edit by hand.',
+  },
 ];
 
 function outputRel(adapter) {

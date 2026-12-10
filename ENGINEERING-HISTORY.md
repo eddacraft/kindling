@@ -15,6 +15,8 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Adapter fixture families and drift gates (KINTEG-007).** `sync-fixtures.mjs` now builds three versioned envelopes: Claude Code from `capture-cases.json`, OpenCode from `packages/kindling-adapter-opencode/test/fixtures/hook-payload-cases.json`, and PocketFlow from `packages/kindling-adapter-pocketflow/test/fixtures/hook-payload-cases.json`. Each writes a repo-root artifact and the package copy. The OpenCode suite feeds every event through `mapEvent`; the PocketFlow suite drives the real node/flow lifecycle with a fake daemon client and a mocked clock and compares every emitted observation input. `sync-fixtures.mjs --check` compares all six published copies structurally to their sources. The thin-client consumer suite imports all three package copies, validates kinds/scopes, round-trips the JSON and asserts source equality. Package exports add explicit `./fixtures/claude-code`, `./fixtures/opencode` and `./fixtures/pocketflow` subpaths; `./fixtures` remains the Claude Code alias. No engine, schema, daemon or wire behaviour changes.
+
 - **Manual exact-SHA APFS benchmark report workflow (KINTEG-015e).**
   `.github/workflows/apfs-benchmark.yml` is `workflow_dispatch`-only and runs
   on clean ephemeral GitHub-hosted macOS. It takes one 40-hex candidate input,
