@@ -125,25 +125,53 @@ fn assert_meta_triggers(conn: &Connection) {
 
 /// Update and delete existing rows every way the triggers must follow:
 /// redaction (as `forget` does it), a scope and timestamp change, a rowid
-/// change, and a delete.
-fn update_and_delete(conn: &Connection, [redacted, rescoped, moved, deleted]: [&str; 4]) {
+/// change, a change to each remaining mirrored column (`session_id`,
+/// `agent_id`, `user_id`), and a delete. `assert_meta_matches` runs after
+/// each mutation so a trigger that stops mirroring any single column fails
+/// at that column.
+fn update_and_delete(
+    conn: &Connection,
+    [redacted, rescoped, moved, deleted, session, agent, user]: [&str; 7],
+) {
     conn.execute(
         "UPDATE observations SET content = '[redacted]', redacted = 1 WHERE id = ?1",
         [redacted],
     )
     .unwrap();
+    assert_meta_matches(conn);
     conn.execute(
         "UPDATE observations SET repo_id = 'r9', ts = 5 WHERE id = ?1",
         [rescoped],
     )
     .unwrap();
+    assert_meta_matches(conn);
     conn.execute(
         "UPDATE observations SET rowid = 1000 WHERE id = ?1",
         [moved],
     )
     .unwrap();
+    assert_meta_matches(conn);
+    conn.execute(
+        "UPDATE observations SET session_id = 's-other' WHERE id = ?1",
+        [session],
+    )
+    .unwrap();
+    assert_meta_matches(conn);
+    conn.execute(
+        "UPDATE observations SET agent_id = 'a-other' WHERE id = ?1",
+        [agent],
+    )
+    .unwrap();
+    assert_meta_matches(conn);
+    conn.execute(
+        "UPDATE observations SET user_id = 'u-other' WHERE id = ?1",
+        [user],
+    )
+    .unwrap();
+    assert_meta_matches(conn);
     conn.execute("DELETE FROM observations WHERE id = ?1", [deleted])
         .unwrap();
+    assert_meta_matches(conn);
 }
 
 #[test]
@@ -187,7 +215,12 @@ fn revision_7_database_is_backfilled_on_writable_open() {
     assert_meta_triggers(&rw);
     insert(&rw, "obs-new", 9_999, Some("r2"));
     assert_meta_matches(&rw);
-    update_and_delete(&rw, ["obs-3", "obs-4", "obs-5", "obs-6"]);
+    update_and_delete(
+        &rw,
+        [
+            "obs-3", "obs-4", "obs-5", "obs-6", "obs-7", "obs-8", "obs-9",
+        ],
+    );
     assert_meta_matches(&rw);
     drop(rw);
 
@@ -234,7 +267,12 @@ fn migration_008_is_idempotent_under_racing_opens() {
     // The racing winner's triggers follow updates and deletes too.
     let rw = open_database(&path, &StoreOptions { readonly: false }).unwrap();
     assert_meta_triggers(&rw);
-    update_and_delete(&rw, ["obs-3", "obs-4", "obs-5", "obs-6"]);
+    update_and_delete(
+        &rw,
+        [
+            "obs-3", "obs-4", "obs-5", "obs-6", "obs-7", "obs-8", "obs-9",
+        ],
+    );
     assert_meta_matches(&rw);
 }
 
@@ -247,7 +285,12 @@ fn observation_meta_tracks_insert_redact_and_delete() {
     }
     assert_meta_matches(conn);
 
-    update_and_delete(conn, ["obs-3", "obs-4", "obs-5", "obs-6"]);
+    update_and_delete(
+        conn,
+        [
+            "obs-3", "obs-4", "obs-5", "obs-6", "obs-7", "obs-8", "obs-9",
+        ],
+    );
     assert_meta_matches(conn);
 }
 
