@@ -436,6 +436,10 @@ fn evidence_check_rejects_commented_out_tests() {
             "fn live() {\n    /* fn retired_test() {} */\n}\n",
             "fn retired_test",
         ),
+        (
+            "/* outer /* inner */ fn retired_test() {} */",
+            "fn retired_test",
+        ),
     ] {
         assert!(
             !active_source_contains(source, needle, SourceSyntax::Rust),
@@ -478,6 +482,11 @@ fn evidence_check_ignores_comment_markers_inside_strings() {
     assert!(!active_source_contains(
         rust,
         "fn dead_test",
+        SourceSyntax::Rust
+    ));
+    assert!(active_source_contains(
+        "let _ = r#\"// fn raw_needle\"#;",
+        "fn raw_needle",
         SourceSyntax::Rust
     ));
 

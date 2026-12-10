@@ -19,6 +19,16 @@ fn latency_summary_reports_percentiles_and_throughput() {
 }
 
 #[test]
+fn latency_summary_uses_nearest_rank_for_even_sample_counts() {
+    let samples = (1..=4).map(Duration::from_millis).collect::<Vec<_>>();
+
+    let summary = LatencySummary::from_samples(&samples, Duration::from_millis(10));
+
+    assert_eq!(summary.samples, 4);
+    assert_eq!(summary.p50_us, 2_000.0);
+}
+
+#[test]
 fn latency_summary_handles_no_samples() {
     let summary = LatencySummary::from_samples(&[], Duration::ZERO);
 

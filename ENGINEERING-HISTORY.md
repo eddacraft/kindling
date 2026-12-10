@@ -1140,6 +1140,14 @@ at each release; older distribution approaches may now be superseded.
   test delays response headers by 350 ms of a 500 ms budget, so a restarted
   body timer would miss the 200 ms slack. Production timeout code is
   unchanged; this does not overlap the #454 connect-budget work in #479.
+- **Corpus p50, Homebrew formula tests and integration evidence.**
+  `retrieve_corpus` takes p50 from `LatencySummary` (nearest rank:
+  `ceil(quantile * n) - 1`), so even sample counts match the rest of
+  `kindling-bench` (#389, #480). The Homebrew formula tests read each checksum
+  from the platform block that owns its target URL, so hashes swapped across
+  platforms fail (#391, #481). The integration evidence registry matches test
+  snippets in uncommented source, so a commented-out test no longer counts as
+  coverage (#392, #482).
 - **Schema check reads one snapshot (#476).** `ensure_schema`
   (`kindling-store/src/db.rs`) read `PRAGMA user_version` and the
   `observations` table check as two autocommit statements. A peer's
