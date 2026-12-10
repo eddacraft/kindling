@@ -183,6 +183,16 @@ fn load_detector_fixture() -> DetectorFixtureFile {
 fn parse_spec_detector_block() -> Vec<(String, String)> {
     let spec_path = repo_root().join("plans/specs/2026-11-18-generic-event-keyed-append-design.md");
     let spec = std::fs::read_to_string(&spec_path).expect("read design spec");
+    parse_detector_block(&spec)
+}
+
+/// Parse the `GenericEventDetector v1 rules` text block from a spec document.
+///
+/// The fence markers are matched with a literal LF, so a CRLF checkout (which
+/// reads back with `\r\n` line endings) would otherwise miss them. Normalize
+/// Windows line endings first so both checkouts parse identically.
+fn parse_detector_block(spec: &str) -> Vec<(String, String)> {
+    let spec = spec.replace("\r\n", "\n");
 
     let section_start = spec
         .find("### GenericEventDetector v1 rules")
@@ -212,6 +222,30 @@ fn parse_spec_detector_block() -> Vec<(String, String)> {
             (name, pattern)
         })
         .collect()
+}
+
+#[test]
+fn parse_detector_block_accepts_crlf_checkout() {
+    let lf = "### GenericEventDetector v1 rules\n\n```text\nfoo    a+\nbar    b+\n```\n";
+    let crlf =
+        "### GenericEventDetector v1 rules\r\n\r\n```text\r\nfoo    a+\r\nbar    b+\r\n```\r\n";
+    assert_eq!(parse_detector_block(crlf), parse_detector_block(lf));
+    assert_eq!(
+        parse_detector_block(crlf),
+        vec![
+            ("foo".to_string(), "a+".to_string()),
+            ("bar".to_string(), "b+".to_string()),
+        ]
+    );
+
+    // The real spec, read as LF and as CRLF, must produce the same rules.
+    let spec_path = repo_root().join("plans/specs/2026-11-18-generic-event-keyed-append-design.md");
+    let lf_spec = std::fs::read_to_string(&spec_path).expect("read design spec");
+    let crlf_spec = lf_spec.replace('\n', "\r\n");
+    assert_eq!(
+        parse_detector_block(&crlf_spec),
+        parse_detector_block(&lf_spec)
+    );
 }
 
 #[test]

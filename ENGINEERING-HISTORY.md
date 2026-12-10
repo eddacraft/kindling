@@ -1049,6 +1049,18 @@ at each release; older distribution approaches may now be superseded.
   and TCP calls return at the connect budget; a hook unit test proves
   teardown does not wait for a surviving blocking task. The existing
   `default_spawner` external watchdogs stay.
+- **Timeout tests bound the request they await, and prove the configured
+  deadline (#413, #426, #427).** Recovery tests in
+  `crates/kindling-server/tests/recovery.rs` wrapped each HTTP exchange in
+  `tokio::time::timeout`, so a stuck `send` fails the test instead of hanging
+  past the elapsed assertion. Runtime timeout tests tighten the allowed
+  window to 200 ms + 400 ms (a fixed 1 s timeout misses it) and add
+  `post_start_request_fails_within_budget`: a listener answers the start-up
+  probe, then holds later connections, so `runtime.client()` uses the
+  configured budget after start, not only the getter. The client stalled-body
+  test delays response headers by 350 ms of a 500 ms budget, so a restarted
+  body timer would miss the 200 ms slack. Production timeout code is
+  unchanged; this does not overlap the #454 connect-budget work in #479.
 - **Schema check reads one snapshot (#476).** `ensure_schema`
   (`kindling-store/src/db.rs`) read `PRAGMA user_version` and the
   `observations` table check as two autocommit statements. A peer's

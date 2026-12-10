@@ -237,6 +237,93 @@ fn detail_enums_round_trip() {
 }
 
 #[test]
+fn error_detail_json_wire_shapes_are_pinned() {
+    // `RejectReason` is externally tagged: each variant serializes as a single-key
+    // object whose key is the camelCase discriminant and whose value holds the
+    // camelCase fields (crates/kindling-types/bindings/RejectReason.ts).
+    assert_eq!(
+        serde_json::to_value(&RejectReason::InvalidEnvelope {
+            field: "key".to_string(),
+            message: "bad key".to_string(),
+        })
+        .unwrap(),
+        json!({ "invalidEnvelope": { "field": "key", "message": "bad key" } })
+    );
+    assert_eq!(
+        serde_json::to_value(&RejectReason::TooLarge {
+            limit: 262_144,
+            actual: 262_145,
+        })
+        .unwrap(),
+        json!({ "tooLarge": { "limit": 262_144, "actual": 262_145 } })
+    );
+    assert_eq!(
+        serde_json::to_value(&RejectReason::SecretDetected {
+            field: "payload".to_string(),
+            classes: vec!["openaiKey".to_string()],
+            count: 1,
+            detector_version: 1,
+        })
+        .unwrap(),
+        json!({ "secretDetected": {
+            "field": "payload",
+            "classes": ["openaiKey"],
+            "count": 1,
+            "detectorVersion": 1
+        }})
+    );
+    assert_eq!(
+        serde_json::to_value(&RejectReason::Unrecognized {
+            code: "future_code".to_string(),
+            message: "unknown".to_string(),
+        })
+        .unwrap(),
+        json!({ "unrecognized": { "code": "future_code", "message": "unknown" } })
+    );
+
+    // `ConflictKind` wraps an existing receipt; the `mismatch`/`redacted`
+    // discriminants and the `existing`/`redactedAt` keys are part of the wire
+    // contract (crates/kindling-types/bindings/ConflictKind.ts). The receipt
+    // shape itself is pinned in `receipt_lookup_and_forget_wire_shapes`.
+    let receipt_json = json!({
+        "eventId": "550e8400-e29b-41d4-a716-446655440000",
+        "envelopeVersion": 1,
+        "schemaName": "example.audit",
+        "schemaVersion": 3,
+        "key": "kfit/run-42/evt-7",
+        "scope": { "projectId": "0123456789ab", "sessionId": "s" },
+        "digest": "sha256:d4391e955ce4cf16ae13fccb7bacb97f4263415f956f599c4e4beef35de9e57d",
+        "committedAt": 1763452800000i64
+    });
+    assert_eq!(
+        serde_json::to_value(&ConflictKind::Mismatch {
+            existing: sample_receipt(),
+        })
+        .unwrap(),
+        json!({ "mismatch": { "existing": receipt_json.clone() } })
+    );
+    assert_eq!(
+        serde_json::to_value(&ConflictKind::Redacted {
+            existing: sample_receipt(),
+            redacted_at: 1_763_456_400_000,
+        })
+        .unwrap(),
+        json!({ "redacted": { "existing": receipt_json, "redactedAt": 1763456400000i64 } })
+    );
+
+    // `CommitFailure` is an externally tagged unit enum: variants serialize as
+    // bare camelCase strings (crates/kindling-types/bindings/CommitFailure.ts).
+    assert_eq!(
+        serde_json::to_value(CommitFailure::Busy).unwrap(),
+        json!("busy")
+    );
+    assert_eq!(
+        serde_json::to_value(CommitFailure::Storage).unwrap(),
+        json!("storage")
+    );
+}
+
+#[test]
 fn schema_name_grammar_boundaries() {
     // 0 bytes -> invalid
     assert!(validate_schema_name("").is_err());
@@ -377,6 +464,46 @@ fn envelope_validation_checks_versions_and_payload_bounds() {
             actual: GENERIC_EVENT_MAX_PAYLOAD_BYTES + 1,
         })
     );
+}
+
+#[test]
+fn envelope_validation_forwards_name_key_and_scope_validation() {
+    let valid = GenericEvent {
+        envelope_version: GENERIC_EVENT_ENVELOPE_VERSION,
+        schema_name: "a".to_string(),
+        schema_version: 1,
+        key: "k".to_string(),
+        scope_ids: ScopeIds::default(),
+        payload: vec![0u8],
+    };
+    assert!(validate_generic_event_envelope(&valid, GENERIC_EVENT_MAX_PAYLOAD_BYTES).is_ok());
+
+    // Invalid schema_name (empty) surfaces the per-field validator through the envelope path.
+    let mut bad_name = valid.clone();
+    bad_name.schema_name = String::new();
+    assert!(matches!(
+        validate_generic_event_envelope(&bad_name, GENERIC_EVENT_MAX_PAYLOAD_BYTES),
+        Err(RejectReason::InvalidEnvelope { field, .. }) if field == "schemaName"
+    ));
+
+    // Invalid key (embedded space) surfaces the per-field validator through the envelope path.
+    let mut bad_key = valid.clone();
+    bad_key.key = "a b".to_string();
+    assert!(matches!(
+        validate_generic_event_envelope(&bad_key, GENERIC_EVENT_MAX_PAYLOAD_BYTES),
+        Err(RejectReason::InvalidEnvelope { field, .. }) if field == "key"
+    ));
+
+    // Invalid scope_ids (empty sessionId) surfaces the per-field validator through the envelope path.
+    let mut bad_scope = valid.clone();
+    bad_scope.scope_ids = ScopeIds {
+        session_id: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate_generic_event_envelope(&bad_scope, GENERIC_EVENT_MAX_PAYLOAD_BYTES),
+        Err(RejectReason::InvalidEnvelope { field, .. }) if field == "scopeIds.sessionId"
+    ));
 }
 
 #[test]

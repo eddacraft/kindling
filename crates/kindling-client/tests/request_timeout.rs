@@ -19,8 +19,10 @@ const PROJECT: &str = "/tmp/kindling-client-test/request-timeout";
 /// Request budget used against the stalled listeners.
 const BUDGET: Duration = Duration::from_millis(200);
 /// Upper bound on how late the deadline may fire (scheduling slack on a busy CI
-/// runner). Far below anything that could be mistaken for a hang.
-const SLACK: Duration = Duration::from_secs(2);
+/// runner). A fixed one-second timeout must miss this window.
+const SLACK: Duration = Duration::from_millis(400);
+/// Outer wait for the stalled peer to observe EOF after we drop the connection.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
 /// Outer guard so a regression fails the test instead of stalling the suite.
 const GUARD: Duration = Duration::from_secs(10);
 
@@ -73,17 +75,26 @@ fn stalled_uds_client(dir: &Path) -> Client {
 async fn assert_times_out<T: std::fmt::Debug>(
     fut: impl std::future::Future<Output = Result<T, ClientError>>,
 ) {
+    assert_times_out_after(fut, BUDGET, SLACK).await;
+}
+
+/// As [`assert_times_out`], with an explicit budget and slack window.
+async fn assert_times_out_after<T: std::fmt::Debug>(
+    fut: impl std::future::Future<Output = Result<T, ClientError>>,
+    budget: Duration,
+    slack: Duration,
+) {
     let start = Instant::now();
     let outcome = tokio::time::timeout(GUARD, fut)
         .await
         .expect("client call hung past the outer guard: no request deadline");
     let elapsed = start.elapsed();
     assert!(
-        elapsed >= BUDGET,
-        "deadline fired before the budget: {elapsed:?} < {BUDGET:?}"
+        elapsed >= budget,
+        "deadline fired before the budget: {elapsed:?} < {budget:?}"
     );
     assert!(
-        elapsed < BUDGET + SLACK,
+        elapsed < budget + slack,
         "deadline fired too late: {elapsed:?}"
     );
     match outcome {
@@ -146,14 +157,23 @@ async fn stalled_tcp_daemon_times_out() {
     assert_times_out(client.health()).await;
 }
 
-/// A daemon that sends the status line and headers, then never sends the
-/// promised body, is still cut off by the deadline: it covers reading the body,
-/// not just the handshake and the request. The connection is released, so the
-/// daemon side sees EOF once the client gives up.
+/// A daemon that delays the response head, then never sends the promised body,
+/// is still cut off by the one deadline started at the request: headers and
+/// body share it. Prompt headers would let a restarted body timer look like
+/// that same deadline. The connection is released, so the daemon side sees EOF
+/// once the client gives up.
 #[cfg(unix)]
 #[tokio::test]
 async fn stalled_response_body_times_out_and_releases_connection() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Headers consume this much of the budget before the body stalls, so a
+    // fresh body timer would miss SHARED_BUDGET + SHARED_SLACK.
+    const HEADER_DELAY: Duration = Duration::from_millis(350);
+    const SHARED_BUDGET: Duration = Duration::from_millis(500);
+    // Must stay below HEADER_DELAY: a restarted body timer fires at about
+    // HEADER_DELAY + SHARED_BUDGET.
+    const SHARED_SLACK: Duration = Duration::from_millis(200);
 
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("stalled-body.sock");
@@ -161,7 +181,7 @@ async fn stalled_response_body_times_out_and_releases_connection() {
     let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept");
-        // Read the request head, then promise a body that never comes.
+        // Read the request head, wait, then promise a body that never comes.
         let mut request = Vec::new();
         let mut buf = [0u8; 1024];
         while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -169,6 +189,7 @@ async fn stalled_response_body_times_out_and_releases_connection() {
             assert!(n > 0, "client closed before sending its request");
             request.extend_from_slice(&buf[..n]);
         }
+        tokio::time::sleep(HEADER_DELAY).await;
         stream
             .write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
@@ -191,10 +212,10 @@ async fn stalled_response_body_times_out_and_releases_connection() {
         dir.path().join("unused.port"),
         Transport::Uds,
     ))
-    .with_request_timeout(BUDGET);
-    assert_times_out(client.health()).await;
+    .with_request_timeout(SHARED_BUDGET);
+    assert_times_out_after(client.health(), SHARED_BUDGET, SHARED_SLACK).await;
 
-    tokio::time::timeout(SLACK, eof_rx)
+    tokio::time::timeout(RELEASE_WAIT, eof_rx)
         .await
         .expect("connection still open after the timeout: not released")
         .expect("listener task ended without seeing EOF");

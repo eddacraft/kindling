@@ -201,6 +201,38 @@ fn assert_success(out: &Output) {
     );
 }
 
+const PLATFORM_TARGETS: [&str; 4] = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+];
+
+fn platform_sha256(text: &str, target: &str) -> Option<String> {
+    let url_fragment = format!("{target}.tar.gz");
+    let lines: Vec<&str> = text.lines().collect();
+    let url_idx = lines.iter().position(|line| line.contains(&url_fragment))?;
+    let start_idx = (0..=url_idx)
+        .rev()
+        .find(|&i| lines[i].trim_start().starts_with("if Hardware::CPU."))?;
+    let indent = lines[start_idx].len() - lines[start_idx].trim_start().len();
+    let end_idx = (start_idx + 1..lines.len()).find(|&i| {
+        let line = lines[i];
+        line.trim() == "end" && line.len() - line.trim_start().len() == indent
+    })?;
+    if url_idx > end_idx {
+        return None;
+    }
+    lines[start_idx..=end_idx]
+        .iter()
+        .map(|line| line.trim())
+        .find_map(|line| {
+            line.strip_prefix("sha256 \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .map(str::to_owned)
+}
+
 fn assert_formula_checksums(text: &str, version: &str, hashes: [&str; 4]) {
     assert!(
         text.contains(&format!("version \"{version}\"")),
@@ -214,10 +246,14 @@ fn assert_formula_checksums(text: &str, version: &str, hashes: [&str; 4]) {
         !text.contains("==>"),
         "diagnostic marker leaked into the formula:\n{text}"
     );
-    assert!(text.contains(&format!("sha256 \"{}\"", hashes[0])));
-    assert!(text.contains(&format!("sha256 \"{}\"", hashes[1])));
-    assert!(text.contains(&format!("sha256 \"{}\"", hashes[2])));
-    assert!(text.contains(&format!("sha256 \"{}\"", hashes[3])));
+    for (target, expected) in PLATFORM_TARGETS.iter().zip(hashes) {
+        let actual = platform_sha256(text, target)
+            .unwrap_or_else(|| panic!("missing sha256 in the {target} platform block:\n{text}"));
+        assert_eq!(
+            actual, expected,
+            "checksum for {target} is not in its platform block:\n{text}"
+        );
+    }
 }
 
 fn uncommented_source(src: &str) -> String {
@@ -353,6 +389,46 @@ fn explicit_tag_rewrites_placeholders_and_existing_checksums() {
             SHA_AARCH64_LINUX_RERUN,
             SHA_X86_64_LINUX_RERUN,
         ],
+    );
+}
+
+#[test]
+fn checksum_assertion_rejects_hashes_swapped_between_platform_blocks() {
+    let h = Harness::new();
+    h.install_curl(
+        LATEST_VERSION,
+        [
+            SHA_AARCH64_APPLE,
+            SHA_X86_64_APPLE,
+            SHA_AARCH64_LINUX,
+            SHA_X86_64_LINUX,
+        ],
+    );
+    let out = h.run(&[LATEST_TAG], &[]);
+    assert_success(&out);
+
+    let formula = h.formula_text();
+    let swapped = formula
+        .replace(SHA_AARCH64_APPLE, "swap-placeholder")
+        .replace(SHA_X86_64_APPLE, SHA_AARCH64_APPLE)
+        .replace("swap-placeholder", SHA_X86_64_APPLE);
+
+    let rejected = std::panic::catch_unwind(|| {
+        assert_formula_checksums(
+            &swapped,
+            LATEST_VERSION,
+            [
+                SHA_AARCH64_APPLE,
+                SHA_X86_64_APPLE,
+                SHA_AARCH64_LINUX,
+                SHA_X86_64_LINUX,
+            ],
+        );
+    })
+    .is_err();
+    assert!(
+        rejected,
+        "checksums swapped between platform blocks must be rejected:\n{swapped}"
     );
 }
 

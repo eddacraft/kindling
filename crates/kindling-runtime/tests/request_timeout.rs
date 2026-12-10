@@ -16,8 +16,9 @@ const PROJECT: &str = "/tmp/kindling-runtime-test/request-timeout";
 /// Request budget used against the stalled listener.
 const BUDGET: Duration = Duration::from_millis(200);
 /// Upper bound on how late the deadline may fire (scheduling slack on a busy CI
-/// runner). Far below the 30 s default it must beat.
-const SLACK: Duration = Duration::from_secs(2);
+/// runner). A fixed one-second timeout must miss this window, and it stays far
+/// below the 30 s default it must beat.
+const SLACK: Duration = Duration::from_millis(400);
 /// Outer guard so a regression fails the test instead of stalling the suite.
 const GUARD: Duration = Duration::from_secs(10);
 
@@ -60,7 +61,9 @@ fn with_request_timeout_sets_only_the_budget() {
 
 /// Behaviour 3: A started runtime's client carries the configured budget; with no
 /// builder call it carries the 30 s default. The spooled client wraps a clone
-/// of this same client, so spool deliveries use the same budget.
+/// of this same client, so spool deliveries use the same budget. Timeout
+/// behaviour of a post-start request is
+/// `post_start_request_fails_within_budget`.
 #[cfg(feature = "embedded-daemon")]
 #[tokio::test]
 async fn started_runtime_client_uses_configured_budget() {
@@ -100,8 +103,82 @@ async fn start_against_stalled_daemon_fails_within_budget() {
     let outcome = tokio::time::timeout(GUARD, Runtime::start(config))
         .await
         .expect("Runtime::start hung past the outer guard: budget not applied");
-    let elapsed = start.elapsed();
+    assert_timeout_outcome(start.elapsed(), outcome);
+}
 
+/// Behaviour 5: After a successful start, a later request on `runtime.client()`
+/// still uses the configured budget, not the 30 s default. The listener answers
+/// the start-up probe and then holds every later connection.
+#[tokio::test]
+async fn post_start_request_fails_within_budget() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let home = tempfile::tempdir().unwrap();
+    let listener =
+        tokio::net::UnixListener::bind(home.path().join("kindling.sock")).expect("bind socket");
+    let health = serde_json::json!({
+        "version": "test",
+        "schemaVersion": kindling_store::wire_version(),
+        "supportedKinds": [],
+        "storagePath": home.path().display().to_string(),
+        "kindRegistry": [],
+        "features": [],
+        "projects": [],
+    })
+    .to_string();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        let mut answered_probe = false;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            if answered_probe {
+                held.push(stream);
+                continue;
+            }
+            answered_probe = true;
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).await.expect("read start probe");
+                assert!(n > 0, "client closed before sending the start probe");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n{health}",
+                health.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write health");
+            held.push(stream);
+        }
+    });
+
+    let config = RuntimeConfig::with_home(home.path(), PROJECT, SpawnStrategy::AttachOnly)
+        .with_request_timeout(BUDGET);
+    let runtime = tokio::time::timeout(GUARD, Runtime::start(config))
+        .await
+        .expect("Runtime::start hung past the outer guard")
+        .expect("start must succeed against a daemon that answers health");
+
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(GUARD, runtime.client().health())
+        .await
+        .expect("post-start request hung past the outer guard: budget not applied");
+    let elapsed = start.elapsed();
+    assert!(elapsed >= BUDGET, "gave up before the budget: {elapsed:?}");
+    assert!(elapsed < BUDGET + SLACK, "gave up too late: {elapsed:?}");
+    match outcome {
+        Err(ClientError::Http(msg)) => assert!(
+            msg.contains("timed out after"),
+            "timeout error should say so: {msg}"
+        ),
+        other => panic!("expected ClientError::Http timeout, got {other:?}"),
+    }
+}
+
+fn assert_timeout_outcome(elapsed: Duration, outcome: Result<Runtime, RuntimeError>) {
     assert!(elapsed >= BUDGET, "gave up before the budget: {elapsed:?}");
     assert!(elapsed < BUDGET + SLACK, "gave up too late: {elapsed:?}");
     match outcome {
