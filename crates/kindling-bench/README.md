@@ -159,3 +159,8 @@ A `fail` blocks the release and returns the decision to the maintainer. The
 same command on macOS gives the APFS report; there, keyed writes at 5/s can
 push ordinary p95 past the budget, because `F_FULLFSYNC` takes about 10–30 ms.
 Record both runs in `ENGINEERING-HISTORY.md`, not in this crate.
+
+The exact-SHA hosted macOS workflow in
+[APFS benchmark report](../../docs/guides/apfs-benchmark.md) produces the
+APFS report on a clean ephemeral runner. It verifies a fresh real APFS data
+directory, keeps all five runs, and applies no APFS numeric gate.

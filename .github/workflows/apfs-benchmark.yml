@@ -1,0 +1,279 @@
+name: APFS benchmark report
+
+# Manual, report-only APFS evidence for an exact immutable candidate.
+# Candidate code is untrusted and runs only on an ephemeral GitHub-hosted
+# macOS runner. The candidate is fetched over unauthenticated HTTPS; the
+# trusted controller is checked out from the workflow revision. Validation
+# and reporting run in a separate job on a fresh runner from a fresh
+# controller checkout, so candidate-provided helpers cannot replace it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 'Exact immutable candidate commit (40 lowercase hex)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  benchmark:
+    name: build and benchmark untrusted candidate on APFS
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Validate candidate SHA
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "candidate_sha must be exactly 40 lowercase hex characters" >&2
+            exit 2
+          fi
+
+      - name: Check out trusted controller (workflow revision)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Prepare verified APFS data directory and exact candidate
+        id: prepare
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CONTROLLER_DIR: ${{ github.workspace }}/controller
+          WORK_DIR: ${{ runner.temp }}/apfs-benchmark
+          PRE_DIR: ${{ runner.temp }}/apfs-benchmark/pre
+        run: |
+          set -euo pipefail
+          python3 "$CONTROLLER_DIR/scripts/apfs_benchmark.py" prepare \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --repository "$REPOSITORY" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --controller-dir "$CONTROLLER_DIR" \
+            --work-dir "$WORK_DIR" \
+            --pre-dir "$PRE_DIR"
+
+      - name: Upload pre-candidate provenance (untrusted evidence)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apfs-benchmark-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/apfs-benchmark/pre/provenance.json
+            ${{ runner.temp }}/apfs-benchmark/pre/filesystem.json
+            ${{ runner.temp }}/apfs-benchmark/pre/host.json
+            ${{ runner.temp }}/apfs-benchmark/pre/toolchain.json
+            ${{ runner.temp }}/apfs-benchmark/pre/command.json
+            ${{ runner.temp }}/apfs-benchmark/pre/candidate-head.txt
+            ${{ runner.temp }}/apfs-benchmark/pre/candidate-status.txt
+            ${{ runner.temp }}/apfs-benchmark/pre/fetch.stdout.log
+            ${{ runner.temp }}/apfs-benchmark/pre/fetch.stderr.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build candidate (untrusted)
+        id: build
+        if: steps.prepare.outcome == 'success'
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CONTROLLER_DIR: ${{ github.workspace }}/controller
+          WORK_DIR: ${{ runner.temp }}/apfs-benchmark
+          CAPTURE_DIR: ${{ runner.temp }}/apfs-benchmark/capture-build
+          BUILD_DIR: ${{ runner.temp }}/apfs-benchmark/build
+        run: |
+          set -euo pipefail
+          # The candidate must not inherit Actions/cloud credentials through
+          # this shell either. The controller then builds a minimal child env.
+          for name in $(compgen -e); do
+            case "$name" in
+              ACTIONS_*|GITHUB_*|AWS_*|AZURE_*|GCP_*|GOOGLE_*|GH_TOKEN|SSH_AUTH_SOCK|GIT_ASKPASS|CARGO_REGISTRY_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|HOMEBREW_GITHUB_API_TOKEN)
+                unset -v "$name" 2>/dev/null || true
+                ;;
+            esac
+          done
+          python3 "$CONTROLLER_DIR/scripts/apfs_benchmark.py" execute-build \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --work-dir "$WORK_DIR" \
+            --capture-dir "$CAPTURE_DIR" \
+            --out-dir "$BUILD_DIR"
+
+      - name: Upload build evidence (untrusted)
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apfs-benchmark-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/apfs-benchmark/build/build.exit
+            ${{ runner.temp }}/apfs-benchmark/build/build.stdout.log
+            ${{ runner.temp }}/apfs-benchmark/build/build.stderr.log
+            ${{ runner.temp }}/apfs-benchmark/build/candidate-head.txt
+            ${{ runner.temp }}/apfs-benchmark/build/candidate-status.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run five-run APFS benchmark (untrusted)
+        id: benchmark_run
+        if: steps.build.outcome == 'success'
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CONTROLLER_DIR: ${{ github.workspace }}/controller
+          WORK_DIR: ${{ runner.temp }}/apfs-benchmark
+          BUILD_DIR: ${{ runner.temp }}/apfs-benchmark/build
+          CAPTURE_DIR: ${{ runner.temp }}/apfs-benchmark/capture-benchmark
+          RAW_DIR: ${{ runner.temp }}/apfs-benchmark/raw
+          DATA_DIR: ${{ runner.temp }}/apfs-benchmark/data
+        run: |
+          set -euo pipefail
+          # The candidate must not inherit Actions/cloud credentials through
+          # this shell either. The controller then builds a minimal child env.
+          for name in $(compgen -e); do
+            case "$name" in
+              ACTIONS_*|GITHUB_*|AWS_*|AZURE_*|GCP_*|GOOGLE_*|GH_TOKEN|SSH_AUTH_SOCK|GIT_ASKPASS|CARGO_REGISTRY_TOKEN|NPM_TOKEN|NODE_AUTH_TOKEN|HOMEBREW_GITHUB_API_TOKEN)
+                unset -v "$name" 2>/dev/null || true
+                ;;
+            esac
+          done
+          python3 "$CONTROLLER_DIR/scripts/apfs_benchmark.py" execute-benchmark \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --work-dir "$WORK_DIR" \
+            --build-dir "$BUILD_DIR" \
+            --capture-dir "$CAPTURE_DIR" \
+            --out-dir "$RAW_DIR" \
+            --data-dir "$DATA_DIR"
+
+      - name: Upload raw benchmark evidence (untrusted)
+        if: always() && steps.benchmark_run.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apfs-benchmark-raw-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/apfs-benchmark/raw/benchmark.exit
+            ${{ runner.temp }}/apfs-benchmark/raw/benchmark.stdout.json
+            ${{ runner.temp }}/apfs-benchmark/raw/benchmark.stderr.log
+            ${{ runner.temp }}/apfs-benchmark/raw/benchmark.filesystem.json
+            ${{ runner.temp }}/apfs-benchmark/raw/benchmark.command.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  report:
+    name: validate and report on a fresh runner
+    needs: benchmark
+    if: always()
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate candidate SHA
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "candidate_sha must be exactly 40 lowercase hex characters" >&2
+            exit 2
+          fi
+
+      - name: Check out trusted controller (workflow revision)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: controller
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download pre-candidate provenance
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apfs-benchmark-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apfs-benchmark/pre
+
+      - name: Download build evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apfs-benchmark-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apfs-benchmark/build
+
+      - name: Download raw benchmark evidence
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apfs-benchmark-raw-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apfs-benchmark/raw
+
+      - name: Validate schema and render report
+        if: always()
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CONTROLLER_DIR: ${{ github.workspace }}/controller
+          PRE_DIR: ${{ runner.temp }}/apfs-benchmark/pre
+          BUILD_DIR: ${{ runner.temp }}/apfs-benchmark/build
+          RAW_DIR: ${{ runner.temp }}/apfs-benchmark/raw
+          OUT_DIR: ${{ runner.temp }}/apfs-benchmark/report
+        run: |
+          set -uo pipefail
+          python3 "$CONTROLLER_DIR/scripts/apfs_benchmark.py" report \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --repository "$REPOSITORY" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --pre-dir "$PRE_DIR" \
+            --build-dir "$BUILD_DIR" \
+            --raw-dir "$RAW_DIR" \
+            --out-dir "$OUT_DIR"
+          rc=$?
+          if [[ -f "$OUT_DIR/summary.md" ]]; then
+            cat "$OUT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '## APFS benchmark report\n\nReport generation failed before a summary was written. See the job logs and untrusted artifacts.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload validated report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apfs-benchmark-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/apfs-benchmark/report/report.json
+            ${{ runner.temp }}/apfs-benchmark/report/report.md
+            ${{ runner.temp }}/apfs-benchmark/report/summary.md
+          if-no-files-found: warn
+          retention-days: 30

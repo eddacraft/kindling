@@ -8,6 +8,9 @@ on:
       - 'ENGINEERING-HISTORY.md'
       - 'scripts/check-release-docs.py'
       - 'scripts/test_check_release_docs.py'
+      - 'scripts/apfs_benchmark.py'
+      - 'scripts/test_apfs_benchmark.py'
+      - '.github/workflows/apfs-benchmark.yml'
       - '.github/workflows/release-docs.yml'
   push:
     branches: [main]
@@ -16,6 +19,9 @@ on:
       - 'ENGINEERING-HISTORY.md'
       - 'scripts/check-release-docs.py'
       - 'scripts/test_check_release_docs.py'
+      - 'scripts/apfs_benchmark.py'
+      - 'scripts/test_apfs_benchmark.py'
+      - '.github/workflows/apfs-benchmark.yml'
       - '.github/workflows/release-docs.yml'
   workflow_dispatch:
 
