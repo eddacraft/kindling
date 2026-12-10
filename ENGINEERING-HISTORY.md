@@ -53,6 +53,63 @@ at each release; older distribution approaches may now be superseded.
   symlinked path components, so the `/private/tmp` work root is not mistaken
   for a non-APFS path on modern macOS.
 
+- **Completed APFS five-run report: run 48670941581 (KINTEG-015e).**
+  [GitHub Actions run 48670941581, attempt 1](https://github.com/eddacraft/kindling/actions/runs/48670941581)
+  completed the manual exact-SHA workflow at candidate
+  `e50f9489a2c3fdd2d8a0bd4b4f00b7591cfff0ca` and workflow revision
+  `0818c565cd7c28161887faa13317767b045488db`
+  (`eddacraft/kindling/.github/workflows/apfs-benchmark.yml@refs/heads/main`).
+  The local coordinator revalidated the report as `valid`; candidate build and
+  benchmark exits were both `0`. The candidate checkout was the exact
+  immutable SHA and clean before the build. The benchmark command was:
+
+  ```sh
+  /private/tmp/apfs-benchmark-48670941581-1/toolchain/bin/cargo run --locked --release -p kindling-bench --bin kindling-bench -- --profile standard --only-group keyed-durable --runs 5 --data-dir /private/tmp/apfs-benchmark-48670941581-1/data --pretty
+  ```
+
+  The fresh data directory
+  `/private/tmp/apfs-benchmark-48670941581-1/data` was verified APFS with
+  `df` and `diskutil`, on device `/dev/disk2s5` (volume `Data`, mount
+  point `/System/Volumes/Data`). The host was GitHub-hosted macOS 26.7.3
+  (25G342), kernel 25.6.0, arm64, Apple M1 (Virtual), with 3 logical CPUs.
+  The toolchain was `cargo 1.100.1 (3acc79c0c 2026-11-05)` and
+  `rustc 1.100.1 (20ddd0171 2026-11-25)`, host `aarch64-apple-darwin`.
+
+  All five `standard`-profile `keyed-durable` runs are retained, including
+  unfavourable runs; no favourable-run selection was made:
+
+  | Run | ordinary p99 (us) | ordinary p95 (us) | ordinary max (us) | ordinary samples | replay p95 (us) |
+  | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 1 | 8392.042 | 1352.958 | 39654.417 | 14798 | 532.083 |
+  | 2 | 8148.958 | 1413.417 | 40353.833 | 14506 | 597.208 |
+  | 3 | 10645.959 | 1707.541 | 50217.916 | 11928 | 749.000 |
+  | 4 | 7324.625 | 1023.083 | 39156.041 | 17975 | 555.041 |
+  | 5 | 6848.167 | 1031.875 | 52817.333 | 18661 | 379.333 |
+
+  Every run also recorded the complete durability state:
+
+  | Run | filesystem | synchronous | fullfsync | checkpointFullfsync | durabilityMeasured |
+  | ---: | --- | --- | --- | --- | --- |
+  | 1 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
+  | 2 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
+  | 3 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
+  | 4 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
+  | 5 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
+
+  The candidate gate object reported median p95s of `1352.958` us for
+  `ordinary-append-mixed` and `555.041` us for `keyed-append-replay`,
+  with overall outcome `not-applicable` on APFS. The 1 ms p95 budget and its
+  `passed` checks are the ext4 release-gate calculation, not an APFS numeric
+  gate or an APFS pass/fail result.
+
+  This is candidate-asserted, internally consistent evidence from an
+  ephemeral GitHub-hosted macOS VM on shared/virtualized storage, not an
+  independent measurement or bare-metal APFS evidence. The benchmark process
+  is candidate-controlled: schema and provenance checks cannot prove that the
+  exact code ran or that the numbers were measured honestly, and the raw
+  artifacts remain untrusted. `F_FULLFSYNC`/APFS flush semantics do not prove
+  power-loss durability; that needs separate physical-media testing.
+
 - **`keyed-durable` bench group and the ext4 release gate (KINTEG-015e; spec
   "Performance contract and bench (T3, G-2)").** `kindling-bench` gains the
   group in its default and isolated runs. It runs through the bundled daemon
