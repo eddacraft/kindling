@@ -380,6 +380,46 @@ fn envelope_validation_checks_versions_and_payload_bounds() {
 }
 
 #[test]
+fn envelope_validation_forwards_name_key_and_scope_validation() {
+    let valid = GenericEvent {
+        envelope_version: GENERIC_EVENT_ENVELOPE_VERSION,
+        schema_name: "a".to_string(),
+        schema_version: 1,
+        key: "k".to_string(),
+        scope_ids: ScopeIds::default(),
+        payload: vec![0u8],
+    };
+    assert!(validate_generic_event_envelope(&valid, GENERIC_EVENT_MAX_PAYLOAD_BYTES).is_ok());
+
+    // Invalid schema_name (empty) surfaces the per-field validator through the envelope path.
+    let mut bad_name = valid.clone();
+    bad_name.schema_name = String::new();
+    assert!(matches!(
+        validate_generic_event_envelope(&bad_name, GENERIC_EVENT_MAX_PAYLOAD_BYTES),
+        Err(RejectReason::InvalidEnvelope { field, .. }) if field == "schemaName"
+    ));
+
+    // Invalid key (embedded space) surfaces the per-field validator through the envelope path.
+    let mut bad_key = valid.clone();
+    bad_key.key = "a b".to_string();
+    assert!(matches!(
+        validate_generic_event_envelope(&bad_key, GENERIC_EVENT_MAX_PAYLOAD_BYTES),
+        Err(RejectReason::InvalidEnvelope { field, .. }) if field == "key"
+    ));
+
+    // Invalid scope_ids (empty sessionId) surfaces the per-field validator through the envelope path.
+    let mut bad_scope = valid.clone();
+    bad_scope.scope_ids = ScopeIds {
+        session_id: Some(String::new()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate_generic_event_envelope(&bad_scope, GENERIC_EVENT_MAX_PAYLOAD_BYTES),
+        Err(RejectReason::InvalidEnvelope { field, .. }) if field == "scopeIds.sessionId"
+    ));
+}
+
+#[test]
 fn capability_accepts_legacy_04_json_and_unknown_features() {
     // 0.4.x /v1/health payload without schemaRevision or features still deserializes.
     let legacy = json!({
