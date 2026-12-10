@@ -15,6 +15,32 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
+- **Manual exact-SHA APFS benchmark report workflow (KINTEG-015e).**
+  `.github/workflows/apfs-benchmark.yml` is `workflow_dispatch`-only and runs
+  on clean ephemeral GitHub-hosted macOS. It takes one 40-hex candidate input,
+  fetches that exact commit over unauthenticated HTTPS, and executes it only
+  on the runner; the trusted controller comes from the workflow revision and
+  validation runs in a separate fresh-runner job, so candidate helpers cannot
+  replace it. A fresh data directory must be proven APFS with `df`, the df
+  device, and `diskutil` before the candidate build; a second check precedes
+  the benchmark. The locked command is `cargo run --locked --release -p
+  kindling-bench --bin kindling-bench -- --profile standard --only-group
+  keyed-durable --runs 5 --data-dir <verified APFS dir> --pretty`. Complete
+  build/benchmark stdout/stderr and exit statuses, all five runs, ordinary
+  p99, host/toolchain/filesystem/command/SHA evidence, and the
+  synchronous/fullfsync/checkpointFullfsync/durabilityMeasured fields are
+  captured; candidate output never reaches Actions command files. The
+  candidate runs as `nobody` through `sudo -n`: only its home, Cargo
+  home/target, temp directory, and fresh data directory are writable, so it
+  cannot replace the runner-owned controller, write runner command files,
+  inject into later actions, or read runner process credentials. The report
+  marks its output candidate-asserted and internally consistent, keeps APFS
+  `not-applicable` (no APFS numeric gate), and states that hosted macOS
+  results are not power-loss proof. Raw artifacts are untrusted; the step
+  summary is restricted to validated values. The workflow must reach the
+  default branch before it can be dispatched; adding it does not itself
+  produce an APFS result.
+
 - **`keyed-durable` bench group and the ext4 release gate (KINTEG-015e; spec
   "Performance contract and bench (T3, G-2)").** `kindling-bench` gains the
   group in its default and isolated runs. It runs through the bundled daemon

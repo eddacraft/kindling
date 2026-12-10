@@ -35,8 +35,9 @@ directory holds the in-repo developer and reference docs.
   [quickstart/cursor-windsurf.md](quickstart/cursor-windsurf.md).
 - [use-cases.md](use-cases.md) and [pocketflow-capabilities.md](pocketflow-capabilities.md).
 - Process: [branching-strategy](guides/branching-strategy.md),
-  [worktree-policy](guides/worktree-policy.md), and
-  [release-runbook](guides/release-runbook.md).
+  [worktree-policy](guides/worktree-policy.md),
+  [release-runbook](guides/release-runbook.md), and
+  [APFS benchmark report](guides/apfs-benchmark.md).
 
 ## Decisions
 
