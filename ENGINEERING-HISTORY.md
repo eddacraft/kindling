@@ -15,31 +15,72 @@ at each release; older distribution approaches may now be superseded.
 
 ### Added
 
-- **Read-only release evidence preflight (release-process hardening).**
-  `scripts/release.py` is a standard-library, evidence-only `preflight`
-  command. It requires a candidate JSON (`schema_version`, full 40-hex
-  `candidate_sha`, `version`) and an evidence JSON whose records repeat
-  that binding: a `workflow_dispatch` `release.yml` seven-target
-  artifacts-only build (optional), the ext4 five-run gate (durability
-  measured, median p95 below 1 ms for ordinary and replay), the exact-candidate APFS
-  `workflow_dispatch` report as `not-applicable` and explicitly not
-  power-loss proof, the packaged-crates commit/restart/lookup round-trip, the
-  final-commit manual failpoint matrix on ubuntu/macOS/Windows with no skipped
-  jobs, candidate-binary plugin and SessionEnd/compaction-or-resume checks,
-  docs/upgrade/hosted-docs qualification, a human security acceptance
-  reference (no advisory conclusion), and Josh's explicit authorization
-  (a hold fails). External observations (GitHub runs, hosted docs and human
-  acceptances) expire after 7 days by default (`--max-observation-age-days`);
-  immutable test evidence has no wall-clock expiry but is invalid for any
-  other candidate SHA/version. The preflight reads only fixed `git
-  rev-parse`/`status` metadata and JSON, never evidence commands, and does
-  not call `capture-release-evidence.sh`, `publish.sh`, builds, installs,
-  fetches, cleanup or workflows. It reports built/qualified/published/verified
-  separately; publication and independent post-publish clean-install receipts
-  remain manual and unimplemented, with no enforcement integration claimed.
-  `scripts/test_release.py` supplies 30 synthetic fixture tests, including
-  fail-closed, freshness and no-shell-execution cases. Runbook:
-  `docs/guides/release-runbook.md#evidence-preflight`.
+- **Read-only release evidence preflight (release-process hardening
+  proposal).** `scripts/release.py` is a standard-library, evidence-only
+  `preflight` command. This is not a ratified change to production release
+  authorization: the current v0.5.0 owner hold remains, the owner must
+  explicitly accept the process PR before adoption, and Josh must then
+  authorize the exact candidate SHA/version. The command requires an external
+  candidate JSON (`schema_version` as the integer exactly 1, full 40-hex
+  `candidate_sha`, `version`) and an external evidence JSON whose records
+  repeat that binding. Duplicate JSON keys are rejected in both documents and
+  in package/plugin manifests. Evidence stays outside the candidate so a
+  manifest naming the final commit cannot create a final-commit
+  self-reference.
+  - **Records:** an optional `workflow_dispatch` `release.yml`
+    seven-target artifacts-only build; the ext4 five-run gate (durability
+    measured, median p95 below 1 ms for ordinary and replay); a compact
+    `local_checks` record for the existing fmt/clippy/build/test/schema,
+    pnpm build/type-check/lint/test, VSIX package and release-doc commands;
+    the exact-candidate APFS `workflow_dispatch` report as
+    `not-applicable` and explicitly not power-loss proof; the
+    packaged-crates commit/restart/lookup round-trip with a distinct
+    `roundtrip_ref` (a package list alone is not a round-trip); a
+    `publish_preflight` record of the manual `DRY_RUN=1 scripts/publish.sh`
+    outcome for all eight crates; the final-commit manual failpoint matrix on
+    ubuntu/macOS/Windows with no skipped jobs; candidate-binary plugin and
+    SessionEnd/compaction-or-resume checks; docs/upgrade/hosted-docs
+    qualification; explicit human security dispositions; and Josh's
+    candidate-specific owner authorization (a hold fails).
+  - **Security evidence:** `security_acceptance` requires
+    `decision: "accepted"` plus an explicit human `disposition`,
+    `decided_by`, `rationale`, and protected-ledger `reference` for each
+    of the four advisory identifiers `GHSA-jx2j-p2x6-3fwr`,
+    `GHSA-r2h2-m43q-j62x`, `GHSA-cm97-gg6r-7v24`,
+    `GHSA-5qfw-p5w5-5j9c`, and for URL redaction, shell-assignment
+    redaction, capture truncation, Windows path/ACL, credential cleanup
+    ownership, and default-backlog upgrade transitions. Only
+    `accepted`/`remediated`/`not-applicable` with explicit human
+    rationale/reference qualifies; hold, reject, or missing blocks. Entries
+    inherit candidate/version/freshness from the enclosing acceptance and
+    are data-only pointers to the protected human ledger; no advisory
+    content, actual verdict, exploit/probe execution, or identity
+    authentication is represented.
+  - **Other fail-closed rules:** the APFS controller `workflow_ref` must be
+    `refs/heads/main` unless explicit human-approved immutable controller
+    evidence is supplied; the local ref string cannot independently prove
+    trusted provenance, and candidate binding remains the exact
+    `candidate_sha`. A blocked or failed publish dry-run (including
+    missing-package prerequisites) is not passed; prerequisite resolution is
+    manual and preflight never runs `publish.sh`. Local checks are recorded,
+    never executed by preflight. `GIT_OPTIONAL_LOCKS=0` is set for the fixed
+    read-only `git rev-parse`/`status` metadata reads.
+  - **Interpretation:** built is reported from `candidate_build`
+    independently of unrelated failures, while invalid candidate identity
+    prevents `built=yes`. Output is prominently
+    `EVIDENCE STRUCTURALLY VALID / UNVERIFIED` (or invalid/unverified),
+    with `evidence_status` and `verification: "unverified"` in JSON.
+    Qualification is reported local evidence only, never authenticity,
+    authorization, or release clearance. Published and verified remain
+    `manual/unimplemented`; no workflow or `publish.sh` enforcement
+    integration is claimed, and preflight does not call either.
+  - **Freshness:** external observations use a proposed configurable
+    7-day default (`--max-observation-age-days`), not a previously ratified
+    policy; immutable test evidence has no wall-clock expiry but is invalid
+    for any other candidate SHA/version.
+  `scripts/test_release.py` supplies the synthetic fixture suite, including
+  fail-closed, strict-JSON, freshness and no-shell-execution cases. Runbook:
+  [`docs/guides/release-runbook.md`](docs/guides/release-runbook.md#evidence-preflight-read-only).
 
 - **Adapter fixture families and drift gates (KINTEG-007).** `sync-fixtures.mjs` now builds three versioned envelopes: Claude Code from `capture-cases.json`, OpenCode from `packages/kindling-adapter-opencode/test/fixtures/hook-payload-cases.json`, and PocketFlow from `packages/kindling-adapter-pocketflow/test/fixtures/hook-payload-cases.json`. Each writes a repo-root artifact and the package copy. The OpenCode suite feeds every event through `mapEvent`; the PocketFlow suite drives the real node/flow lifecycle with a fake daemon client and a mocked clock and compares every emitted observation input. `sync-fixtures.mjs --check` compares all six published copies structurally to their sources. The thin-client consumer suite imports all three package copies, validates kinds/scopes, round-trips the JSON and asserts source equality. Package exports add explicit `./fixtures/claude-code`, `./fixtures/opencode` and `./fixtures/pocketflow` subpaths; `./fixtures` remains the Claude Code alias. No engine, schema, daemon or wire behaviour changes.
 

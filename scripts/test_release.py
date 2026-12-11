@@ -9,12 +9,15 @@ Run with: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
 import copy
 import datetime as datetime_module
+import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parent / "release.py"
 TARGETS = [
@@ -46,6 +49,40 @@ DOC_CHECKS = [
     "hosted_install_guide",
     "readme_install",
 ]
+SECURITY_ADVISORIES = [
+    "GHSA-jx2j-p2x6-3fwr",
+    "GHSA-r2h2-m43q-j62x",
+    "GHSA-cm97-gg6r-7v24",
+    "GHSA-5qfw-p5w5-5j9c",
+]
+SECURITY_REVIEW_TOPICS = [
+    "url_redaction",
+    "shell_assignment_redaction",
+    "capture_truncation",
+    "windows_path_acl",
+    "credential_cleanup_ownership",
+    "default_backlog_upgrade_transitions",
+]
+LOCAL_CHECKS = [
+    "cargo_fmt",
+    "cargo_clippy",
+    "cargo_build",
+    "cargo_test",
+    "schema_sync",
+    "pnpm_build",
+    "pnpm_type_check",
+    "pnpm_lint",
+    "pnpm_test",
+    "vsix_package",
+    "release_docs",
+]
+
+
+def load_release_module():
+    spec = importlib.util.spec_from_file_location("release_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def run_git(root, *args):
@@ -151,6 +188,26 @@ class ReleaseFixture:
             "observed_at": self.timestamp(datetime_module.timedelta(hours=-2)),
         }
 
+    def security_dispositions(self):
+        dispositions = {}
+        keys = SECURITY_ADVISORIES + SECURITY_REVIEW_TOPICS
+        for index, key in enumerate(keys):
+            dispositions[key] = {
+                "disposition": (
+                    "accepted",
+                    "remediated",
+                    "not-applicable",
+                )[index % 3],
+                "decided_by": "Synthetic Security Reviewer",
+                "rationale": (
+                    "Synthetic fixture rationale; not real security evidence."
+                ),
+                "reference": (
+                    f"https://example.invalid/protected-ledger/{key}"
+                ),
+            }
+        return dispositions
+
     def valid_evidence(self):
         sha = self.sha
         version = "0.5.0"
@@ -221,12 +278,22 @@ class ReleaseFixture:
                         "keyed-append-replay": 229.2,
                     },
                 },
+                "local_checks": {
+                    "candidate_sha": sha,
+                    "version": version,
+                    "recorded_at": fresh,
+                    "evidence_ref": "scratch/local-checks.log",
+                    "checks": {name: "pass" for name in LOCAL_CHECKS},
+                },
                 "apfs_report": apfs,
                 "packaged_crates_roundtrip": {
                     "candidate_sha": sha,
                     "version": version,
                     "recorded_at": fresh,
                     "evidence_ref": "scratch/package-roundtrip.log",
+                    "roundtrip_ref": (
+                        "scratch/package-roundtrip-commit-restart-lookup.log"
+                    ),
                     "outcome": "pass",
                     "crate_source": "packaged",
                     "crates": CRATES,
@@ -235,6 +302,17 @@ class ReleaseFixture:
                         "commit": "pass",
                         "restart": "pass",
                         "lookup": "pass",
+                    },
+                },
+                "publish_preflight": {
+                    "candidate_sha": sha,
+                    "version": version,
+                    "recorded_at": fresh,
+                    "evidence_ref": "scratch/publish-preflight.log",
+                    "command": "DRY_RUN=1 scripts/publish.sh",
+                    "outcome": "pass",
+                    "crates": {
+                        crate: {"outcome": "pass"} for crate in CRATES
                     },
                 },
                 "failpoint_matrix": failpoints,
@@ -264,11 +342,13 @@ class ReleaseFixture:
                     "candidate_sha": sha,
                     "version": version,
                     "accepted_at": fresh,
-                    "accepted_by": "Security Reviewer",
+                    "accepted_by": "Synthetic Security Reviewer",
                     "reference": (
-                        "https://github.com/eddacraft/kindling/issues/501"
-                        "#security-acceptance"
+                        "https://example.invalid/protected-ledger/"
+                        "security-acceptance"
                     ),
+                    "decision": "accepted",
+                    "dispositions": self.security_dispositions(),
                 },
                 "josh_authorization": {
                     "candidate_sha": sha,
@@ -277,8 +357,8 @@ class ReleaseFixture:
                     "authorized_by": "Josh",
                     "decision": "authorized",
                     "reference": (
-                        "https://github.com/eddacraft/kindling/issues/501"
-                        "#josh-authorization"
+                        "https://example.invalid/protected-ledger/"
+                        "josh-authorization"
                     ),
                 },
             },
@@ -359,13 +439,20 @@ class ReleasePreflightTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "error")
         self.assertIn("evidence file not found", payload["error"])
-        self.assertIn("release-runbook.md#evidence-preflight", payload["error"])
+        self.assertIn(
+            "release-runbook.md#evidence-preflight-read-only", payload["error"]
+        )
 
     def test_valid_evidence_qualifies_without_claiming_publication(self):
         result = self.fixture.run_preflight()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "qualified")
+        self.assertEqual(
+            payload["evidence_status"], "structurally-valid-unverified"
+        )
+        self.assertEqual(payload["verification"], "unverified")
+        self.assertIn("not independently observed truth", payload["interpretation"])
         self.assertEqual(
             payload["stages"],
             {
@@ -380,6 +467,8 @@ class ReleasePreflightTests(unittest.TestCase):
     def test_human_output_reports_qualified(self):
         result = self.fixture.run_preflight(json_output=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("EVIDENCE STRUCTURALLY VALID / UNVERIFIED", result.stdout)
+        self.assertIn("not independently observed truth", result.stdout)
         self.assertIn("QUALIFIED", result.stdout)
         self.assertIn("remain manual", result.stdout)
 
@@ -610,7 +699,7 @@ class ReleasePreflightTests(unittest.TestCase):
     def test_security_acceptance_rejects_placeholder(self):
         self.fixture.evidence["records"]["security_acceptance"]["accepted_by"] = "CI"
         result = self.fixture.run_preflight()
-        self.fixture.assert_fails(result, "must name the human")
+        self.fixture.assert_fails(result, "not a placeholder")
 
     def test_josh_hold_blocks_release(self):
         self.fixture.evidence["records"]["josh_authorization"].update(
@@ -643,6 +732,395 @@ class ReleasePreflightTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "error")
         self.assertIn("not readable JSON", payload["error"])
+
+
+    def test_duplicate_json_keys_are_rejected_for_candidate_and_evidence(self):
+        self.fixture.candidate_path.write_text(
+            '{"schema_version": 1, "schema_version": 1, '
+            f'"candidate_sha": "{self.fixture.sha}", "version": "0.5.0"}}',
+            encoding="utf-8",
+        )
+        result = self.fixture.run_preflight(candidate=False, evidence=False)
+        self.assertEqual(result.returncode, 1)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "error")
+        self.assertIn("duplicate JSON key 'schema_version'", payload["error"])
+
+        for label, mutate in (
+            (
+                "top-level",
+                lambda text: text.replace(
+                    '"schema_version": 1,',
+                    '"schema_version": 1, "schema_version": 1,',
+                    1,
+                ),
+            ),
+            (
+                "nested",
+                lambda text: text.replace(
+                    '"outcome": "pass",',
+                    '"outcome": "pass", "outcome": "pass",',
+                    1,
+                ),
+            ),
+        ):
+            with self.subTest(location=label):
+                self.fixture.evidence_path.write_text(
+                    mutate(json.dumps(self.fixture.evidence)), encoding="utf-8"
+                )
+                result = self.fixture.run_preflight(
+                    candidate=True, evidence=False
+                )
+                self.assertEqual(result.returncode, 1)
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["status"], "error")
+                self.assertIn("duplicate JSON key", payload["error"])
+
+    def test_duplicate_json_keys_are_rejected_in_manifests(self):
+        (self.fixture.root / "package.json").write_text(
+            '{"version": "0.5.0", "version": "0.5.0"}\n', encoding="utf-8"
+        )
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(result, "duplicate JSON key 'version'")
+
+        (self.fixture.root / "package.json").write_text(
+            json.dumps({"version": "0.5.0"}) + "\n", encoding="utf-8"
+        )
+        (self.fixture.root / ".claude-plugin/marketplace.json").write_text(
+            '{"metadata": {"version": "0.1.4", "version": "0.1.4"}, '
+            '"plugins": [{"name": "kindling", "version": "0.1.4"}]}',
+            encoding="utf-8",
+        )
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(result, "duplicate JSON key 'version'")
+
+    def test_schema_version_must_be_integer_exactly_one(self):
+        for value in (True, 1.0, "1", 2):
+            with self.subTest(document="candidate", value=value):
+                candidate = copy.deepcopy(self.fixture.candidate)
+                candidate["schema_version"] = value
+                self.fixture.candidate = candidate
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(
+                    result, "candidate: schema_version must be the integer 1"
+                )
+        for value in (False, 1.0, "1", 0):
+            with self.subTest(document="evidence", value=value):
+                evidence = copy.deepcopy(self.fixture.evidence)
+                evidence["schema_version"] = value
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(
+                    result, "evidence: schema_version must be the integer 1"
+                )
+
+    def test_security_acceptance_requires_accepted_decision(self):
+        for decision in ("hold", "reject", "rejected", "accepted "):
+            with self.subTest(decision=decision):
+                evidence = copy.deepcopy(self.fixture.evidence)
+                evidence["records"]["security_acceptance"]["decision"] = decision
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(
+                    result, "security_acceptance: decision must be 'accepted'"
+                )
+
+    def test_security_requires_disposition_for_every_advisory_and_topic(self):
+        for key in SECURITY_ADVISORIES + SECURITY_REVIEW_TOPICS:
+            with self.subTest(scope=key):
+                evidence = copy.deepcopy(self.fixture.evidence)
+                del evidence["records"]["security_acceptance"]["dispositions"][
+                    key
+                ]
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(
+                    result,
+                    f"security_acceptance: dispositions.{key} is missing",
+                    "explicit human disposition",
+                )
+
+    def test_security_disposition_must_be_qualifying_and_human(self):
+        for disposition in ("hold", "reject", "rejected"):
+            with self.subTest(disposition=disposition):
+                evidence = copy.deepcopy(self.fixture.evidence)
+                evidence["records"]["security_acceptance"]["dispositions"][
+                    SECURITY_ADVISORIES[0]
+                ]["disposition"] = disposition
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(result, "hold/reject blocks")
+
+        evidence = copy.deepcopy(self.fixture.evidence)
+        del evidence["records"]["security_acceptance"]["dispositions"][
+            SECURITY_ADVISORIES[0]
+        ]["disposition"]
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(result, "hold, reject or missing blocks")
+
+        for key in ("decided_by", "rationale", "reference"):
+            with self.subTest(field=key):
+                evidence = copy.deepcopy(self.fixture.evidence)
+                evidence["records"]["security_acceptance"]["dispositions"][
+                    SECURITY_REVIEW_TOPICS[0]
+                ][key] = "TBD"
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(result, "not a placeholder")
+
+    def test_security_dispositions_inherit_candidate_binding(self):
+        # Dispositions intentionally carry no second SHA/version. The enclosing
+        # acceptance is bound once, so mutating the enclosing binding fails.
+        evidence = copy.deepcopy(self.fixture.evidence)
+        for key, disposition in evidence["records"]["security_acceptance"][
+            "dispositions"
+        ].items():
+            self.assertNotIn("candidate_sha", disposition)
+            self.assertNotIn("version", disposition)
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.fixture.evidence["records"]["security_acceptance"][
+            "candidate_sha"
+        ] = "f" * 40
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "security_acceptance: candidate_sha must be"
+        )
+
+    def test_local_checks_are_required_and_must_pass(self):
+        base = copy.deepcopy(self.fixture.evidence)
+        evidence = copy.deepcopy(base)
+        del evidence["records"]["local_checks"]
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "local_checks: required evidence record is missing"
+        )
+
+        for check_name in LOCAL_CHECKS:
+            with self.subTest(check=check_name):
+                evidence = copy.deepcopy(base)
+                evidence["records"]["local_checks"]["checks"][check_name] = "fail"
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(
+                    result,
+                    f"local_checks: checks.{check_name} must be 'pass'",
+                )
+
+    def test_publish_preflight_blocks_missing_package_prerequisites(self):
+        base = copy.deepcopy(self.fixture.evidence)
+        evidence = copy.deepcopy(base)
+        del evidence["records"]["publish_preflight"]
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "publish_preflight: required evidence record is missing"
+        )
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["publish_preflight"]["crates"][
+            "kindling-store"
+        ] = {"outcome": "blocked", "reason": "missing-package"}
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result,
+            "dry-run is blocked/not passed (missing-package)",
+            "prerequisite resolution is manual",
+            "preflight never runs publish.sh",
+        )
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["publish_preflight"]["crates"][
+            "kindling-store"
+        ] = {"outcome": "fail"}
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(result, "dry-run failed; it is not passed")
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["publish_preflight"]["outcome"] = "blocked"
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "publish_preflight: outcome must be 'pass'"
+        )
+
+    def test_publish_preflight_command_is_never_executed(self):
+        marker = pathlib.Path(self.fixture._tmp.name) / "publish-executed"
+        evidence = copy.deepcopy(self.fixture.evidence)
+        evidence["records"]["publish_preflight"]["command"] = f"touch {marker}"
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result,
+            "publish_preflight: command must be 'DRY_RUN=1 scripts/publish.sh'",
+            "never executed",
+        )
+        self.assertFalse(marker.exists(), "publish preflight command was executed")
+
+    def test_package_list_alone_is_not_a_roundtrip(self):
+        evidence = copy.deepcopy(self.fixture.evidence)
+        del evidence["records"]["packaged_crates_roundtrip"]["roundtrip_ref"]
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "packaged_crates_roundtrip: roundtrip_ref"
+        )
+
+        evidence = copy.deepcopy(self.fixture.evidence)
+        evidence["records"]["packaged_crates_roundtrip"]["roundtrip_ref"] = (
+            evidence["records"]["packaged_crates_roundtrip"]["evidence_ref"]
+        )
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "package list alone is not a round-trip"
+        )
+
+    def test_apfs_controller_ref_is_main_or_human_approved_immutable(self):
+        base = copy.deepcopy(self.fixture.evidence)
+        evidence = copy.deepcopy(base)
+        evidence["records"]["apfs_report"]["workflow_ref"] = "refs/heads/feature"
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "apfs_report: workflow_ref must be 'refs/heads/main'"
+        )
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["apfs_report"]["workflow_ref"] = (
+            "eddacraft/kindling/.github/workflows/apfs-benchmark.yml"
+            "@refs/heads/main"
+        )
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["apfs_report"].update(
+            {
+                "workflow_ref": "refs/heads/feature",
+                "controller_evidence": {
+                    "ref": "refs/heads/feature",
+                    "approved_by": "Synthetic Maintainer",
+                    "reference": (
+                        "https://example.invalid/protected-ledger/controller"
+                    ),
+                },
+            }
+        )
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(result, "must be an immutable 40-hex commit")
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["apfs_report"].update(
+            {
+                "workflow_ref": "refs/tags/controller-1",
+                "controller_evidence": {
+                    "ref": "refs/tags/controller-1",
+                    "approved_by": "Synthetic Maintainer",
+                    "reference": (
+                        "https://example.invalid/protected-ledger/controller"
+                    ),
+                },
+            }
+        )
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        evidence = copy.deepcopy(base)
+        evidence["records"]["apfs_report"]["workflow_ref"] = (
+            "eddacraft/kindling/.github/workflows/apfs-benchmark.yml"
+            "@refs/heads/main"
+        )
+        evidence["records"]["apfs_report"]["candidate_ref"] = "refs/heads/main"
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        self.fixture.assert_fails(
+            result, "candidate_ref must be distinct from the controller"
+        )
+
+    def test_josh_reference_rejects_placeholders(self):
+        for value in ("TBD", "CI", "none"):
+            with self.subTest(value=value):
+                evidence = copy.deepcopy(self.fixture.evidence)
+                evidence["records"]["josh_authorization"]["reference"] = value
+                self.fixture.evidence = evidence
+                result = self.fixture.run_preflight()
+                self.fixture.assert_fails(
+                    result,
+                    "josh_authorization: reference must be",
+                    "not a placeholder",
+                )
+
+    def test_built_reflects_candidate_build_independently(self):
+        evidence = copy.deepcopy(self.fixture.evidence)
+        evidence["records"]["local_checks"]["checks"]["cargo_test"] = "fail"
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        payload = self.fixture.assert_fails(
+            result, "local_checks: checks.cargo_test must be 'pass'"
+        )
+        self.assertEqual(payload["stages"]["built"], "yes")
+        self.assertEqual(payload["stages"]["qualified"], "no")
+
+        candidate = copy.deepcopy(self.fixture.candidate)
+        candidate["version"] = "not-a-version"
+        evidence = copy.deepcopy(self.fixture.evidence)
+        evidence["version"] = "not-a-version"
+        self.fixture.candidate = candidate
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        payload = self.fixture.assert_fails(
+            result, "candidate: version must be X.Y.Z"
+        )
+        self.assertEqual(payload["stages"]["built"], "no")
+
+    def test_built_requires_valid_enclosing_identity(self):
+        evidence = copy.deepcopy(self.fixture.evidence)
+        evidence["candidate_sha"] = "f" * 40
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        payload = self.fixture.assert_fails(
+            result, "evidence: candidate_sha must equal the candidate SHA"
+        )
+        self.assertEqual(payload["stages"]["built"], "no")
+
+        evidence = copy.deepcopy(self.fixture.evidence)
+        evidence["version"] = "9.9.9"
+        self.fixture.evidence = evidence
+        result = self.fixture.run_preflight()
+        payload = self.fixture.assert_fails(
+            result, "evidence: version must equal the candidate version"
+        )
+        self.assertEqual(payload["stages"]["built"], "no")
+
+    def test_git_reads_disable_optional_locks(self):
+        release = load_release_module()
+        completed = subprocess.CompletedProcess([], 0, "", "")
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "GIT_DIR": "/must/not/be/used",
+                "GIT_WORK_TREE": "/must/not/be/used",
+                "GIT_OPTIONAL_LOCKS": "1",
+            },
+        ):
+            with unittest.mock.patch.object(
+                release.subprocess, "run", return_value=completed
+            ) as run:
+                release.run_git(self.fixture.root, "status", "--porcelain")
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
+        self.assertNotIn("GIT_DIR", env)
+        self.assertNotIn("GIT_WORK_TREE", env)
 
 
 if __name__ == "__main__":
