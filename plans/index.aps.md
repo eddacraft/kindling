@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-07  |
+| Updated | 2026-12-11  |
 
 ## Current state
 
@@ -26,7 +26,7 @@ recorded. Planning discoveries live in [issues.md](./issues.md).
 | Module                                                                                        | Focus                                            | Status      | Items |
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------- | ----- |
 | [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and lifecycle closeout  | In Progress | 4     |
-| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Adapter fixtures and `generic-event@1`           | In Progress | 7     |
+| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Adapter fixtures and `generic-event@1`           | In Progress | 8     |
 | [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Restore or retire intent events (GH-215)         | Blocked     | 6     |
 | [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth and docs           | In Progress | 12    |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Public roadmap and contributor projection        | In Progress | 5     |
@@ -38,19 +38,20 @@ status and acceptance detail.
 
 ## What's next
 
-- **KINTEG-015e is Ready.** KINTEG-015d and KINTEG-016 have merged, so `main`
-  advertises `generic-event@1`, labels every response with its daemon instance,
-  and carries the unreleased 0.5.0 contract. 015e adds the `keyed-durable` bench
-  group, runs the release gates and cuts 0.5.0. Any 0.4.x patch still comes from
-  `release/0.4`. 0.4.x never supports `generic-event@1`.
+- **KINTEG-015e is Ready; release prep is in PR #496.** The `keyed-durable`
+  bench group (#474), docs sweep (#475) and report-only APFS evidence (#503)
+  are on `main`. PR #496 carries the 0.5.0 version bump and ext4 gate evidence.
+  Merge, the release-commit failpoint matrix, notes promotion, crates.io
+  publication, the `v0.5.0` tag, GitHub Release and post-publish install remain.
+  `main` advertises `generic-event@1`, labels every response with its
+  daemon instance, and carries the unreleased 0.5.0 contract. Any 0.4.x patch
+  still comes from `release/0.4`. 0.4.x never supports `generic-event@1`.
 - **Native and release acceptance:** PORT-010/014/015 and C0/C2/C12 still need
   native install, plugin and editor receipts, the demo embed and external-docs
   evidence. Release assets alone do not prove those journeys.
-- **Adapter fixtures:** KINTEG-007 still needs OpenCode/PocketFlow fixture
-  families and consumer round-trips.
-- **Merged but unreleased:** PERF-001..004 wait for the next release.
-  KINTENT-001..006 remain blocked on GH-215; PORT-020 keeps the deferred 1.0.0
-  decision and anvil bridge follow-up.
+- **Merged but unreleased:** KINTEG-007, KINTEG-015a..d, KINTEG-016 and
+  PERF-001..004 wait for 0.5.0. KINTENT-001..006 remain blocked on GH-215;
+  PORT-020 keeps the deferred 1.0.0 decision and anvil bridge follow-up.
 - **Not authorised by prerequisites:** PUBDIR-003..007 and conversion C5..C11/
   C13/C14 remain Draft. KCRYP-001..008 remain Draft behind external versioned
   capability and public-safe distribution gates.
