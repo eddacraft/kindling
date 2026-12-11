@@ -297,10 +297,14 @@ fn strip_url_sensitive_parts(url: &str) -> String {
 fn url_in_text_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Keep bracketed IPv6 hosts intact while preserving closing brackets
-        // as boundaries elsewhere, including in redaction markers.
-        Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://(?:\[[0-9A-Fa-f:.]+\]|[^\s'"<>)\]])+"#)
-            .expect("url regex compiles")
+        // Match IP literals as a unit. Leave other closing brackets as
+        // boundaries, including those in redaction markers.
+        Regex::new(concat!(
+            r#"[a-zA-Z][a-zA-Z0-9+.-]*://(?:"#,
+            r#"\[(?:[0-9A-Fa-f:.]+(?:%25(?:[a-zA-Z0-9._~-]|%[0-9A-Fa-f]{2})+)?|"#,
+            r#"[vV][0-9A-Fa-f]+\.[a-zA-Z0-9._~!$&'()*+,;=:-]+)\]|[^\s'"<>)\]])+"#,
+        ))
+        .expect("url regex compiles")
     })
 }
 
@@ -337,9 +341,11 @@ fn command_assignment_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         let bare = r#"[^\s'"\\;|&)]"#;
+        let url = url_in_text_regex().as_str();
+        // Shield a quoted URL without consuming shell separators after an
+        // unquoted URL, where another assignment can follow.
         Regex::new(&format!(
-            r"(?:{})|(?:^|(?P<pre>[\s;|&(]))(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?:{DOUBLE_QUOTED_FRAGMENT}|{SINGLE_QUOTED_SHELL_FRAGMENT}|{ESCAPED_FRAGMENT}|{bare})+",
-            url_in_text_regex().as_str()
+            r#""(?:{url})"|'(?:{url})'|(?:^|(?P<pre>[\s;|&(]))(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?:{DOUBLE_QUOTED_FRAGMENT}|{SINGLE_QUOTED_SHELL_FRAGMENT}|{ESCAPED_FRAGMENT}|{bare})+"#
         ))
         .expect("command assignment regex compiles")
     })
@@ -627,8 +633,18 @@ mod tests {
             sanitize_urls_in_text(text),
             "see http://[2001:db8::1]/path now"
         );
+        for host in ["[fe80::1%25zone]", "[v1.local]"] {
+            assert_eq!(
+                sanitize_urls_in_text(&format!("http://{host}/path?query=example")),
+                format!("http://{host}/path")
+            );
+        }
         let clean = "see [http://[::1]/path] now";
         assert_eq!(sanitize_urls_in_text(clean), clean);
+        assert_eq!(
+            sanitize_command_assignments("http://[::1]/path;SETTING=value run"),
+            "http://[::1]/path;SETTING=[REDACTED] run"
+        );
     }
 
     #[test]

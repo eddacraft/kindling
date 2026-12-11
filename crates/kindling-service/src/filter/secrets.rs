@@ -374,10 +374,14 @@ fn strip_url_sensitive_parts(url: &str) -> String {
 fn url_in_text_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // Keep bracketed IPv6 hosts intact while preserving closing brackets
-        // as boundaries elsewhere, including in redaction markers.
-        Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://(?:\[[0-9A-Fa-f:.]+\]|[^\s'"<>)\]])+"#)
-            .expect("url regex compiles")
+        // Match IP literals as a unit. Leave other closing brackets as
+        // boundaries, including those in redaction markers.
+        Regex::new(concat!(
+            r#"[a-zA-Z][a-zA-Z0-9+.-]*://(?:"#,
+            r#"\[(?:[0-9A-Fa-f:.]+(?:%25(?:[a-zA-Z0-9._~-]|%[0-9A-Fa-f]{2})+)?|"#,
+            r#"[vV][0-9A-Fa-f]+\.[a-zA-Z0-9._~!$&'()*+,;=:-]+)\]|[^\s'"<>)\]])+"#,
+        ))
+        .expect("url regex compiles")
     })
 }
 
@@ -412,7 +416,7 @@ fn command_assignment_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?:^|(?P<pre>[\s;|&(]))(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?:"(?:\\.|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s'"\\;|&)])+"#,
+            r#"(?:^|(?P<pre>[\s;|&(]))(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^\s'"\\;|&)])+"#,
         )
         .expect("command assignment regex compiles")
     })
@@ -567,16 +571,26 @@ mod tests {
             sanitize_urls_in_text(text),
             "see http://[2001:db8::1]/path now"
         );
+        for host in ["[fe80::1%25zone]", "[v1.local]"] {
+            assert_eq!(
+                sanitize_urls_in_text(&format!("http://{host}/path?query=example")),
+                format!("http://{host}/path")
+            );
+        }
         let clean = "see [http://[::1]/path] now";
         assert_eq!(sanitize_urls_in_text(clean), clean);
     }
 
     #[test]
     fn shell_assignment_masking_keeps_command_boundaries() {
-        let input = r"SETTING=one\|two; echo done";
-        assert_eq!(
-            sanitize_command_assignments(input),
-            "SETTING=[REDACTED]; echo done"
-        );
+        for input in [
+            r"SETTING=one\|two; echo done",
+            "SETTING=\"one\\\ntwo\"; echo done",
+        ] {
+            assert_eq!(
+                sanitize_command_assignments(input),
+                "SETTING=[REDACTED]; echo done"
+            );
+        }
     }
 }

@@ -1225,7 +1225,7 @@ fn wrap_returns_when_a_background_descendant_holds_its_pipes() {
     let env = CliEnv::new();
     let (status, elapsed, v) = wrap_json_with_limit(
         &env,
-        "echo before; sleep 20 & exit 5",
+        "echo before; printf 'unfinished'; sleep 20 & exit 5",
         std::time::Duration::from_secs(10),
     );
     assert_eq!(status.code(), Some(5));
@@ -1234,7 +1234,7 @@ fn wrap_returns_when_a_background_descendant_holds_its_pipes() {
         "wrap waited {elapsed:?} for the descendant"
     );
     assert_eq!(v["provenance"]["exitCode"], json!(5));
-    assert_eq!(v["provenance"]["stdout"], json!("before\n"));
+    assert_eq!(v["provenance"]["stdout"], json!("before ..."));
 }
 
 /// Output a descendant writes shortly after the direct child exits, within
