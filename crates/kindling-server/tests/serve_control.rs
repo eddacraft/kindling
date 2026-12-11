@@ -189,6 +189,95 @@ async fn shutdown_waits_for_keyed_work_whose_client_went_away() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_admitted_ordinary_database_work() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let socket = config.socket_path.clone();
+    let pid_path = config.pid_path.clone();
+    let (control, handle) = serve_control();
+    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
+    assert!(handle.ready().await);
+
+    // Initialize the project DB, then hold an external SQLite write transaction.
+    let mut client = Client::connect(&socket).await;
+    assert_eq!(
+        client
+            .send(
+                "POST",
+                "/v1/retrieve",
+                Some(PROJECT),
+                Some(json!({ "query": "seed", "scopeIds": {} })),
+            )
+            .await
+            .status,
+        hyper::StatusCode::OK
+    );
+    let external = kindling_service::KindlingService::open(&db_path(home.path())).unwrap();
+    external
+        .store()
+        .connection()
+        .execute_batch("BEGIN IMMEDIATE")
+        .unwrap();
+
+    // Send a complete ordinary observation write so request decoding finishes
+    // and database work is admitted onto the writer before shutdown is asked.
+    let socket_for_write = socket.clone();
+    let write_req = tokio::spawn(async move {
+        let mut client = Client::connect(&socket_for_write).await;
+        client
+            .send(
+                "POST",
+                "/v1/observations",
+                Some(PROJECT),
+                Some(json!({
+                    "kind": "message",
+                    "content": "admitted before shutdown",
+                    "scopeIds": {}
+                })),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    handle.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !serve.is_finished(),
+        "serve returned while admitted ordinary database work was still running"
+    );
+    assert!(
+        socket.exists() && pid_path.exists(),
+        "the socket and PID lock must stay held until admitted database work finishes"
+    );
+
+    external
+        .store()
+        .connection()
+        .execute_batch("ROLLBACK")
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), write_req)
+        .await
+        .expect("admitted write must complete once lock is released")
+        .unwrap();
+    assert_eq!(resp.status, hyper::StatusCode::CREATED);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("serve must finish once admitted work completes")
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    let row: i64 = external
+        .store()
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM observations WHERE content = 'admitted before shutdown'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(row, 1, "admitted write committed before serve returned");
+}
+
 /// A connection that is still sending its request headers when the
 /// [`kindling_server::CONNECTION_DRAIN`] bound expires outlives serve: hyper
 /// keeps the connection task, with its router, after serve stops waiting.
@@ -248,6 +337,89 @@ async fn a_request_finished_after_serve_returns_is_refused() {
     assert!(
         !db_path(home.path()).exists(),
         "a straggler request must not open the project database"
+    );
+}
+
+/// An HTTP request whose headers were already parsed has entered the router's
+/// activity middleware, but if its body never finishes arriving, shutdown must
+/// stop waiting once the drain bound elapses rather than hang indefinitely on
+/// the request's activity guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_does_not_wait_indefinitely_for_an_admitted_stalled_request_body() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let socket = config.socket_path.clone();
+    let pid_path = config.pid_path.clone();
+    let (control, handle) = serve_control();
+    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
+    assert!(handle.ready().await);
+
+    // Complete headers (`\r\n\r\n`) plus one body byte: hyper dispatches the
+    // request into the router, so `RequestGuard::admit` has entered while the
+    // body extractor is still waiting for the remaining bytes.
+    let mut raw = UnixStream::connect(&socket).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Start sending request headers before shutdown so hyper keeps the
+    // connection open in graceful shutdown instead of closing an idle socket.
+    raw.write_all(b"POST /v1/observations HTTP/1.1\r\nHost: kindling\r\n")
+        .unwrap();
+    raw.flush().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Trigger shutdown, then finish headers + one body byte 2 s into the 5 s
+    // drain window: the request is admitted into the router with 3 s of drain
+    // remaining (less than REQUEST_DECODE_TIMEOUT), so `activity.close()` at
+    // CONNECTION_DRAIN expiry is what must cut off the stalled decode with 503.
+    handle.shutdown();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    raw.write_all(
+        format!(
+            "X-Kindling-Project: {PROJECT}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 1000000\r\n\
+             \r\n\
+             {{"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    raw.flush().unwrap();
+
+    let after_admit = std::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("shutdown must cut off stalled decoding once CONNECTION_DRAIN elapses")
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        after_admit.elapsed() < Duration::from_millis(4500),
+        "drain expiry must cut off decoding before a fresh 5 s decode timeout"
+    );
+    let _new_owner = acquire_pid_lock(&pid_path).expect("the lock is free once serve returns");
+
+    let mut response = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+        match raw.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+        }
+    }
+    let status_line = String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        status_line.starts_with("HTTP/1.1 503"),
+        "stalled decode cut off by drain expiry must receive 503, got {status_line:?}"
+    );
+    assert!(
+        !db_path(home.path()).exists(),
+        "an undecoded request must not open the project database"
     );
 }
 
