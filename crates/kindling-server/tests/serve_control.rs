@@ -359,7 +359,11 @@ async fn the_instance_id_is_not_the_tcp_secret() {
         transport: kindling_server::Transport::Tcp,
         ..config(home.path())
     };
-    let token_path = config.port_path.with_extension("token");
+    // `k.port` is a custom rendezvous, so the daemon's `token_path_for`
+    // appends `.token` to the full filename (not the legacy `kindling.token`).
+    let mut token_name = config.port_path.file_name().unwrap().to_os_string();
+    token_name.push(".token");
+    let token_path = config.port_path.with_file_name(token_name);
     let (control, handle) = serve_control();
     let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
     assert!(tokio::time::timeout(Duration::from_secs(5), handle.ready())

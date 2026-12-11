@@ -176,12 +176,22 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Token-file path for a given port-file rendezvous. Replacing the extension
-/// keeps distinct custom rendezvous files from sharing a credential; the
-/// default `kindling.port` still maps to `kindling.token`. Both the daemon and
-/// the client derive it from the shared rendezvous so they agree.
+/// Token-file path for a given port-file rendezvous.
+///
+/// The conventional default `kindling.port` keeps its stable legacy token
+/// filename (`kindling.token`) so existing daemons and clients keep agreeing
+/// across an upgrade. Any other rendezvous appends `.token` to the full
+/// filename: distinct custom files (`tenant-a.port`, `tenant-a.rendezvous`)
+/// can never share a credential, and a file already named `*.token` cannot map
+/// onto itself. Both the daemon and the client derive it from the shared
+/// rendezvous so they agree.
 fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
-    port_path.with_extension("token")
+    if port_path.file_name().and_then(|n| n.to_str()) == Some("kindling.port") {
+        return port_path.with_file_name("kindling.token");
+    }
+    let mut name = port_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".token");
+    port_path.with_file_name(name)
 }
 
 /// Build the v1 API router over the given [`AppState`].
@@ -592,17 +602,37 @@ mod token_path_tests {
 
     #[test]
     fn token_path_tracks_the_port_rendezvous() {
+        // The conventional default keeps its legacy token filename.
         assert_eq!(
             token_path_for(Path::new("/home/u/.kindling/kindling.port")),
             Path::new("/home/u/.kindling/kindling.token")
         );
+        // Custom rendezvous append `.token`, so distinct files never collide.
+        assert_eq!(
+            token_path_for(Path::new("/run/kindling/tenant-a.port")),
+            Path::new("/run/kindling/tenant-a.port.token")
+        );
         assert_eq!(
             token_path_for(Path::new("/run/kindling/tenant-a.rendezvous")),
-            Path::new("/run/kindling/tenant-a.token")
+            Path::new("/run/kindling/tenant-a.rendezvous.token")
+        );
+        assert_ne!(
+            token_path_for(Path::new("/run/kindling/tenant-a.port")),
+            token_path_for(Path::new("/run/kindling/tenant-a.rendezvous"))
         );
         assert_ne!(
             token_path_for(Path::new("/run/kindling/tenant-a.port")),
             token_path_for(Path::new("/run/kindling/tenant-b.port"))
+        );
+    }
+
+    #[test]
+    fn token_path_never_maps_a_token_rendezvous_onto_itself() {
+        let path = Path::new("/run/kindling/tenant-a.token");
+        assert_ne!(token_path_for(path), path);
+        assert_eq!(
+            token_path_for(path),
+            Path::new("/run/kindling/tenant-a.token.token")
         );
     }
 }
