@@ -534,7 +534,7 @@ mod tests {
         }));
         let obs = map_capture(HookType::PostToolUse, &input).expect("tool call captured");
         assert_eq!(obs.scope_ids.session_id.as_deref(), Some("unknown"));
-        assert!(obs.content.contains("/x.rs"), "content: {}", obs.content);
+        assert!(obs.content.contains("/x.rs"));
     }
 
     /// `tool_input` and `tool_response` are arbitrary JSON: a non-object value
