@@ -265,8 +265,8 @@ pub struct ClientConfig {
     /// data endpoint. The daemon hashes it to route to a per-project DB.
     /// [`ClientConfig::defaults`] uses the raw current working directory;
     /// [`ClientConfig::for_cwd`] uses [`crate::resolve_project_root`], the
-    /// rule the hooks and CLI use. Values that are not valid
-    /// HTTP header fields return [`crate::ClientError::InvalidRequest`].
+    /// rule the hooks and CLI use. Empty strings or values containing NUL
+    /// return [`crate::ClientError::InvalidRequest`].
     pub project_root: String,
     /// Schema version the client requires the daemon to report from
     /// `/v1/health`. Defaults to [`EXPECTED_SCHEMA_VERSION`].

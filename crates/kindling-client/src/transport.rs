@@ -35,7 +35,6 @@ use std::time::{Duration, Instant};
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper::header::HeaderValue;
 use hyper::Request;
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
@@ -226,14 +225,19 @@ fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
     port_path.with_file_name(name)
 }
 
-/// Fail loud on request fields that can never become a valid HTTP/1 exchange.
+/// Wire header carrying hex-encoded UTF-8 project-root bytes when raw HTTP/1.1
+/// header framing would strip whitespace or reject control/non-ASCII bytes.
+const PROJECT_HEX_HEADER: &str = "x-kindling-project-hex";
+
+/// Fail loud on request fields that can never represent a valid project path.
 ///
-/// Today that is the project-root header: control characters such as a newline
-/// are illegal in HTTP header values. Catching them here distinguishes a
-/// permanent local validation error from a later transport failure.
+/// Empty strings and NUL bytes cannot name a directory on any supported
+/// platform; every other UTF-8 project root is sent either verbatim in
+/// `X-Kindling-Project` (when HTTP/1.1 framing is lossless) or hex-encoded in
+/// `X-Kindling-Project-Hex`.
 fn validate_outgoing(req: &OutgoingRequest<'_>) -> Result<(), ClientError> {
     if let Some(project) = req.project {
-        if HeaderValue::try_from(project).is_err() {
+        if project.is_empty() || project.contains('\0') {
             return Err(ClientError::InvalidRequest(format!(
                 "invalid {} header value",
                 crate::PROJECT_HEADER
@@ -241,6 +245,25 @@ fn validate_outgoing(req: &OutgoingRequest<'_>) -> Result<(), ClientError> {
         }
     }
     Ok(())
+}
+
+/// True when `project` survives HTTP/1.1 header framing byte for byte:
+/// non-empty visible ASCII (`0x20..=0x7E`) without leading or trailing spaces.
+fn is_lossless_header_value(project: &str) -> bool {
+    let bytes = project.as_bytes();
+    !bytes.is_empty()
+        && bytes.first() != Some(&b' ')
+        && bytes.last() != Some(&b' ')
+        && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Send one HTTP/1 request over an established byte stream and collect the
@@ -306,7 +329,11 @@ where
         .header("host", "kindling.local")
         .header("content-type", "application/json");
     if let Some(p) = project {
-        builder = builder.header(crate::PROJECT_HEADER, p);
+        if is_lossless_header_value(p) {
+            builder = builder.header(crate::PROJECT_HEADER, p);
+        } else {
+            builder = builder.header(PROJECT_HEX_HEADER, hex_encode(p.as_bytes()));
+        }
     }
     // TCP transport only: present the per-daemon bearer secret. Harmless on the
     // health route (the daemon ignores it there) and never sent over UDS.

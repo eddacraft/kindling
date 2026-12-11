@@ -57,7 +57,7 @@ fn parse_show_toplevel(output: std::process::Output) -> Option<String> {
         return None;
     }
     let root = String::from_utf8(output.stdout).ok()?;
-    let stripped = strip_trailing_git_newline(&root);
+    let stripped = strip_trailing_git_newline(&root, cfg!(windows));
     if stripped.is_empty() {
         None
     } else {
@@ -65,14 +65,19 @@ fn parse_show_toplevel(output: std::process::Output) -> Option<String> {
     }
 }
 
-/// Strip the single trailing newline Git appends to `--show-toplevel`
-/// (`\n`, `\r\n`, or `\r`). Unlike [`str::trim`], this leaves spaces, tabs,
-/// and any other path characters intact.
-fn strip_trailing_git_newline(s: &str) -> &str {
-    s.strip_suffix("\r\n")
-        .or_else(|| s.strip_suffix('\n'))
-        .or_else(|| s.strip_suffix('\r'))
-        .unwrap_or(s)
+/// Strip the single trailing line terminator Git appends to `--show-toplevel`.
+///
+/// On POSIX, Git always appends `\n`, and `\r` is a valid filename byte, so
+/// stripping `\r\n` or `\r` would collapse `/work/repo\r` onto `/work/repo`.
+/// On Windows, `\r` and `\n` cannot appear in filenames.
+fn strip_trailing_git_newline(s: &str, windows: bool) -> &str {
+    if windows {
+        s.strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix('\n'))
+            .unwrap_or(s)
+    } else {
+        s.strip_suffix('\n').unwrap_or(s)
+    }
 }
 
 /// The default CLI `repoId` for the process's current working directory: the
@@ -217,14 +222,27 @@ mod tests {
 
     #[test]
     fn strip_trailing_git_newline_preserves_path_whitespace() {
-        assert_eq!(strip_trailing_git_newline("/tmp/repo \n"), "/tmp/repo ");
-        assert_eq!(strip_trailing_git_newline(" /tmp/repo\r\n"), " /tmp/repo");
-        assert_eq!(strip_trailing_git_newline("/tmp/repo\r"), "/tmp/repo");
-        assert_eq!(strip_trailing_git_newline("/tmp/repo"), "/tmp/repo");
-        assert_eq!(strip_trailing_git_newline(""), "");
+        assert_eq!(
+            strip_trailing_git_newline("/tmp/repo \n", false),
+            "/tmp/repo "
+        );
+        assert_eq!(
+            strip_trailing_git_newline("/tmp/repo\r\n", false),
+            "/tmp/repo\r"
+        );
+        assert_eq!(
+            strip_trailing_git_newline("/tmp/repo\r", false),
+            "/tmp/repo\r"
+        );
+        assert_eq!(
+            strip_trailing_git_newline(" /tmp/repo\r\n", true),
+            " /tmp/repo"
+        );
+        assert_eq!(strip_trailing_git_newline("/tmp/repo", false), "/tmp/repo");
+        assert_eq!(strip_trailing_git_newline("", false), "");
         // `trim()` would collapse these; we must not.
         assert_ne!(
-            strip_trailing_git_newline("/tmp/repo \n"),
+            strip_trailing_git_newline("/tmp/repo \n", false),
             "/tmp/repo \n".trim()
         );
     }
@@ -243,7 +261,7 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(
-            strip_trailing_git_newline(&String::from_utf8(polluted.stdout).unwrap()),
+            strip_trailing_git_newline(&String::from_utf8(polluted.stdout).unwrap(), cfg!(windows)),
             canonical(&repo_b)
         );
 
@@ -269,7 +287,7 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(
-            strip_trailing_git_newline(&String::from_utf8(polluted.stdout).unwrap()),
+            strip_trailing_git_newline(&String::from_utf8(polluted.stdout).unwrap(), cfg!(windows)),
             canonical(&nested)
         );
 

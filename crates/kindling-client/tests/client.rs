@@ -1123,26 +1123,89 @@ async fn list_observations_rejects_malformed_cursor() {
     }
 }
 
-/// A project-root containing a newline cannot be sent as `X-Kindling-Project`.
-/// That is a permanent local request error, not an HTTP transport failure.
+/// A project-root that is empty or contains NUL cannot be a valid project path
+/// and must fail locally before connect or spooling.
 #[tokio::test]
 async fn invalid_project_header_is_invalid_request() {
     let daemon = TestDaemon::start().await;
-    let client = daemon.client("/tmp/kindling-client-test/project\nwith-newline");
-
-    let err = client
-        .append_observation(message_input("must not send"), None, None)
-        .await
-        .expect_err("invalid header must fail locally");
-    match err {
-        ClientError::InvalidRequest(msg) => {
-            assert!(
-                msg.contains("x-kindling-project"),
-                "expected header name in the error, got {msg:?}"
-            );
+    for bad in ["", "/tmp/kindling-client-test/project\0with-nul"] {
+        let client = daemon.client(bad);
+        let err = client
+            .append_observation(message_input("must not send"), None, None)
+            .await
+            .expect_err("invalid header must fail locally");
+        match err {
+            ClientError::InvalidRequest(msg) => {
+                assert!(
+                    msg.contains("x-kindling-project"),
+                    "expected header name in the error, got {msg:?}"
+                );
+            }
+            other => panic!("expected InvalidRequest for {bad:?}, got {other:?}"),
         }
-        other => panic!("expected InvalidRequest, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn distinct_project_roots_with_whitespace_unicode_or_control_bytes_isolate_databases() {
+    use std::collections::BTreeSet;
+
+    let daemon = TestDaemon::start().await;
+    let roots = [
+        "/tmp/kindling-client-test/proj",
+        "/tmp/kindling-client-test/proj ",
+        "/tmp/kindling-client-test/proj\t",
+        "/tmp/kindling-client-test/proj\u{00a0}",
+        "/tmp/kindling-client-test/proj\r",
+        "/tmp/kindling-client-test/proj\n",
+        "/tmp/kindling-client-test/ümlaut-日本語",
+    ];
+
+    let mut expected_ids = BTreeSet::new();
+    for (idx, root) in roots.iter().enumerate() {
+        let marker = format!("isolatedneedle slot{idx}");
+        let client = daemon.client(root);
+        client
+            .append_observation(message_input(&marker), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("append failed for {root:?}: {e:?}"));
+        assert!(
+            kindling_store::project_db_path(&daemon.kindling_home, root).exists(),
+            "daemon did not route {root:?} to its store project_db_path"
+        );
+        assert!(expected_ids.insert(kindling_store::project_id(root)));
+    }
+
+    for (idx, root) in roots.iter().enumerate() {
+        let client = daemon.client(root);
+        let result = client
+            .retrieve(kindling_types::RetrieveOptions {
+                query: "isolatedneedle".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("retrieve failed for {root:?}: {e:?}"));
+        assert_eq!(
+            result.candidates.len(),
+            1,
+            "project {root:?} collided with another project database: {:?}",
+            result.candidates
+        );
+        match &result.candidates[0].entity {
+            kindling_types::RetrievedEntity::Observation(obs) => {
+                assert_eq!(
+                    obs.content,
+                    format!("isolatedneedle slot{idx}"),
+                    "root {root:?}"
+                );
+            }
+            other => panic!("expected observation for {root:?}, got {other:?}"),
+        }
+    }
+
+    let health = daemon.client(roots[0]).health().await.unwrap();
+    let actual_ids: BTreeSet<String> = health.projects.into_iter().collect();
+    assert_eq!(actual_ids, expected_ids);
 }
 
 /// GH-347: `exclude_session_ids` travels in the `POST /v1/retrieve` body and

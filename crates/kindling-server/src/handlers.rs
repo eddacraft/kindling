@@ -37,24 +37,93 @@ use crate::state::AppState;
 /// Header carrying the project root string for per-project DB routing.
 pub const PROJECT_HEADER: &str = "x-kindling-project";
 
+/// Companion header carrying hex-encoded UTF-8 project-root bytes when raw
+/// HTTP/1.1 header framing would strip surrounding whitespace or reject
+/// control/non-ASCII bytes.
+pub(crate) const PROJECT_HEX_HEADER: &str = "x-kindling-project-hex";
+
 /// Header carrying the session id for `GET /v1/capsules/open`. Accepted as an
 /// alternative to the `?sessionId=` query param so a hook can resolve a
 /// session's open capsule without a request body (each hook is a fresh
 /// process).
 pub const SESSION_HEADER: &str = "x-kindling-session";
 
-/// Pull the project root from `X-Kindling-Project`, erroring 400 if missing.
+/// Pull the project root from `X-Kindling-Project-Hex` or `X-Kindling-Project`
+/// without trimming surrounding path bytes, erroring 400 if missing or invalid.
 pub(crate) fn project_root(headers: &HeaderMap) -> Result<String, ApiError> {
-    let value = headers
-        .get(PROJECT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match value {
-        Some(root) => Ok(root.to_string()),
-        None => Err(ApiError::BadRequest(format!(
+    let raw_count = headers.get_all(PROJECT_HEADER).iter().count();
+    let hex_count = headers.get_all(PROJECT_HEX_HEADER).iter().count();
+    if raw_count > 1 || hex_count > 1 {
+        return Err(ApiError::BadRequest(format!(
+            "duplicate {PROJECT_HEADER} header"
+        )));
+    }
+
+    let decoded_hex = match headers.get(PROJECT_HEX_HEADER) {
+        Some(value) => {
+            let text = value.to_str().map_err(|_| {
+                ApiError::BadRequest(format!("invalid {PROJECT_HEX_HEADER} header"))
+            })?;
+            let bytes = hex_decode(text).ok_or_else(|| {
+                ApiError::BadRequest(format!("invalid {PROJECT_HEX_HEADER} header"))
+            })?;
+            let root = String::from_utf8(bytes).map_err(|_| {
+                ApiError::BadRequest(format!("invalid {PROJECT_HEX_HEADER} header"))
+            })?;
+            if root.is_empty() || root.contains('\0') {
+                return Err(ApiError::BadRequest(format!(
+                    "missing or empty {PROJECT_HEADER} header"
+                )));
+            }
+            Some(root)
+        }
+        None => None,
+    };
+
+    let decoded_raw = match headers.get(PROJECT_HEADER) {
+        Some(value) => {
+            let root = std::str::from_utf8(value.as_bytes())
+                .map_err(|_| ApiError::BadRequest(format!("invalid {PROJECT_HEADER} header")))?;
+            if root.is_empty() || root.contains('\0') {
+                return Err(ApiError::BadRequest(format!(
+                    "missing or empty {PROJECT_HEADER} header"
+                )));
+            }
+            Some(root.to_string())
+        }
+        None => None,
+    };
+
+    match (decoded_hex, decoded_raw) {
+        (Some(hex_root), Some(raw_root)) if hex_root != raw_root => Err(ApiError::BadRequest(
+            format!("conflicting {PROJECT_HEADER} headers"),
+        )),
+        (Some(hex_root), _) => Ok(hex_root),
+        (None, Some(raw_root)) => Ok(raw_root),
+        (None, None) => Err(ApiError::BadRequest(format!(
             "missing or empty {PROJECT_HEADER} header"
         ))),
+    }
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -446,5 +515,52 @@ mod tests {
         .await
         .unwrap();
         assert!(open.is_none());
+    }
+
+    #[test]
+    fn project_root_preserves_exact_bytes_and_rejects_malformed_or_conflicting_headers() {
+        let mut hex_headers = HeaderMap::new();
+        // " /tmp/proj\r\n\t " in UTF-8 hex
+        let tricky = " /tmp/proj\r\n\t\u{00a0}ü ";
+        let encoded: String = tricky
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        hex_headers.insert(PROJECT_HEX_HEADER, HeaderValue::from_str(&encoded).unwrap());
+        assert_eq!(project_root(&hex_headers).unwrap(), tricky);
+
+        // Matching raw + hex headers succeed.
+        let mut matching = HeaderMap::new();
+        matching.insert(PROJECT_HEADER, HeaderValue::from_static("/tmp/plain"));
+        matching.insert(
+            PROJECT_HEX_HEADER,
+            HeaderValue::from_static("2f746d702f706c61696e"),
+        );
+        assert_eq!(project_root(&matching).unwrap(), "/tmp/plain");
+
+        // Conflicting raw + hex headers fail 400.
+        let mut conflicting = matching.clone();
+        conflicting.insert(PROJECT_HEADER, HeaderValue::from_static("/tmp/other"));
+        assert!(matches!(
+            project_root(&conflicting),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        // Duplicate headers fail 400.
+        let mut dup = HeaderMap::new();
+        dup.append(PROJECT_HEADER, HeaderValue::from_static("/tmp/a"));
+        dup.append(PROJECT_HEADER, HeaderValue::from_static("/tmp/a"));
+        assert!(matches!(project_root(&dup), Err(ApiError::BadRequest(_))));
+
+        // Malformed hex, non-UTF-8 hex, empty hex, and NUL hex fail 400.
+        for bad_hex in ["abc", "zz", "ff", "", "2f746d700061"] {
+            let mut bad = HeaderMap::new();
+            bad.insert(PROJECT_HEX_HEADER, HeaderValue::from_static(bad_hex));
+            assert!(
+                matches!(project_root(&bad), Err(ApiError::BadRequest(_))),
+                "bad hex {bad_hex:?} must be rejected"
+            );
+        }
     }
 }

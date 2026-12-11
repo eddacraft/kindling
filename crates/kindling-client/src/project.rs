@@ -91,12 +91,25 @@ fn git_toplevel(cwd: &Path) -> Option<String> {
         return None;
     }
     let stdout = String::from_utf8(output.stdout).ok()?;
-    let root = stdout
-        .strip_suffix("\r\n")
-        .or_else(|| stdout.strip_suffix('\n'))
-        .or_else(|| stdout.strip_suffix('\r'))
-        .unwrap_or(&stdout);
+    let root = strip_trailing_git_newline(&stdout, cfg!(windows));
     (!root.is_empty()).then(|| root.to_string())
+}
+
+/// Strip the single line terminator Git appends to `--show-toplevel`.
+///
+/// On POSIX, Git always appends `\n`, and `\r` is a valid filename byte, so
+/// stripping `\r\n` or `\r` would collapse `/work/repo\r` onto `/work/repo`.
+/// On Windows, `\r` and `\n` are illegal in filenames and CRT line endings may
+/// use `\r\n`.
+fn strip_trailing_git_newline(stdout: &str, windows: bool) -> &str {
+    if windows {
+        stdout
+            .strip_suffix("\r\n")
+            .or_else(|| stdout.strip_suffix('\n'))
+            .unwrap_or(stdout)
+    } else {
+        stdout.strip_suffix('\n').unwrap_or(stdout)
+    }
 }
 
 /// The canonical path of `lexical` in its plain form, or `None` when it cannot
@@ -309,6 +322,63 @@ mod tests {
 
         let root = resolve_project_root_with(&repo, Some(elsewhere.into_os_string()));
         assert_eq!(root, raw_toplevel(&repo));
+    }
+
+    #[test]
+    fn strip_trailing_git_newline_preserves_posix_cr_and_strips_windows_crlf() {
+        assert_eq!(
+            strip_trailing_git_newline("/tmp/repo\r\n", false),
+            "/tmp/repo\r"
+        );
+        assert_eq!(
+            strip_trailing_git_newline("/tmp/repo\n\n", false),
+            "/tmp/repo\n"
+        );
+        assert_eq!(
+            strip_trailing_git_newline("/tmp/repo \n", false),
+            "/tmp/repo "
+        );
+        assert_eq!(
+            strip_trailing_git_newline("C:/work/repo\r\n", true),
+            "C:/work/repo"
+        );
+        assert_eq!(
+            strip_trailing_git_newline("C:/work/repo\n", true),
+            "C:/work/repo"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_repositories_with_trailing_cr_or_whitespace_keep_distinct_roots() {
+        use std::collections::BTreeSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let names = ["repo", "repo\r", "repo ", "repo\t", "repo\n"];
+        let mut resolved_roots = BTreeSet::new();
+        for name in names {
+            let repo = base.join(name);
+            let sub = repo.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            git(&repo, &["init", "-q"]);
+
+            let expected = lossy(&repo);
+            assert_eq!(
+                resolve_project_root_with(&repo, None),
+                expected,
+                "repo {name:?}"
+            );
+            assert_eq!(
+                resolve_project_root_with(&sub, None),
+                expected,
+                "subdir of {name:?}"
+            );
+            assert!(
+                resolved_roots.insert(expected),
+                "distinct git repository {name:?} collapsed onto an existing root"
+            );
+        }
     }
 
     // ---- canonical fallback (vectors d, e, f, g) ------------------------------

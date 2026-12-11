@@ -332,3 +332,56 @@ describe('@eddacraft/kindling package — no native modules', () => {
     expect(Object.keys(pkg.dependencies ?? {})).toHaveLength(0);
   });
 });
+
+describe('projectRoot wire identity', () => {
+  it('sends lossless ASCII roots raw and hex-encodes roots with padding, control bytes or UTF-8', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'kindling-wire-root-'));
+    tempHomes.push(home);
+    const socketPath = join(home, 'kindling.sock');
+    let connections = 0;
+    const seen: { raw?: string; hex?: string }[] = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        seen.push({
+          raw: req.headers['x-kindling-project'] as string | undefined,
+          hex: req.headers['x-kindling-project-hex'] as string | undefined,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ additionalContext: null }));
+      });
+    });
+    server.on('connection', () => {
+      connections += 1;
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const roots = [
+        '/tmp/plain/my repo',
+        '/tmp/trailing ',
+        ' /tmp/leading',
+        '/tmp/tab\t',
+        '/tmp/cr\r',
+        '/tmp/lf\n',
+        '/tmp/ümlaut-日本語',
+      ];
+      for (const projectRoot of roots) {
+        const client = new Kindling({ socketPath, projectRoot, autoSpawn: false });
+        await client.sessionStartContext();
+      }
+      expect(seen[0]).toEqual({ raw: '/tmp/plain/my repo', hex: undefined });
+      for (let i = 1; i < roots.length; i += 1) {
+        expect(seen[i]?.raw).toBeUndefined();
+        expect(Buffer.from(seen[i]?.hex ?? '', 'hex').toString('utf8')).toBe(roots[i]);
+      }
+
+      for (const invalid of ['', '/tmp/with\0nul']) {
+        const bad = new Kindling({ socketPath, projectRoot: invalid, autoSpawn: false });
+        await expect(bad.sessionStartContext()).rejects.toThrow(/x-kindling-project/);
+      }
+      expect(connections).toBe(roots.length);
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+});

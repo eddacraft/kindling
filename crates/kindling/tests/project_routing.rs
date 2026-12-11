@@ -47,17 +47,23 @@ impl Workspace {
         self.home.join(".kindling")
     }
 
-    /// What the hooks hash for this repository: Git's raw toplevel output.
+    /// What the hooks hash for this repository: Git's raw toplevel output minus
+    /// its single line terminator.
     fn git_root(&self) -> String {
         let out = git(&self.nested)
             .args(["rev-parse", "--show-toplevel"])
             .output()
             .expect("git");
         assert!(out.status.success());
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .trim_end()
-            .to_string()
+        let s = String::from_utf8(out.stdout).unwrap();
+        if cfg!(windows) {
+            s.strip_suffix("\r\n")
+                .or_else(|| s.strip_suffix('\n'))
+                .unwrap_or(&s)
+                .to_string()
+        } else {
+            s.strip_suffix('\n').unwrap_or(&s).to_string()
+        }
     }
 
     fn db_for_root(&self, root: &str) -> PathBuf {
@@ -332,6 +338,91 @@ async fn via_daemon_subdir_routes_to_the_hook_project_db() {
         !nested_db.exists(),
         "daemon wrote a subdir DB: {nested_db:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn via_daemon_and_embedded_isolate_repos_differing_by_trailing_space_or_cr() {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let ws = Workspace::new();
+    let kindling_home = ws.kindling_home();
+    std::fs::create_dir_all(&kindling_home).unwrap();
+    let socket = kindling_home.join("kindling.sock");
+    let config = kindling_server::ServerConfig {
+        socket_path: socket.clone(),
+        kindling_home: kindling_home.clone(),
+        pid_path: kindling_home.join("kindling.pid"),
+        port_path: kindling_home.join("kindling.port"),
+        idle_timeout: Duration::from_secs(3600),
+        transport: kindling_server::Transport::default(),
+    };
+    let (control, handle) = kindling_server::serve_control();
+    let daemon_task = tokio::spawn(kindling_server::serve_with_options(
+        config,
+        kindling_server::ServeOptions::default(),
+        control,
+    ));
+    assert!(handle.ready().await);
+
+    let base = ws.repo.parent().unwrap().to_path_buf();
+    let variants = [
+        ("sibling", "distinct alpha"),
+        ("sibling ", "distinct beta"),
+        ("sibling\r", "distinct gamma"),
+    ];
+    let mut subdirs = Vec::new();
+    let mut db_paths = BTreeSet::new();
+    for (dir_name, _) in variants {
+        let root_dir = base.join(dir_name);
+        let sub_dir = root_dir.join("nested");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let init = git(&root_dir).args(["init", "-q"]).output().expect("git");
+        assert!(init.status.success());
+        let expected_db = ws.db_for_root(&root_dir.to_string_lossy());
+        assert!(db_paths.insert(expected_db.clone()));
+        subdirs.push((root_dir, sub_dir, expected_db));
+    }
+
+    let ws = std::sync::Arc::new(ws);
+    let subdirs_for_writes = subdirs.clone();
+    tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        move || {
+            for ((_, sub_dir, _), (_, token)) in subdirs_for_writes.iter().zip(variants.iter()) {
+                let out = ws.run(sub_dir, &["--via-daemon", "log", token, "--json"], &[]);
+                assert_success(&out);
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown();
+    daemon_task.await.unwrap().unwrap();
+
+    for ((root_dir, sub_dir, expected_db), (_, own_token)) in subdirs.iter().zip(variants.iter()) {
+        assert!(
+            expected_db.exists(),
+            "daemon did not create isolated DB for {root_dir:?}: {expected_db:?}"
+        );
+        let out = ws.run(sub_dir, &["search", "distinct", "--json"], &[]);
+        assert_success(&out);
+        let text = stdout(&out);
+        assert!(
+            text.contains(own_token),
+            "embedded search in {root_dir:?} missed its own daemon write {own_token}: {text}"
+        );
+        for (_, other_token) in variants {
+            if other_token != *own_token {
+                assert!(
+                    !text.contains(other_token),
+                    "project {root_dir:?} leaked {other_token} from a sibling repo: {text}"
+                );
+            }
+        }
+    }
 }
 
 // ---- Project-scoped recall (#343) -------------------------------------------

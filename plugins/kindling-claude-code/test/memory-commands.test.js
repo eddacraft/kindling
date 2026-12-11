@@ -178,11 +178,13 @@ function initRepo(parent, name) {
 }
 
 function isolatedToplevel(cwd) {
-  return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+  const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
     cwd,
     encoding: 'utf-8',
     env: gitEnv(),
-  }).replace(/\r?\n$/, '');
+  });
+  if (process.platform === 'win32' && out.endsWith('\r\n')) return out.slice(0, -2);
+  return out.endsWith('\n') ? out.slice(0, -1) : out;
 }
 
 function withEnv(vars, fn) {
@@ -237,6 +239,15 @@ test('projectRoot preserves trailing whitespace in a repository path', () => {
   const root = projectRoot(repo);
   assert.equal(root, isolatedToplevel(repo));
   assert.notEqual(root, root.trim());
+});
+
+test('projectRoot preserves a trailing carriage return in a POSIX repository path', () => {
+  if (process.platform === 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'kindling-cr-'));
+  const plain = initRepo(dir, 'repo');
+  const withCr = initRepo(dir, 'repo\r');
+  assert.equal(projectRoot(withCr), isolatedToplevel(withCr));
+  assert.notEqual(projectRoot(withCr), projectRoot(plain));
 });
 
 // --- Canonical fallback and shared vectors (#344) ---------------------------
