@@ -1127,6 +1127,11 @@ at each release; older distribution approaches may now be superseded.
 
 ### Security
 
+- **Capture boundaries.** Inline URL redaction covers bracketed IPv6 hosts in
+  the hook and service. Shell assignment redaction consumes escaped separators
+  as part of the value. On truncation, wrap capture stores only complete tokens
+  and the truncation marker.
+
 - **JSON dependency floor.** The Rust workspace requires `serde_json` 1.0.157
   or later, including in published crate dependency metadata.
   [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),

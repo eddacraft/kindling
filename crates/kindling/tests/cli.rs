@@ -1111,8 +1111,7 @@ fn wrap_relays_full_output_but_bounds_capture() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(cap.len() < 3000, "capture must be bounded: {cap}");
-    assert!(cap.ends_with("..."), "capture should be truncated: {cap}");
+    assert_eq!(cap, "...");
 }
 
 /// When the reader of `wrap`'s stdout goes away, `wrap` must stop relaying and

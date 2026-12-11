@@ -13,7 +13,8 @@
 //! * **Capture** keeps only a bounded prefix per stream, decoded lossily and
 //!   truncated at a whitespace boundary so a secret token is never split (a
 //!   split token could dodge the service sanitizer's minimum-length rule).
-//!   The service still masks secrets in the stored provenance.
+//!   When the prefix has no complete token, capture keeps only the truncation
+//!   marker. The service still masks secrets in the stored provenance.
 //!
 //! A recording failure is reported on stderr and does not replace the child's
 //! exit code, so a script never retries a command whose side effects already
@@ -288,7 +289,7 @@ fn token_safe_truncate(s: &str, max_chars: usize) -> String {
     let head: String = s.chars().take(max_chars).collect();
     match head.rfind(char::is_whitespace) {
         Some(i) if i > 0 => format!("{} ...", &head[..i]),
-        _ => format!("{head}..."),
+        _ => "...".to_string(),
     }
 }
 
@@ -353,11 +354,12 @@ mod tests {
 
     #[test]
     fn token_safe_truncate_never_splits_a_token() {
-        let s = "ghp_abcdefghijklmnopqrstuvwxyz0123456789 tail";
-        let out = token_safe_truncate(s, 20);
-        // The 20-char head ends mid-token; the cut backs up to the space.
-        assert!(!out.ends_with("ghp_..."), "must not split the token: {out}");
-        assert!(out.ends_with("..."));
+        assert_eq!(token_safe_truncate("first_unbroken_word tail", 12), "...");
+        assert_eq!(token_safe_truncate(" first_unbroken_word", 12), "...");
+        assert_eq!(
+            token_safe_truncate("short long_unbroken_word", 12),
+            "short ..."
+        );
     }
 
     /// An endless reader that counts how often it was read.
