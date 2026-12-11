@@ -208,10 +208,11 @@ async fn request_inner(
     }
 }
 
-/// Token-file path for a given port-file path (sibling file). Mirrors the
-/// daemon's `token_path_for` so both agree without a shared config field.
+/// Token-file path for a given port-file rendezvous. Replacing the extension
+/// keeps distinct custom rendezvous files from sharing a credential. Mirrors
+/// the daemon's `token_path_for` so both agree without a shared config field.
 fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
-    port_path.with_file_name("kindling.token")
+    port_path.with_extension("token")
 }
 
 /// Fail loud on request fields that can never become a valid HTTP/1 exchange.
@@ -765,6 +766,22 @@ fn is_absent(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_path_tracks_the_port_rendezvous() {
+        assert_eq!(
+            token_path_for(Path::new("/home/u/.kindling/kindling.port")),
+            Path::new("/home/u/.kindling/kindling.token")
+        );
+        assert_eq!(
+            token_path_for(Path::new("/run/kindling/tenant-a.rendezvous")),
+            Path::new("/run/kindling/tenant-a.token")
+        );
+        assert_ne!(
+            token_path_for(Path::new("/run/kindling/tenant-a.port")),
+            token_path_for(Path::new("/run/kindling/tenant-b.port"))
+        );
+    }
 
     #[tokio::test]
     async fn expired_token_read_is_unavailable_not_a_missing_token() {

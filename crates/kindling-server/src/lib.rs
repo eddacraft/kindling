@@ -94,10 +94,6 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, patch, post};
 use axum::Router;
 
-/// Side-channel file holding the per-daemon TCP auth secret. Lives next to the
-/// port file ([`ServerConfig::port_path`]); written owner-only on the TCP path.
-const TOKEN_FILE: &str = "kindling.token";
-
 /// How often a running daemon re-checks its open projects for abandoned
 /// `session` capsules (besides the check when a project is first opened).
 pub const RECOVERY_PERIOD: Duration = Duration::from_secs(3600);
@@ -180,11 +176,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Token-file path for a given port-file path (sibling file). Both the daemon
-/// and the client derive it from the shared port-file rendezvous so they agree
-/// without a separate config field.
+/// Token-file path for a given port-file rendezvous. Replacing the extension
+/// keeps distinct custom rendezvous files from sharing a credential; the
+/// default `kindling.port` still maps to `kindling.token`. Both the daemon and
+/// the client derive it from the shared rendezvous so they agree.
 fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
-    port_path.with_file_name(TOKEN_FILE)
+    port_path.with_extension("token")
 }
 
 /// Build the v1 API router over the given [`AppState`].
@@ -586,6 +583,28 @@ fn remove_unix_socket(path: &std::path::Path, bound: Option<BoundSocket>) -> std
         Some(_) | None => return Ok(()),
     }
     remove_path_if_exists(path)
+}
+
+#[cfg(test)]
+mod token_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn token_path_tracks_the_port_rendezvous() {
+        assert_eq!(
+            token_path_for(Path::new("/home/u/.kindling/kindling.port")),
+            Path::new("/home/u/.kindling/kindling.token")
+        );
+        assert_eq!(
+            token_path_for(Path::new("/run/kindling/tenant-a.rendezvous")),
+            Path::new("/run/kindling/tenant-a.token")
+        );
+        assert_ne!(
+            token_path_for(Path::new("/run/kindling/tenant-a.port")),
+            token_path_for(Path::new("/run/kindling/tenant-b.port"))
+        );
+    }
 }
 
 #[cfg(test)]
