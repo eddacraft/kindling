@@ -113,3 +113,65 @@ async fn cancelled_in_flight_request_does_not_pin_daemon_busy() {
     );
     assert!(result.unwrap().is_ok(), "serve should resolve Ok on idle");
 }
+
+#[tokio::test]
+async fn stalled_in_flight_request_times_out_and_allows_idle_shutdown() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let daemon = TestDaemon::start_with_idle(Duration::from_millis(200)).await;
+
+    // Headers + a partial body on a socket that stays open: request decoding
+    // must eventually expire with 408, release its activity guard, and let
+    // the daemon shut down on idle even though the peer never disconnects.
+    let mut stream = UnixStream::connect(&daemon.socket_path).expect("connect uds");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set read timeout");
+    stream
+        .write_all(
+            b"POST /v1/observations HTTP/1.1\r\n\
+              Host: kindling.local\r\n\
+              Content-Type: application/json\r\n\
+              X-Kindling-Project: /tmp/idle-stalled-decode\r\n\
+              Content-Length: 1000000\r\n\
+              \r\n\
+              {",
+        )
+        .expect("write partial request");
+    stream.flush().expect("flush partial request");
+
+    // Within the decode window, the in-flight request still prevents premature
+    // idle shutdown.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !daemon.is_finished(),
+        "an active decode within its bound must keep the daemon from going idle"
+    );
+
+    // Keep `stream` open until after `serve` finishes.
+    let result = tokio::time::timeout(Duration::from_secs(9), daemon.join()).await;
+    assert!(
+        result.is_ok(),
+        "a stalled request body must time out and allow idle shutdown"
+    );
+    assert!(result.unwrap().is_ok(), "serve should resolve Ok on idle");
+
+    let mut response = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+        }
+    }
+    let status_line = String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        status_line.starts_with("HTTP/1.1 408"),
+        "stalled request decode must answer 408 Request Timeout, got {status_line:?}"
+    );
+}

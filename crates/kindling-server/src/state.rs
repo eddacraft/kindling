@@ -521,6 +521,7 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&KindlingService) -> Result<T, ServiceError> + Send + 'static,
     {
+        crate::mark_request_decoded();
         let project = self.project_for_request(project_root, None).await?;
         let admission = Arc::clone(&project.admission).lock_owned().await;
         run_blocking(self, move || {
@@ -554,6 +555,7 @@ impl AppState {
         project_root: String,
         event: GenericEvent,
     ) -> Result<Result<KeyedAppend, KeyedError>, KeyedTaskError> {
+        crate::mark_request_decoded();
         let id = project_id(&project_root);
         let (project, deadline) = self.keyed_project_for_request(project_root).await?;
         let preparation = Arc::clone(&project.keyed_preparation).lock_owned().await;
@@ -604,6 +606,7 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&mut KindlingService, Option<Duration>) -> Result<T, KeyedError> + Send + 'static,
     {
+        crate::mark_request_decoded();
         let (project, deadline) = self.keyed_project_for_request(project_root).await?;
         self.run_keyed(project, move |service| {
             let busy_limit =
@@ -649,6 +652,7 @@ impl AppState {
         T: Send + 'static,
         F: FnOnce(&KindlingService) -> Result<T, ServiceError> + Send + 'static,
     {
+        crate::mark_request_decoded();
         let project = self.project_for_request(project_root, None).await?;
         let state = self.clone();
         run_blocking(self, move || {
@@ -842,6 +846,9 @@ pub struct Activity {
     /// serve stops admitting requests. One word, so admission and closing
     /// cannot interleave with the drain check.
     in_flight: AtomicU64,
+    /// Broadcasts when [`Self::close`] stops new request admission so
+    /// still-decoding requests do not outlive the connection-drain bound.
+    closed: tokio::sync::watch::Sender<bool>,
     /// Woken whenever the in-flight count drops to zero.
     drained: Notify,
     /// Millis since `start` of the last request boundary (start or finish).
@@ -883,6 +890,7 @@ impl Activity {
     fn new() -> Self {
         Self {
             in_flight: AtomicU64::new(0),
+            closed: tokio::sync::watch::channel(false).0,
             drained: Notify::new(),
             last_active_ms: AtomicU64::new(0),
             start: Instant::now(),
@@ -926,6 +934,12 @@ impl Activity {
     /// still start keyed tasks; [`drained`](Self::drained) waits for it.
     pub(crate) fn close(&self) {
         self.in_flight.fetch_or(CLOSED, Ordering::SeqCst);
+        self.closed.send_replace(true);
+    }
+
+    /// Receiver notified once [`Self::close`] has closed request admission.
+    pub(crate) fn closed(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed.subscribe()
     }
 
     fn count(&self) -> u64 {

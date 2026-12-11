@@ -49,10 +49,11 @@
 //! [`ServeControl`] from [`serve_control`]: its [`ServeHandle`] learns when the
 //! daemon holds the lock and listener, and can request shutdown. On every exit
 //! after the listener is bound, serve stops accepting connections, gives open
-//! connections up to [`CONNECTION_DRAIN`] after a shutdown request, refuses any
-//! request that arrives after that with `503`, and waits for in-flight requests
-//! and keyed database work to finish. Only then does it remove the socket or
-//! port file and release the lock.
+//! connections up to [`CONNECTION_DRAIN`] after a shutdown trigger, bounds
+//! request decoding so an incomplete request body cannot pin an activity guard
+//! forever, refuses any undecoded or later request with `503`, and waits for
+//! already-admitted database work to finish. Only then does it remove the
+//! socket or port file and release the lock.
 //!
 //! # Abandoned session capsules
 //!
@@ -97,6 +98,44 @@ use axum::Router;
 /// How often a running daemon re-checks its open projects for abandoned
 /// `session` capsules (besides the check when a project is first opened).
 pub const RECOVERY_PERIOD: Duration = Duration::from_secs(3600);
+
+/// Maximum wall-clock lifetime allowed for decoding an admitted HTTP request
+/// (reading and parsing its body) before database work is entered.
+pub(crate) const REQUEST_DECODE_TIMEOUT: Duration = CONNECTION_DRAIN;
+
+tokio::task_local! {
+    static REQUEST_DECODED: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+/// Signal that the current HTTP request has finished decoding and entered
+/// database execution, lifting the request-decoding deadline so admitted
+/// database work runs to completion.
+pub(crate) fn mark_request_decoded() {
+    let _ = REQUEST_DECODED.try_with(|slot| {
+        let _ = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    });
+}
+
+fn shutting_down_response() -> axum::response::Response {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::CONNECTION, "close")],
+        axum::Json(serde_json::json!({ "error": "daemon is shutting down" })),
+    )
+        .into_response()
+}
+
+fn request_timeout_response() -> axum::response::Response {
+    (
+        axum::http::StatusCode::REQUEST_TIMEOUT,
+        [(axum::http::header::CONNECTION, "close")],
+        axum::Json(serde_json::json!({ "error": "request body timed out" })),
+    )
+        .into_response()
+}
 
 /// Spawn the periodic abandoned-capsule recovery task. The first pass runs one
 /// `period` after the call (opening a project already ran one). Passes do not
@@ -246,14 +285,42 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
                     // A connection can outlive serve's drain bound, and with
                     // it this router. Once serve has closed admission, refuse
                     // the request rather than run it after the lock is gone.
-                    let Some(_request) = state::RequestGuard::admit(activity) else {
-                        return (
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            axum::Json(serde_json::json!({ "error": "daemon is shutting down" })),
-                        )
-                            .into_response();
+                    let Some(_request) = state::RequestGuard::admit(Arc::clone(&activity)) else {
+                        return shutting_down_response();
                     };
-                    next.run(req).await
+                    // Bound request decoding so a stalled body cannot hold an
+                    // activity guard forever across idle or shutdown drains.
+                    // Once database work is entered (`mark_request_decoded`),
+                    // `_request` stays held without a timeout until completion.
+                    let (decoded_tx, mut decoded_rx) = tokio::sync::oneshot::channel::<()>();
+                    let mut closed = activity.closed();
+                    let decode_deadline = tokio::time::sleep(REQUEST_DECODE_TIMEOUT);
+                    tokio::pin!(decode_deadline);
+                    let next_fut = REQUEST_DECODED
+                        .scope(std::sync::Mutex::new(Some(decoded_tx)), next.run(req));
+                    tokio::pin!(next_fut);
+
+                    enum DecodeOutcome {
+                        Responded(axum::response::Response),
+                        Decoded,
+                        ShuttingDown,
+                        TimedOut,
+                    }
+
+                    let outcome = tokio::select! {
+                        biased;
+                        resp = &mut next_fut => DecodeOutcome::Responded(resp),
+                        _ = &mut decoded_rx => DecodeOutcome::Decoded,
+                        _ = closed.wait_for(|&is_closed| is_closed) => DecodeOutcome::ShuttingDown,
+                        () = &mut decode_deadline => DecodeOutcome::TimedOut,
+                    };
+
+                    match outcome {
+                        DecodeOutcome::Responded(resp) => resp,
+                        DecodeOutcome::Decoded => next_fut.await,
+                        DecodeOutcome::ShuttingDown => shutting_down_response(),
+                        DecodeOutcome::TimedOut => request_timeout_response(),
+                    }
                 }
             },
         ))
@@ -384,8 +451,8 @@ async fn serve_with_state(
 }
 
 /// Run `server` until it stops on its own (idle or error), or until
-/// [`CONNECTION_DRAIN`] after a shutdown request. Then wait for every
-/// in-flight request and keyed database task to finish.
+/// [`CONNECTION_DRAIN`] after a stop trigger. Then cut off any still-decoding
+/// requests and wait for admitted database work and keyed tasks to finish.
 ///
 /// Keyed work keeps running on the blocking pool after its client leaves. The
 /// caller releases the socket or port file, and then the PID lock, only after
@@ -394,21 +461,21 @@ async fn serve_with_state(
 async fn run_until_drained<F>(
     server: F,
     activity: &state::Activity,
-    control: &ServeControl,
+    mut stop_notified: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<()>
 where
     F: std::future::Future<Output = std::io::Result<()>>,
 {
-    let shutdown = control.shutdown_requested();
     let result = tokio::select! {
         result = server => result,
         () = async {
-            shutdown.await;
+            let _ = stop_notified.wait_for(|&stopped| stopped).await;
             tokio::time::sleep(CONNECTION_DRAIN).await;
         } => Ok(()),
     };
     // A connection still open past the bound keeps its task and the router.
-    // Close admission before draining, so nothing new starts after the drain.
+    // Close admission before draining, so nothing new starts after the drain
+    // and any request still waiting on body decoding releases its guard.
     activity.close();
     activity.drained().await;
     result
@@ -419,6 +486,7 @@ fn stop_signal(
     activity: Arc<state::Activity>,
     idle_timeout: Duration,
     control: &ServeControl,
+    stop_tx: tokio::sync::watch::Sender<bool>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let shutdown = control.shutdown_requested();
     async move {
@@ -426,6 +494,7 @@ fn stop_signal(
             () = wait_until_idle(activity, idle_timeout) => {}
             () = shutdown => {}
         }
+        stop_tx.send_replace(true);
     }
 }
 
@@ -479,10 +548,16 @@ async fn serve_on_uds(
     let bound = unix_socket_identity(&config.socket_path).ok().flatten();
     control.mark_ready();
     let idle_timeout = config.idle_timeout;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let server = axum::serve(listener, app)
-        .with_graceful_shutdown(stop_signal(activity.clone(), idle_timeout, control))
+        .with_graceful_shutdown(stop_signal(
+            activity.clone(),
+            idle_timeout,
+            control,
+            stop_tx,
+        ))
         .into_future();
-    let serve_result = run_until_drained(server, &activity, control).await;
+    let serve_result = run_until_drained(server, &activity, stop_rx).await;
 
     // Unlink only the socket we bound. If the path was replaced after bind
     // (a regular file, or a different socket), leave the replacement alone.
@@ -525,10 +600,16 @@ async fn serve_on_tcp(
     control.mark_ready();
 
     let idle_timeout = config.idle_timeout;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let server = axum::serve(listener, app)
-        .with_graceful_shutdown(stop_signal(activity.clone(), idle_timeout, control))
+        .with_graceful_shutdown(stop_signal(
+            activity.clone(),
+            idle_timeout,
+            control,
+            stop_tx,
+        ))
         .into_future();
-    let serve_result = run_until_drained(server, &activity, control).await;
+    let serve_result = run_until_drained(server, &activity, stop_rx).await;
 
     // Best-effort cleanup of both side-channel files; mirrors the UDS socket
     // cleanup.
@@ -1257,4 +1338,119 @@ mod instance_header_tests {
 
     /// Larger than the generic-event body limit.
     const BODY_LIMIT_PROBE: usize = 512 * 1024;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_times_out_with_408_and_releases_activity_while_admitted_db_work_runs_past_decode_bound(
+    ) {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let state = AppState::new(home.path().to_path_buf())
+            .with_instance_id(ID)
+            .with_read_hook(Arc::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }));
+        let router = build_router(state.clone(), None);
+
+        // 1. A stalled body stream times out after REQUEST_DECODE_TIMEOUT with
+        //    408 + Connection: close + X-Kindling-Instance, and drops in_flight.
+        let stalled = Request::builder()
+            .method("POST")
+            .uri("/v1/observations")
+            .header(PROJECT_HEADER, PROJECT)
+            .header("content-type", "application/json")
+            .body(Body::new(PendingBodyStream))
+            .unwrap();
+        let stalled_task = tokio::spawn({
+            let router = router.clone();
+            async move { router.oneshot(stalled).await.unwrap() }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(state.activity().in_flight(), 1);
+
+        tokio::time::advance(REQUEST_DECODE_TIMEOUT + Duration::from_millis(1)).await;
+        let response = stalled_task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONNECTION)
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(DAEMON_INSTANCE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(ID)
+        );
+        assert_eq!(state.activity().in_flight(), 0);
+
+        // 2. A fully decoded request that has entered database work stays
+        //    protected past REQUEST_DECODE_TIMEOUT and across activity.close().
+        let retrieve = request(
+            "POST",
+            "/v1/retrieve",
+            Some(PROJECT),
+            r#"{"query":"alpha","scopeIds":{}}"#.to_string(),
+        );
+        let db_task = tokio::spawn({
+            let router = router.clone();
+            async move { router.oneshot(retrieve).await.unwrap() }
+        });
+        entered_rx.recv().await.unwrap();
+        assert!(
+            state.activity().in_flight() >= 1,
+            "admitted DB work must hold activity"
+        );
+
+        // Advance well past REQUEST_DECODE_TIMEOUT and close admission (as
+        // run_until_drained does after CONNECTION_DRAIN): the admitted DB
+        // operation must NOT be cancelled or timed out.
+        tokio::time::advance(REQUEST_DECODE_TIMEOUT * 3).await;
+        state.activity().close();
+        tokio::task::yield_now().await;
+        assert!(
+            !db_task.is_finished(),
+            "already-admitted database work must continue past decode timeout and close()"
+        );
+
+        let drained = tokio::spawn({
+            let activity = Arc::clone(state.activity());
+            async move { activity.drained().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !drained.is_finished(),
+            "drained() must wait for already-admitted database work"
+        );
+
+        release_tx.send(()).unwrap();
+        let db_response = db_task.await.unwrap();
+        assert_eq!(db_response.status(), StatusCode::OK);
+        drained.await.unwrap();
+        assert_eq!(state.activity().in_flight(), 0);
+    }
+
+    struct PendingBodyStream;
+
+    impl axum::body::HttpBody for PendingBodyStream {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
 }
