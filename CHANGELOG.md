@@ -14,6 +14,8 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
 ### Upgrade notes
 
 These apply to keyed generic events (`generic-event@1`). Other upgrade actions are listed with their changes below.
