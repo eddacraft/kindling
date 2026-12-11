@@ -10,6 +10,8 @@ on:
       - 'scripts/test_check_release_docs.py'
       - 'scripts/apfs_benchmark.py'
       - 'scripts/test_apfs_benchmark.py'
+      - 'scripts/release.py'
+      - 'scripts/test_release.py'
       - '.github/workflows/apfs-benchmark.yml'
       - '.github/workflows/release-docs.yml'
   push:
@@ -21,6 +23,8 @@ on:
       - 'scripts/test_check_release_docs.py'
       - 'scripts/apfs_benchmark.py'
       - 'scripts/test_apfs_benchmark.py'
+      - 'scripts/release.py'
+      - 'scripts/test_release.py'
       - '.github/workflows/apfs-benchmark.yml'
       - '.github/workflows/release-docs.yml'
   workflow_dispatch:

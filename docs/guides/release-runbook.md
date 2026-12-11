@@ -105,6 +105,153 @@ Sanity assertions before promoting:
   with the release candidate. Coordinate the hosted documentation update with
   publication so its commands, defaults and upgrade steps match the downloadable binary.
 
+### Evidence preflight (read-only)
+
+Run the evidence preflight from a clean checkout of the exact release
+candidate. The candidate is a full 40-character lowercase commit SHA, never a
+branch, tag, PR number or abbreviated SHA:
+
+```bash
+git switch --detach <candidate-sha>
+python3 scripts/release.py preflight \
+  --candidate release-candidate.json \
+  --evidence release-evidence.json
+```
+
+Create `release-candidate.json`:
+
+```json
+{
+  "schema_version": 1,
+  "candidate_sha": "<40 lowercase hex>",
+  "version": "0.5.0"
+}
+```
+
+The default command is `python3 scripts/release.py`; `--help` succeeds
+without a candidate. Missing or malformed candidate/evidence files fail with
+an actionable message. Keep the two JSON files untracked, or outside the
+worktree. The preflight:
+
+- verifies `HEAD` equals `candidate_sha` and the tracked tree is clean;
+- verifies the workspace `Cargo.toml` and every `package.json` version
+  matches `version`, including the VSIX manifest;
+- validates the required evidence records below, each bound to the same full
+  candidate SHA and version, plus `candidate_build` when that optional record
+  is present;
+- reports `built`, `qualified`, `published` and `verified` separately.
+  Only `built` and `qualified` are described by this preflight;
+  `published` and `verified` are always `manual/unimplemented`.
+
+It is read-only. It does not run builds, tests, installs, network fetches,
+publication, cleanup, `scripts/capture-release-evidence.sh`, or any command
+stored in evidence. Its only subprocesses are fixed read-only `git rev-parse`
+and `git status` metadata checks; evidence fields are data, never shell. It
+does not contact GitHub, crates.io or a hosted documentation site, and it does
+not infer security acceptance or release authorization from green checks.
+
+#### Evidence records
+
+The evidence file has this envelope:
+
+```json
+{
+  "schema_version": 1,
+  "candidate_sha": "<same 40 lowercase hex>",
+  "version": "0.5.0",
+  "records": { "...": {} }
+}
+```
+
+Every record repeats `candidate_sha` and `version`; a record for another
+candidate, or one with a missing field, fails closed. Workflow-run records
+also carry `repository: "eddacraft/kindling"`, `event:
+"workflow_dispatch"`, a positive integer `run_id`, the matching
+`https://github.com/eddacraft/kindling/actions/runs/<run_id>` `run_url`,
+`conclusion: "success"`, and `observed_at`. The failpoint and candidate-build
+records additionally carry `head_sha` equal to the candidate.
+
+| Record | Kind | Required content |
+| ------ | ---- | ---------------- |
+| `candidate_build` (optional) | external | `.github/workflows/release.yml`; `artifacts_only: true`; `targets` with every one of the seven release targets set to `success`. This is the manual rehearsal build, not a Release upload. Omit it when no rehearsal record is being kept; a present malformed record fails closed. |
+| `ext4_gate` | immutable | `recorded_at`, `evidence_ref`, the audited `command` (never executed), `filesystem: "ext4"`, `durability_measured: true`, `outcome: "pass"`, `runs: 5`, and `median_p95_us` for `ordinary-append-mixed` and `keyed-append-replay`, both below 1000. APFS/tmpfs or a failed/unmeasured gate does not qualify. |
+| `apfs_report` | external | `.github/workflows/apfs-benchmark.yml`; full `workflow_sha` and `workflow_ref`; `candidate_checkout_clean: true`, `report_valid: true`, `filesystem: "apfs"`, `durability_measured: true`, `run_count: 5`, `outcome: "not-applicable"`, `power_loss_proof: false`. The report must be for the exact candidate input. It is report-only: never an APFS threshold or a substitute for the ext4 gate. |
+| `packaged_crates_roundtrip` | immutable | `recorded_at`, `evidence_ref`, `outcome: "pass"`, `crate_source: "packaged"`, all eight published crates, and `checks.package`, `commit`, `restart`, `lookup` all `pass`. The scratch crate must use `target/package`/a local registry, not workspace paths. |
+| `failpoint_matrix` | external | `.github/workflows/failpoints.yml`; `head_sha` equal to the final candidate; `jobs.ubuntu`, `jobs.macos` and `jobs.windows-tcp` each with `conclusion: "success"` and `skipped: false`. The workflow's own job names (`failpoints (ubuntu-latest)`, `failpoints (macos-latest)`, `failpoints (windows tcp)`) are accepted. A push run, a partial matrix, or a skipped job fails. |
+| `plugin_upgrade` | immutable | `recorded_at`, `evidence_ref`, `binary_version` equal to the candidate, `plugin_version` and `marketplace_version` matching the two plugin manifests, and `checks.plugin_upgrade`, `session_end`, `compaction_or_resume` all `pass` with the candidate binary and installed plugin. |
+| `docs_qualification` | external | `observed_at`, `checked_by`, `evidence_ref`, and `checks` all `pass` for `release_docs`, `upgrade_notes`, `daemon_restart`, `bundle_compatibility`, `macos_durability_caveat`, `hosted_cli_reference`, `hosted_install_guide`, `readme_install`. |
+| `security_acceptance` | external | `accepted_at`, the human `accepted_by`, and a non-placeholder `reference` to the security acceptance record. The preflight records the human reference; it does not inspect advisories or conclude that none exist. |
+| `josh_authorization` | external | `authorized_at`, `authorized_by: "Josh"`, `decision: "authorized"` (or `"hold"`), and a non-placeholder `reference`. A `hold` (with optional `hold_reason`) blocks the release; authorization cannot be delegated to automation or another maintainer. |
+
+The seven build targets are `x86_64-unknown-linux-gnu`,
+`aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, `x86_64-apple-darwin`,
+`aarch64-apple-darwin` and `x86_64-pc-windows-gnu`. The eight crates are
+`kindling-types`, `kindling-store`, `kindling-provider`,
+`kindling-service`, `kindling-server`, `kindling-client`,
+`kindling-runtime` and `eddacraft-kindling`.
+
+#### Freshness contract
+
+- **Immutable test evidence** (`ext4_gate`,
+  `packaged_crates_roundtrip`, `plugin_upgrade`) requires a valid
+  `recorded_at` but has no wall-clock expiry: a test run is a fact about the
+  exact candidate SHA and version. It becomes invalid when the candidate
+  changes. Do not copy it to a new candidate.
+- **External observations** (`candidate_build`, `apfs_report`,
+  `failpoint_matrix`, `docs_qualification`, `security_acceptance`,
+  `josh_authorization`) require their observation timestamp to be at most 7
+  days old. Change the window explicitly with
+  `--max-observation-age-days 1..365`; do not silently age evidence.
+  Re-observe the same run/report and update the timestamp only if it is still
+  valid for the same candidate. Timestamps more than 5 minutes in the future
+  are rejected.
+- These checks prove presence, shape, freshness and candidate binding, not
+  the truth of a human statement or a CI result. A stale, missing, skipped,
+  failed, foreign or wrong-candidate record fails closed.
+
+#### Built, qualified, published, verified
+
+| Stage | Meaning | Status in `release.py` |
+| ----- | ------- | ------------------------- |
+| Built | A manual `release.yml` `workflow_dispatch` rehearsal completed all seven targets at the candidate and produced workflow artifacts only. | Checked by optional `candidate_build`; `built=not-recorded` when omitted, which does not block qualification. No Release upload. |
+| Qualified | Every required pre-publish record is present, fresh and bound to this candidate. | The `preflight` result. It does not authorize or perform publication. |
+| Published | The human maintainer tagged and published the channels below after Josh authorization. | Manual/unimplemented; not checked by preflight. |
+| Verified | Independent post-publish observation confirms the public channels and clean installs. | Manual/unimplemented; no verify subcommand exists. |
+
+Publication channels:
+
+1. **GitHub Release:** an annotated `vX.Y.Z` tag on `main` and a published
+   Release trigger `release.yml`, which attaches the seven archives and
+   `.sha256` sidecars, the VSIX and its `.sha256`, and opens the Homebrew
+   tap PR. `install.sh` downloads these assets. The VSIX is not published to
+   a marketplace.
+2. **crates.io:** the maintainer runs `scripts/publish.sh` in topological
+   order (`kindling-types` through `eddacraft-kindling`). It is
+   credential-gated, pauses for indexing, and can resume from a failed crate.
+   crates.io does not allow the same version to be republished.
+3. **Homebrew:** merge the `eddacraft/homebrew-tap` PR after the Release
+   assets exist, then verify `brew install eddacraft/tap/kindling`.
+
+There is no npm publication (D-010).
+
+**Post-publish receipts and clean installs.** Independently observe the
+published channels from a clean environment, not the build host, and record a
+resumable receipt per channel/crate: `channel`, `version`,
+`candidate_sha`, artifact or crate name, `sha256`, receipt URL,
+`observed_at`, and result. Verification can resume from the last incomplete
+receipt without republishing; a missing, mismatched, stale or partial receipt
+is not verified. Repeat the keyed commit/restart/lookup round-trip against the
+crates installed from crates.io (separate from the pre-publish packaged
+round-trip), then check a clean `install.sh` install, a Homebrew install, and
+the downloaded VSIX's version in a clean editor profile. `release.py` does
+not read or enforce these receipts yet; they are manual evidence for the
+`verified` stage.
+
+There is deliberately no publish or verify subcommand and no enforcement
+integration with `publish.sh` or the workflows. `publish.sh` remains the
+credential-gated manual publication path; preflight does not call it.
+
 ## 2. Stabilise the release
 
 All day-to-day work lands on `main` through PRs. For small, low-risk releases,
