@@ -1558,12 +1558,27 @@ struct LockPaths {
     drain: PathBuf,
 }
 
+/// A taken lock file, unlocked explicitly on drop.
+///
+/// The file is opened close-on-exec (Rust's default), so a spawned process
+/// does not keep it after `exec`. Until then, though, a process another
+/// thread is spawning holds a copy of the descriptor, and a lock held through
+/// that copy would outlive our `close`: the next attempt to take the lock in
+/// this process would find it busy. Unlocking before the close releases the
+/// lock for every copy of the descriptor at once.
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The outcome of trying to take a lock file.
 enum FileLock {
-    /// Taken. Released when the file is closed, including when the process
-    /// dies. Opened close-on-exec (Rust's default), so a spawned process
-    /// never inherits it.
-    Held(#[allow(dead_code)] File),
+    /// Taken. Released explicitly when dropped (see [`HeldLock`]), and by the
+    /// OS if the process dies.
+    Held(#[allow(dead_code)] HeldLock),
     /// Held by someone else.
     Busy,
     /// The lock file can't be opened or locked (for example `ENOLCK` or
@@ -1620,7 +1635,7 @@ fn try_lock_file(path: &Path) -> FileLock {
         Err(err) => return lock_unavailable(path, err),
     };
     match file.try_lock() {
-        Ok(()) => FileLock::Held(file),
+        Ok(()) => FileLock::Held(HeldLock(file)),
         Err(TryLockError::WouldBlock) => FileLock::Busy,
         Err(TryLockError::Error(err)) => lock_unavailable(path, err),
     }
@@ -1636,7 +1651,7 @@ async fn lock_file_within(path: &Path, wait: Duration) -> FileLock {
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return FileLock::Held(file),
+            Ok(()) => return FileLock::Held(HeldLock(file)),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 tokio::time::sleep(LOCK_POLL).await;
             }
