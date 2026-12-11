@@ -18,7 +18,7 @@ at each release; older distribution approaches may now be superseded.
 ### Added
 
 - **Read-only release evidence preflight (release-process hardening
-  proposal).** `scripts/release.py` is a standard-library, evidence-only
+  proposal).** `scripts/release.mjs` is a dependency-free Node, evidence-only
   `preflight` command. This is not a ratified change to production release
   authorization: the current v0.5.0 owner hold remains, the owner must
   explicitly accept the process PR before adoption, and Josh must then
@@ -80,7 +80,7 @@ at each release; older distribution approaches may now be superseded.
     7-day default (`--max-observation-age-days`), not a previously ratified
     policy; immutable test evidence has no wall-clock expiry but is invalid
     for any other candidate SHA/version.
-    `scripts/test_release.py` supplies the synthetic fixture suite, including
+    `scripts/test_release.mjs` supplies the synthetic fixture suite, including
     fail-closed, strict-JSON, freshness and no-shell-execution cases. Runbook:
     [`docs/guides/release-runbook.md`](docs/guides/release-runbook.md#evidence-preflight-read-only).
 
@@ -1193,34 +1193,23 @@ at each release; older distribution approaches may now be superseded.
     compact/resume with each pin once, summary-only and empty cases. The hook
     e2e fault proxy now fails `/v1/context/pre-compact` and asserts the output
     is unaffected and stderr is empty, proving the hook no longer calls it.
-- **Release preflight is dependency-free Node ESM.** `scripts/release.mjs`
-  and `scripts/test_release.mjs` replace the two Python files without adding
-  dependencies or invoking Python. The Node implementation preserves the
-  fail-closed candidate/evidence contract while making the JavaScript-specific
-  boundaries explicit: a purpose-built scanner rejects duplicate decoded
-  keys (including escape equivalents) at every depth; integer tokens stay
-  distinct from `1.0`/`1e0`; booleans and non-finite values fail numeric
-  consumers; parsed objects use null prototypes/own-key access; input is
-  decoded as fatal UTF-8; and a calendar-aware timestamp parser replaces host
-  `Date` rollover. Fixed read-only `git rev-parse`/`status` calls remain the
-  only subprocesses, with `GIT_OPTIONAL_LOCKS=0`. The release-docs workflow
-  sets up Node from `.nvmrc`, runs the `node:test` suite, and keeps the
-  unrelated Python release-doc and APFS checks.
-- **Release preflight timestamp parsing matches CPython 3.11–3.13 edge
-  semantics.** Differential testing against the removed Python
-  `datetime.fromisoformat` implementation found three port divergences: the
-  ASCII whitespace helper omitted space (U+0020), which CPython accepts before
-  a zone after a six-digit fraction; the whitespace-before-zone path accepted
-  1–5 digit fractions that CPython rejects; and a fractional timezone offset
-  with a zero whole-second part was applied instead of CPython's UTC-singleton
-  special case (`+00:00.5`/`-00:00.5` are UTC). The parser now tracks the time
-  fraction's digit count, permits the separator only for no fraction or six or
-  more digits, includes space in ISO whitespace, and discards the fractional
-  offset when the whole-second part is zero. Regressions enumerate fraction
-  lengths 0–9, comma/dot and implicit basic forms, all ASCII ISO whitespace
-  characters, and multiple zone forms; freshness and future-skew boundary
-  tests pin the zero-offset behavior. No Python runtime is used by the
-  preflight or its tests.
+- **Release preflight implementation (Node).** `scripts/release.mjs` is
+  dependency-free Node ESM (Node >=24 from `.nvmrc`), tested by the
+  `node:test` suite in `scripts/test_release.mjs`. It makes the
+  JavaScript-specific boundaries explicit: a purpose-built scanner rejects
+  duplicate decoded keys (including escape equivalents) at every depth;
+  integer tokens stay distinct from `1.0`/`1e0`; booleans and non-finite
+  values fail numeric consumers; parsed objects use null prototypes/own-key
+  access; input is decoded as fatal UTF-8; and a calendar-aware ISO 8601
+  timestamp parser replaces host `Date` rollover. The parser accepts a space
+  before the zone only with no fraction or a fraction of six or more digits,
+  and treats a fractional offset with a zero whole-second part
+  (`+00:00.5`/`-00:00.5`) as UTC. Regressions enumerate fraction lengths
+  0–9, comma/dot and basic forms, ASCII whitespace characters and zone forms;
+  freshness and future-skew boundary tests pin the zero-offset behaviour.
+  Fixed read-only `git rev-parse`/`status` calls are the only subprocesses,
+  with `GIT_OPTIONAL_LOCKS=0`. The release-docs workflow sets up Node from
+  `.nvmrc` and runs the `node:test` suite.
 - **Publish dry-run is a whole-workspace Cargo operation.** On Cargo 1.100.1
   the per-crate dry-run could pass `kindling-types` and then fail
   `kindling-store` with `failed to select a version for the requirement`
