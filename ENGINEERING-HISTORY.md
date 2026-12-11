@@ -13,59 +13,7 @@ at each release; older distribution approaches may now be superseded.
 
 ## [Unreleased]
 
-### Changed
-
-- **Release preflight is dependency-free Node ESM.** `scripts/release.mjs`
-  and `scripts/test_release.mjs` replace the two Python files without adding
-  dependencies or invoking Python. The Node implementation preserves the
-  fail-closed candidate/evidence contract while making the JavaScript-specific
-  boundaries explicit: a purpose-built scanner rejects duplicate decoded
-  keys (including escape equivalents) at every depth; integer tokens stay
-  distinct from `1.0`/`1e0`; booleans and non-finite values fail numeric
-  consumers; parsed objects use null prototypes/own-key access; input is
-  decoded as fatal UTF-8; and a calendar-aware timestamp parser replaces host
-  `Date` rollover. Fixed read-only `git rev-parse`/`status` calls remain the
-  only subprocesses, with `GIT_OPTIONAL_LOCKS=0`. The release-docs workflow
-  sets up Node from `.nvmrc`, runs the `node:test` suite, and keeps the
-  unrelated Python release-doc and APFS checks.
-- **Release preflight timestamp parsing matches CPython 3.11–3.13 edge
-  semantics.** Differential testing against the removed Python
-  `datetime.fromisoformat` implementation found three port divergences: the
-  ASCII whitespace helper omitted space (U+0020), which CPython accepts before
-  a zone after a six-digit fraction; the whitespace-before-zone path accepted
-  1–5 digit fractions that CPython rejects; and a fractional timezone offset
-  with a zero whole-second part was applied instead of CPython's UTC-singleton
-  special case (`+00:00.5`/`-00:00.5` are UTC). The parser now tracks the time
-  fraction's digit count, permits the separator only for no fraction or six or
-  more digits, includes space in ISO whitespace, and discards the fractional
-  offset when the whole-second part is zero. Regressions enumerate fraction
-  lengths 0–9, comma/dot and implicit basic forms, all ASCII ISO whitespace
-  characters, and multiple zone forms; freshness and future-skew boundary
-  tests pin the zero-offset behavior. No Python runtime is used by the
-  preflight or its tests.
-- **Publish dry-run is a whole-workspace Cargo operation.** On Cargo 1.100.1
-  the per-crate dry-run could pass `kindling-types` and then fail
-  `kindling-store` with `failed to select a version for the requirement`
-  because the unpublished workspace dependency was not resolvable as a
-  published crate. `DRY_RUN=1 scripts/publish.sh` now executes one
-  `cargo publish --dry-run --workspace --exclude kindling-bench`, which
-  covers all eight publishable crates (`kindling-types`, `kindling-store`,
-  `kindling-provider`, `kindling-service`, `kindling-server`,
-  `kindling-client`, `kindling-runtime`, `eddacraft-kindling`) and excludes
-  the private benchmark harness. The previous regex that treated
-  `no matching package` as success is removed: every Cargo failure now
-  propagates. The dry-run is one invocation with no sleep and no real
-  publish. The real path is unchanged: dependency order, crates.io
-  credential prerequisite, per-crate `cargo publish`, indexing sleep, and
-  `set -e` stop-on-failure. It has no checkpoint or skip state: a partial
-  real publication requires the maintainer to resume manually from the
-  failed crate, and rerunning the script starts again at `kindling-types`.
-  The release-docs workflow exercises the script with process mocks; the
-  audited `publish_preflight` evidence command remains
-  `DRY_RUN=1 scripts/publish.sh`, and a dry-run is never represented as a
-  published/verified receipt.
-
-## [0.5.0] - 2026-12-11
+## [0.5.0] - 2026-12-12
 
 ### Added
 
@@ -132,9 +80,9 @@ at each release; older distribution approaches may now be superseded.
     7-day default (`--max-observation-age-days`), not a previously ratified
     policy; immutable test evidence has no wall-clock expiry but is invalid
     for any other candidate SHA/version.
-  `scripts/test_release.py` supplies the synthetic fixture suite, including
-  fail-closed, strict-JSON, freshness and no-shell-execution cases. Runbook:
-  [`docs/guides/release-runbook.md`](docs/guides/release-runbook.md#evidence-preflight-read-only).
+    `scripts/test_release.py` supplies the synthetic fixture suite, including
+    fail-closed, strict-JSON, freshness and no-shell-execution cases. Runbook:
+    [`docs/guides/release-runbook.md`](docs/guides/release-runbook.md#evidence-preflight-read-only).
 
 - **Adapter fixture families and drift gates (KINTEG-007).** `sync-fixtures.mjs` now builds three versioned envelopes: Claude Code from `capture-cases.json`, OpenCode from `packages/kindling-adapter-opencode/test/fixtures/hook-payload-cases.json`, and PocketFlow from `packages/kindling-adapter-pocketflow/test/fixtures/hook-payload-cases.json`. Each writes a repo-root artifact and the package copy. The OpenCode suite feeds every event through `mapEvent`; the PocketFlow suite drives the real node/flow lifecycle with a fake daemon client and a mocked clock and compares every emitted observation input. `sync-fixtures.mjs --check` compares all six published copies structurally to their sources. The thin-client consumer suite imports all three package copies, validates kinds/scopes, round-trips the JSON and asserts source equality. Package exports add explicit `./fixtures/claude-code`, `./fixtures/opencode` and `./fixtures/pocketflow` subpaths; `./fixtures` remains the Claude Code alias. No engine, schema, daemon or wire behaviour changes.
 
@@ -202,22 +150,22 @@ at each release; older distribution approaches may now be superseded.
   unfavourable runs; no favourable-run selection was made:
 
   | Run | ordinary p99 (us) | ordinary p95 (us) | ordinary max (us) | ordinary samples | replay p95 (us) |
-  | ---: | ---: | ---: | ---: | ---: | ---: |
-  | 1 | 8392.042 | 1352.958 | 39654.417 | 14798 | 532.083 |
-  | 2 | 8148.958 | 1413.417 | 40353.833 | 14506 | 597.208 |
-  | 3 | 10645.959 | 1707.541 | 50217.916 | 11928 | 749.000 |
-  | 4 | 7324.625 | 1023.083 | 39156.041 | 17975 | 555.041 |
-  | 5 | 6848.167 | 1031.875 | 52817.333 | 18661 | 379.333 |
+  | --: | ----------------: | ----------------: | ----------------: | ---------------: | --------------: |
+  |   1 |          8392.042 |          1352.958 |         39654.417 |            14798 |         532.083 |
+  |   2 |          8148.958 |          1413.417 |         40353.833 |            14506 |         597.208 |
+  |   3 |         10645.959 |          1707.541 |         50217.916 |            11928 |         749.000 |
+  |   4 |          7324.625 |          1023.083 |         39156.041 |            17975 |         555.041 |
+  |   5 |          6848.167 |          1031.875 |         52817.333 |            18661 |         379.333 |
 
   Every run also recorded the complete durability state:
 
-  | Run | filesystem | synchronous | fullfsync | checkpointFullfsync | durabilityMeasured |
-  | ---: | --- | --- | --- | --- | --- |
-  | 1 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
-  | 2 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
-  | 3 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
-  | 4 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
-  | 5 | apfs | FULL for keyed commits, NORMAL otherwise | true | true | true |
+  | Run | filesystem | synchronous                              | fullfsync | checkpointFullfsync | durabilityMeasured |
+  | --: | ---------- | ---------------------------------------- | --------- | ------------------- | ------------------ |
+  |   1 | apfs       | FULL for keyed commits, NORMAL otherwise | true      | true                | true               |
+  |   2 | apfs       | FULL for keyed commits, NORMAL otherwise | true      | true                | true               |
+  |   3 | apfs       | FULL for keyed commits, NORMAL otherwise | true      | true                | true               |
+  |   4 | apfs       | FULL for keyed commits, NORMAL otherwise | true      | true                | true               |
+  |   5 | apfs       | FULL for keyed commits, NORMAL otherwise | true      | true                | true               |
 
   The candidate gate object reported median p95s of `1352.958` us for
   `ordinary-append-mixed` and `555.041` us for `keyed-append-replay`,
@@ -1245,6 +1193,55 @@ at each release; older distribution approaches may now be superseded.
     compact/resume with each pin once, summary-only and empty cases. The hook
     e2e fault proxy now fails `/v1/context/pre-compact` and asserts the output
     is unaffected and stderr is empty, proving the hook no longer calls it.
+- **Release preflight is dependency-free Node ESM.** `scripts/release.mjs`
+  and `scripts/test_release.mjs` replace the two Python files without adding
+  dependencies or invoking Python. The Node implementation preserves the
+  fail-closed candidate/evidence contract while making the JavaScript-specific
+  boundaries explicit: a purpose-built scanner rejects duplicate decoded
+  keys (including escape equivalents) at every depth; integer tokens stay
+  distinct from `1.0`/`1e0`; booleans and non-finite values fail numeric
+  consumers; parsed objects use null prototypes/own-key access; input is
+  decoded as fatal UTF-8; and a calendar-aware timestamp parser replaces host
+  `Date` rollover. Fixed read-only `git rev-parse`/`status` calls remain the
+  only subprocesses, with `GIT_OPTIONAL_LOCKS=0`. The release-docs workflow
+  sets up Node from `.nvmrc`, runs the `node:test` suite, and keeps the
+  unrelated Python release-doc and APFS checks.
+- **Release preflight timestamp parsing matches CPython 3.11–3.13 edge
+  semantics.** Differential testing against the removed Python
+  `datetime.fromisoformat` implementation found three port divergences: the
+  ASCII whitespace helper omitted space (U+0020), which CPython accepts before
+  a zone after a six-digit fraction; the whitespace-before-zone path accepted
+  1–5 digit fractions that CPython rejects; and a fractional timezone offset
+  with a zero whole-second part was applied instead of CPython's UTC-singleton
+  special case (`+00:00.5`/`-00:00.5` are UTC). The parser now tracks the time
+  fraction's digit count, permits the separator only for no fraction or six or
+  more digits, includes space in ISO whitespace, and discards the fractional
+  offset when the whole-second part is zero. Regressions enumerate fraction
+  lengths 0–9, comma/dot and implicit basic forms, all ASCII ISO whitespace
+  characters, and multiple zone forms; freshness and future-skew boundary
+  tests pin the zero-offset behavior. No Python runtime is used by the
+  preflight or its tests.
+- **Publish dry-run is a whole-workspace Cargo operation.** On Cargo 1.100.1
+  the per-crate dry-run could pass `kindling-types` and then fail
+  `kindling-store` with `failed to select a version for the requirement`
+  because the unpublished workspace dependency was not resolvable as a
+  published crate. `DRY_RUN=1 scripts/publish.sh` now executes one
+  `cargo publish --dry-run --workspace --exclude kindling-bench`, which
+  covers all eight publishable crates (`kindling-types`, `kindling-store`,
+  `kindling-provider`, `kindling-service`, `kindling-server`,
+  `kindling-client`, `kindling-runtime`, `eddacraft-kindling`) and excludes
+  the private benchmark harness. The previous regex that treated
+  `no matching package` as success is removed: every Cargo failure now
+  propagates. The dry-run is one invocation with no sleep and no real
+  publish. The real path is unchanged: dependency order, crates.io
+  credential prerequisite, per-crate `cargo publish`, indexing sleep, and
+  `set -e` stop-on-failure. It has no checkpoint or skip state: a partial
+  real publication requires the maintainer to resume manually from the
+  failed crate, and rerunning the script starts again at `kindling-types`.
+  The release-docs workflow exercises the script with process mocks; the
+  audited `publish_preflight` evidence command remains
+  `DRY_RUN=1 scripts/publish.sh`, and a dry-run is never represented as a
+  published/verified receipt.
 
 ### Security
 
