@@ -237,7 +237,10 @@ fn drain<R: Read, W: Write + Send>(mut reader: R, mut writer: W, capture: Arc<Mu
     let mut buf = [0u8; 8192];
     loop {
         let n = match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                capture.lock().unwrap().eof = true;
+                break;
+            }
             Ok(n) => n,
             Err(_) => break,
         };
@@ -257,6 +260,7 @@ fn drain<R: Read, W: Write + Send>(mut reader: R, mut writer: W, capture: Arc<Mu
 struct Capture {
     bytes: Vec<u8>,
     cap: usize,
+    eof: bool,
 }
 
 impl Capture {
@@ -264,6 +268,7 @@ impl Capture {
         Self {
             bytes: Vec::new(),
             cap: CAPTURE_BYTES,
+            eof: false,
         }
     }
 
@@ -276,20 +281,29 @@ impl Capture {
     }
 
     fn finish(&self) -> String {
-        token_safe_truncate(&String::from_utf8_lossy(&self.bytes), MAX_CAPTURE)
+        token_safe_truncate(&String::from_utf8_lossy(&self.bytes), MAX_CAPTURE, self.eof)
     }
 }
 
 /// Truncate `s` to at most `max_chars`, cutting at the last whitespace boundary
-/// so a token (a secret included) is never split across the cut.
-fn token_safe_truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let head: String = s.chars().take(max_chars).collect();
-    match head.rfind(char::is_whitespace) {
-        Some(i) if i > 0 => format!("{} ...", &head[..i]),
-        _ => "...".to_string(),
+/// so the capture only retains complete tokens. A stream read to EOF or a
+/// trailing whitespace boundary also proves the final token is complete.
+fn token_safe_truncate(s: &str, max_chars: usize, eof: bool) -> String {
+    let (head, at_boundary) = match s.char_indices().nth(max_chars) {
+        Some((cut, next)) => (&s[..cut], next.is_whitespace()),
+        None if eof || s.is_empty() || s.ends_with(char::is_whitespace) => return s.to_string(),
+        None => (s, false),
+    };
+    let complete = if at_boundary {
+        head.trim_end()
+    } else {
+        head.rsplit_once(char::is_whitespace)
+            .map_or("", |(prefix, _)| prefix)
+    };
+    if complete.is_empty() {
+        "...".to_string()
+    } else {
+        format!("{complete} ...")
     }
 }
 
@@ -339,25 +353,29 @@ mod tests {
 
     #[test]
     fn token_safe_truncate_keeps_short_strings_whole() {
-        assert_eq!(token_safe_truncate("short", 100), "short");
-        assert_eq!(token_safe_truncate("", 100), "");
+        assert_eq!(token_safe_truncate("short", 100, true), "short");
+        assert_eq!(token_safe_truncate("", 100, true), "");
     }
 
     #[test]
     fn token_safe_truncate_cuts_at_whitespace() {
         let s = "one two three four five six";
-        let out = token_safe_truncate(s, 8);
+        let out = token_safe_truncate(s, 8, true);
         // "one two " is 8 chars; the cut lands on the trailing whitespace, so
         // the result is "one two ..." (no partial token).
         assert_eq!(out, "one two ...");
+        assert_eq!(token_safe_truncate("whole rest", 5, true), "whole ...");
     }
 
     #[test]
     fn token_safe_truncate_never_splits_a_token() {
-        assert_eq!(token_safe_truncate("first_unbroken_word tail", 12), "...");
-        assert_eq!(token_safe_truncate(" first_unbroken_word", 12), "...");
         assert_eq!(
-            token_safe_truncate("short long_unbroken_word", 12),
+            token_safe_truncate("first_unbroken_word tail", 12, true),
+            "..."
+        );
+        assert_eq!(token_safe_truncate(" first_unbroken_word", 12, true), "...");
+        assert_eq!(
+            token_safe_truncate("short long_unbroken_word", 12, true),
             "short ..."
         );
     }
@@ -401,8 +419,21 @@ mod tests {
             reader.reads, 1,
             "drain must stop after the first failed relay"
         );
-        // The chunk that could not be relayed is still captured.
-        assert_eq!(capture.lock().unwrap().finish(), "y");
+        // Closing the relay can leave the last captured token incomplete.
+        assert_eq!(capture.lock().unwrap().finish(), "...");
+    }
+
+    #[test]
+    fn capture_distinguishes_eof_from_an_incomplete_snapshot() {
+        let mut capture = Capture::new();
+        assert_eq!(capture.finish(), "");
+        capture.push(b"complete ");
+        assert_eq!(capture.finish(), "complete ");
+        capture.push(b"buffered");
+        assert_eq!(capture.finish(), "complete ...");
+        let capture = Arc::new(Mutex::new(capture));
+        drain(std::io::empty(), std::io::sink(), Arc::clone(&capture));
+        assert_eq!(capture.lock().unwrap().finish(), "complete buffered");
     }
 
     #[test]
