@@ -10,8 +10,11 @@ on:
       - 'scripts/test_check_release_docs.py'
       - 'scripts/apfs_benchmark.py'
       - 'scripts/test_apfs_benchmark.py'
-      - 'scripts/release.py'
-      - 'scripts/test_release.py'
+      - 'scripts/release.mjs'
+      - 'scripts/test_release.mjs'
+      - 'scripts/publish.sh'
+      - 'crates/kindling/tests/release_scripts.rs'
+      - 'rust-toolchain.toml'
       - '.github/workflows/apfs-benchmark.yml'
       - '.github/workflows/release-docs.yml'
   push:
@@ -23,8 +26,11 @@ on:
       - 'scripts/test_check_release_docs.py'
       - 'scripts/apfs_benchmark.py'
       - 'scripts/test_apfs_benchmark.py'
-      - 'scripts/release.py'
-      - 'scripts/test_release.py'
+      - 'scripts/release.mjs'
+      - 'scripts/test_release.mjs'
+      - 'scripts/publish.sh'
+      - 'crates/kindling/tests/release_scripts.rs'
+      - 'rust-toolchain.toml'
       - '.github/workflows/apfs-benchmark.yml'
       - '.github/workflows/release-docs.yml'
   workflow_dispatch:
@@ -37,7 +43,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Test the release documentation checker
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: '.nvmrc'
+      - name: Test the Node release evidence preflight
+        run: node --test scripts/test_release.mjs
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test release process scripts
+        run: cargo test -p eddacraft-kindling --test release_scripts
+      - name: Test the release documentation checker and APFS benchmark
         run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Validate release documentation
         run: python3 scripts/check-release-docs.py

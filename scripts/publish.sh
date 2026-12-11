@@ -29,18 +29,20 @@
 #
 # Usage:
 #   scripts/publish.sh            # real publish, pausing between crates
-#   DRY_RUN=1 scripts/publish.sh  # cargo publish --dry-run for every crate
+#   DRY_RUN=1 scripts/publish.sh  # one workspace dry-run, no publish or sleep
 #
 # Notes:
 #   * crates.io needs a short moment to index a freshly published crate before
 #     the next (dependent) crate can resolve it. We pause between publishes; if
 #     a dependent publish fails with "no matching package", wait and re-run from
 #     that crate.
-#   * `cargo publish --dry-run` of a dependent crate FAILS until its deps are on
-#     crates.io ("no matching package named ..."). That is expected for a
-#     not-yet-published workspace and does NOT indicate a packaging problem —
-#     verify packaging with `cargo package --list -p <crate>` instead. Any other
-#     dry-run failure is unexpected and fails this script.
+#   * DRY_RUN=1 validates the publishable workspace as one unit with
+#     `cargo publish --dry-run --workspace --exclude kindling-bench`. This is
+#     the Cargo 1.100.1 supported form: per-crate dry-runs can fail to select
+#     an unpublished workspace dependency even when the workspace as a whole
+#     packages correctly. kindling-bench is private and is not published.
+#     Every cargo failure fails the dry-run; no output is pattern-matched into
+#     success.
 #
 # POSIX sh, shellcheck-clean.
 
@@ -61,31 +63,16 @@ DRY_RUN="${DRY_RUN:-0}"
 # Seconds to wait after a successful publish for crates.io to index it.
 INDEX_WAIT="${INDEX_WAIT:-20}"
 
-for crate in $CRATES; do
-  if [ "$DRY_RUN" = "1" ]; then
-    printf '==> cargo publish --dry-run -p %s\n' "$crate"
-    status=0
-    output="$(cargo publish --dry-run -p "$crate" 2>&1)" || status=$?
-    if [ "$status" -eq 0 ]; then
-      printf '%s\n' "$output"
-    else
-      printf '%s\n' "$output" >&2
-      case "$output" in
-        *"no matching package"*)
-          printf 'note: dry-run of %s may fail until its deps are on crates.io\n' "$crate" >&2
-          ;;
-        *)
-          printf 'error: unexpected dry-run failure for %s (exit %s)\n' "$crate" "$status" >&2
-          exit "$status"
-          ;;
-      esac
-    fi
-  else
+if [ "$DRY_RUN" = "1" ]; then
+  printf '==> cargo publish --dry-run --workspace --exclude kindling-bench\n'
+  cargo publish --dry-run --workspace --exclude kindling-bench
+else
+  for crate in $CRATES; do
     printf '==> cargo publish -p %s\n' "$crate"
     cargo publish -p "$crate"
     printf '    waiting %ss for crates.io to index %s...\n' "$INDEX_WAIT" "$crate"
     sleep "$INDEX_WAIT"
-  fi
-done
+  done
+fi
 
 printf 'done.\n'

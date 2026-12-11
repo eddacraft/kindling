@@ -37,7 +37,7 @@ directory holds the in-repo developer and reference docs.
 - Process: [branching-strategy](guides/branching-strategy.md),
   [worktree-policy](guides/worktree-policy.md),
   [release-runbook](guides/release-runbook.md) (including the read-only
-  `scripts/release.py` evidence preflight), and
+  `scripts/release.mjs` evidence preflight), and
   [APFS benchmark report](guides/apfs-benchmark.md).
 
 ## Decisions

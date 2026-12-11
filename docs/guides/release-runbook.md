@@ -122,7 +122,7 @@ branch, tag, PR number or abbreviated SHA:
 
 ```bash
 git switch --detach <candidate-sha>
-python3 scripts/release.py preflight \
+node scripts/release.mjs preflight \
   --candidate /external/release-evidence/<candidate-sha>-candidate.json \
   --evidence /external/release-evidence/<candidate-sha>-evidence.json
 ```
@@ -138,10 +138,15 @@ Create `release-candidate.json` outside the worktree:
 ```
 
 `schema_version` must be the JSON integer exactly `1`; `true`, `1.0`,
-`"1"`, and every other value fail. Duplicate JSON keys are rejected in the
-candidate, evidence, and every package/plugin manifest read. The default
-command is `python3 scripts/release.py`; `--help` succeeds without a
+`1e0`, `"1"`, and every other value fail. Duplicate JSON keys are rejected in
+the candidate, evidence, and every package/plugin manifest read, including
+escaped-equivalent keys at every nesting level. The default command is
+`node scripts/release.mjs`; `--help` succeeds without a
 candidate. Missing or malformed files fail with an actionable message.
+
+The preflight is dependency-free Node ESM (`scripts/release.mjs`, Node >=24
+from `package.json` engines/`.nvmrc`). It does not invoke Python. The
+unrelated release-document and APFS benchmark checks remain Python.
 
 Retain both JSON files **outside the worktree**. A manifest that names the
 final candidate commit cannot be committed inside that same commit without
@@ -195,7 +200,7 @@ records additionally carry `head_sha` equal to the candidate.
 | `local_checks` | immutable | `recorded_at`, `evidence_ref`, and `checks` all `pass` for `cargo_fmt`, `cargo_clippy`, `cargo_build`, `cargo_test`, `schema_sync`, `pnpm_build`, `pnpm_type_check`, `pnpm_lint`, `pnpm_test`, `vsix_package`, `release_docs`. These are the existing section 1 commands; preflight only records their reported outcome and never executes them. |
 | `apfs_report` | external | `.github/workflows/apfs-benchmark.yml`; full `workflow_sha`; controller `workflow_ref: "refs/heads/main"` (GitHub's full `workflow_ref` form `eddacraft/kindling/.github/workflows/apfs-benchmark.yml@refs/heads/main` is accepted for the same ref; or a `controller_evidence` object with an immutable `ref` — full 40-hex or `refs/tags/...` — equal to `workflow_ref`, human `approved_by`, and a protected approval `reference`); `candidate_checkout_clean: true`, `report_valid: true`, `filesystem: "apfs"`, `durability_measured: true`, `run_count: 5`, `outcome: "not-applicable"`, `power_loss_proof: false`. The report must be for the exact candidate input. It is report-only: never an APFS threshold or a substitute for the ext4 gate. A local ref string cannot independently prove trusted controller provenance; that remains human evidence. Candidate binding stays the exact `candidate_sha`; optional `candidate_ref` must be non-placeholder and distinct from the controller ref. |
 | `packaged_crates_roundtrip` | immutable | `recorded_at`, `evidence_ref`, a distinct non-placeholder `roundtrip_ref` for the scratch-crate commit/restart/lookup transcript, `outcome: "pass"`, `crate_source: "packaged"`, all eight published crates, and `checks.package`, `commit`, `restart`, `lookup` all `pass`. The scratch crate must use `target/package`/a local registry, not workspace paths. A package list alone is not a round-trip. |
-| `publish_preflight` | immutable | `recorded_at`, `evidence_ref`, audit-only `command: "DRY_RUN=1 scripts/publish.sh"` (never executed), top-level `outcome: "pass"`, and `crates` with every one of the eight published crates recording `outcome: "pass"`. A blocked outcome (for example `reason: "missing-package"`) or a failure is not passed and blocks qualification; prerequisite resolution is manual, then rerun the dry-run and record new evidence. |
+| `publish_preflight` | immutable | `recorded_at`, `evidence_ref`, audit-only `command: "DRY_RUN=1 scripts/publish.sh"` (never executed), top-level `outcome: "pass"`, and `crates` with every one of the eight published crates recording `outcome: "pass"`. The command runs one `cargo publish --dry-run --workspace --exclude kindling-bench` on the pinned Cargo, covering all eight publishable crates and excluding the private benchmark harness. The dry-run does not publish or sleep, and every Cargo failure is a failed dry-run. It is candidate-bound immutable evidence: any candidate SHA/version change invalidates it, so rerun it on the new candidate. Its success is not a crates.io publication, a post-publish receipt, or release authorization. A blocked outcome (for example `reason: "missing-package"`) or a failure is not passed and blocks qualification; prerequisite resolution is manual, then rerun the dry-run and record new evidence. |
 | `failpoint_matrix` | external | `.github/workflows/failpoints.yml`; `head_sha` equal to the final candidate; `jobs.ubuntu`, `jobs.macos` and `jobs.windows-tcp` each with `conclusion: "success"` and `skipped: false`. The workflow's own job names (`failpoints (ubuntu-latest)`, `failpoints (macos-latest)`, `failpoints (windows tcp)`) are accepted. A push run, a partial matrix, or a skipped job fails. |
 | `plugin_upgrade` | immutable | `recorded_at`, `evidence_ref`, `binary_version` equal to the candidate, `plugin_version` and `marketplace_version` matching the two plugin manifests, and `checks.plugin_upgrade`, `session_end`, `compaction_or_resume` all `pass` with the candidate binary and installed plugin. |
 | `docs_qualification` | external | `observed_at`, `checked_by`, `evidence_ref`, and `checks` all `pass` for `release_docs`, `upgrade_notes`, `daemon_restart`, `bundle_compatibility`, `macos_durability_caveat`, `hosted_cli_reference`, `hosted_install_guide`, `readme_install`. |
@@ -270,7 +275,7 @@ The seven build targets are `x86_64-unknown-linux-gnu`,
 
 #### Built, qualified, published, verified
 
-| Stage | Meaning | Status in `release.py` |
+| Stage | Meaning | Status in `release.mjs` |
 | ----- | ------- | ------------------------- |
 | Built | A manual `release.yml` `workflow_dispatch` rehearsal completed all seven targets at the candidate and produced workflow artifacts only. | Checked by optional `candidate_build`; `built=not-recorded` when omitted, which does not block qualification. A valid build record is reported independently of unrelated record failures. Invalid candidate identity prevents `built=yes`. No Release upload. |
 | Qualified | Every required pre-publish record is present, fresh and bound to this candidate. | A structural local-evidence result only (`evidence_status=structurally-valid-unverified`). It is not independently observed truth, human identity proof, security acceptance authenticity, or release authorization. It does not authorize or perform publication. |
@@ -309,9 +314,10 @@ receipt without republishing; a missing, mismatched, stale or partial receipt
 is not verified. Repeat the keyed commit/restart/lookup round-trip against the
 crates installed from crates.io (separate from the pre-publish packaged
 round-trip), then check a clean `install.sh` install, a Homebrew install, and
-the downloaded VSIX's version in a clean editor profile. `release.py` does
+the downloaded VSIX's version in a clean editor profile. `release.mjs` does
 not read or enforce these receipts yet; they are manual evidence for the
-`verified` stage.
+`verified` stage. The pre-publish `publish_preflight` dry-run is not one of
+these receipts and cannot substitute for them.
 
 There is deliberately no publish or verify subcommand and no enforcement
 integration with `publish.sh` or the workflows. `publish.sh` remains the
@@ -459,7 +465,8 @@ server must already be on crates.io when the client publishes — this is why th
 server precedes the client (the order encoded in `scripts/publish.sh`).
 
 ```bash
-# Dry run (cargo publish --dry-run for every crate)
+# Whole-workspace dry run: all eight publishable crates, excluding the
+# private kindling-bench harness. One cargo invocation; no publish, no sleep.
 DRY_RUN=1 scripts/publish.sh
 
 # Real publish (pauses between crates so crates.io can index each one)
@@ -468,15 +475,21 @@ scripts/publish.sh
 
 Notes:
 
-- A dependent crate's `--dry-run` fails with "no matching package" until its
-  deps are actually on crates.io — that is expected for a not-yet-published
-  workspace and does not indicate a packaging problem. Record that crate's
-  `publish_preflight` outcome as `blocked` with `reason:
-  "missing-package"`: it is **not passed** and blocks qualification. Resolve
-  the prerequisite state manually, then rerun the dry-run and record new
-  evidence; preflight never runs `publish.sh` or resolves prerequisites.
-  `cargo package --list -p <crate>` is useful packaging diagnostics, but a
-  package list alone does not satisfy `packaged_crates_roundtrip`.
+- `DRY_RUN=1` runs `cargo publish --dry-run --workspace --exclude
+  kindling-bench`. The workspace form is the supported Cargo 1.100.1 path:
+  per-crate dry-runs can fail to select an unpublished workspace dependency
+  even when the publishable workspace packages correctly. The private
+  `kindling-bench` crate is excluded; the eight publishable crates are
+  covered together. Any Cargo failure, including a dependency-resolution,
+  missing-package, network, authentication, or packaging error, fails the
+  dry-run. Output is not pattern-matched into success.
+- A successful dry-run is not a published crate and does not create a
+  post-publish receipt. Record its result in the candidate-bound
+  `publish_preflight` evidence, then record real channel receipts separately
+  after the credential-gated publish. A candidate SHA/version change
+  requires new dry-run evidence. `cargo package --list -p <crate>` remains
+  useful packaging diagnostics, but a package list alone does not satisfy
+  `packaged_crates_roundtrip`.
 - If a publish fails partway, wait for indexing and re-run from the failed
   crate. crates.io does not allow republishing the same version — bump the
   workspace version and re-release the full set if needed.

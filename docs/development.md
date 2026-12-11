@@ -216,10 +216,25 @@ so in the PR description.
 ### Release
 
 See [guides/release-runbook.md](guides/release-runbook.md). Nothing publishes to
-npm. The read-only release evidence preflight is `scripts/release.py` (run
-`python3 scripts/release.py --help`); its synthetic fixture suite runs with
-the other script tests:
+npm. The read-only release evidence preflight is `scripts/release.mjs` (run
+`node scripts/release.mjs --help`). It is dependency-free Node ESM and requires
+Node >=24 (`package.json` engines and `.nvmrc`); it does not invoke Python. Its
+synthetic fixture suite runs with `node:test`:
+
+```sh
+node --test scripts/test_release.mjs
+```
+
+The unrelated release-document and APFS benchmark checks remain Python and run
+separately:
 
 ```sh
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
+```
+
+The release-process tests cover `scripts/publish.sh` with process mocks in the
+Node suite and `crates/kindling/tests/release_scripts.rs`; CI runs them with:
+
+```sh
+cargo test -p eddacraft-kindling --test release_scripts
 ```
