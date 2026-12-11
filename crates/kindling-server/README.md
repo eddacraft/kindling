@@ -2,7 +2,7 @@
 
 **Daemon runtime for kindling** — local-first memory for AI-assisted development.
 
-`kindling-server` provides the daemon used by the kindling CLI and Rust client. It exposes kindling memory over a local HTTP/1 API, using Unix domain sockets where available and a TCP fallback on Windows.
+`kindling-server` provides the daemon used by the kindling CLI and Rust client. It exposes kindling memory over a local HTTP/1 API, using Unix domain sockets where available and TLS over loopback TCP on Windows.
 
 Most users should not depend on this crate directly. Run the daemon with:
 

@@ -159,7 +159,10 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 
 **Responsibilities:**
 
-- HTTP/1 over UDS (TCP loopback fallback on Windows, with the ephemeral port published to a port file and a per-daemon bearer token required on every route except `/v1/health`).
+- HTTP/1 over UDS. The loopback TCP transport, used by default on Windows,
+  carries HTTP/1 over TLS. The port file advertises the ephemeral port, and an
+  atomically replaced sibling credential file holds the bearer and certificate.
+  Keep both files in a directory writable only by the daemon's user.
 - Per-project routing via the `X-Kindling-Project` header; one service instance cached per project. The header is routing only, never authorization.
 - Per-project concurrency (PERF-002): one read-write connection per project serializes every write (WAL single writer); endpoints that only read (`retrieve`, `observations/list`, `capsules/open`, `context/*`) run on a small pool of read-only connections (at most 4 per project, opened lazily after the writer has created and migrated the database), each inside one read transaction so a request sees a single consistent snapshot. A slow search therefore never blocks capture, and a read sees every write committed before it started. Database work runs on Tokio's blocking pool. The standalone `kindling serve` runtime uses two to four async workers, and a request stays counted as in flight until its database work finishes.
 - Single-owner OS file lock (`kindling.lock`, released by the OS if the daemon dies) with the PID in `kindling.pid` for display, socket mode `0600`, idle shutdown (default 30 minutes), cancellation-safe activity tracking.
@@ -521,7 +524,11 @@ kindling reads its home directory and daemon settings from the environment and t
 | Abandoned capsule idle   | `24` hours                                | `KINDLING_ABANDONED_CAPSULE_HOURS` (daemon, whole hours)    |
 | Daemonize                | off                                       | `kindling serve --daemonize`                                |
 
-On Windows the daemon falls back to TCP loopback in place of the UDS.
+On Windows the daemon uses TLS over loopback TCP. The Rust client verifies the
+daemon against the certificate in the local credential file before sending HTTP.
+A valid bearer is required for data routes. Anonymous TCP callers can probe
+`/v1/health` for capabilities. `storagePath` and `projects` are available to
+authenticated TCP callers and Unix socket callers.
 
 ## Non-Goals (Explicit Out of Scope)
 

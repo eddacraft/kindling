@@ -104,6 +104,13 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 
 - Updated `serde_json` to 1.0.157 to address three RustSec advisories.
 
+- The loopback TCP daemon now uses TLS. Restart the daemon and upgrade TCP
+  clients and the daemon together, including on Windows. Unauthenticated TCP
+  health requests still report capabilities. Local storage and project metadata
+  require authentication.
+- Hook capture masks complete quoted credentials. Hook parse diagnostics report
+  an error category and location without echoing input values.
+
 - Updated the Vite test dependency to 8.3.8 to address five development-tooling
   advisories. Vite is used by Vitest during development (#278).
 

@@ -193,7 +193,23 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
         let mut de = serde_json::Deserializer::from_slice(&buf);
         HookInput::deserialize_lenient(&mut de)
             .and_then(|parsed| de.end().map(|()| parsed))
-            .map_err(|e| (label, format!("failed to parse stdin: {e}")))?
+            .map_err(|e| {
+                // A deserializer's error text can include the rejected input.
+                let category = match e.classify() {
+                    serde_json::error::Category::Io => "input error",
+                    serde_json::error::Category::Syntax => "invalid JSON",
+                    serde_json::error::Category::Data => "expected a hook object",
+                    serde_json::error::Category::Eof => "incomplete JSON",
+                };
+                (
+                    label,
+                    format!(
+                        "failed to parse stdin: {category} at line {} column {}",
+                        e.line(),
+                        e.column()
+                    ),
+                )
+            })?
     };
     if !ignored.is_empty() {
         eprintln!(

@@ -256,8 +256,8 @@ fn hook_subcommand_array_stdin_is_rejected() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("[kindling] UserPromptSubmit error: failed to parse stdin:"),
-        "expected the parse error on stderr, got {stderr:?}"
+        stderr.starts_with("[kindling] UserPromptSubmit error: failed to parse stdin: expected a hook object at line "),
+        "expected a fixed diagnostic category and location, got {stderr:?}"
     );
     let path = project_db_path(&daemon.kindling_home, REPO_ROOT);
     let stored = if path.exists() {

@@ -13,7 +13,9 @@ use kindling_client::{
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+#[path = "support/tls.rs"]
+mod tls;
+use tls::{TestListener, TestStream};
 
 const PROJECT: &str = "/tmp/kindling-client-test/daemon-instance";
 const A: &str = "0123456789abcdef0123456789abcdef";
@@ -33,15 +35,8 @@ fn client(dir: &Path) -> Client {
     })
 }
 
-async fn listener(dir: &Path) -> TcpListener {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::fs::write(dir.join("kindling.port"), port.to_string()).unwrap();
-    listener
-}
-
 /// Accept one connection and read one request (header and body).
-async fn request(listener: &TcpListener) -> (TcpStream, String) {
+async fn request(listener: &TestListener) -> (TestStream, String) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -75,7 +70,7 @@ async fn request(listener: &TcpListener) -> (TcpStream, String) {
     .expect("timed out waiting for the client request")
 }
 
-async fn assert_no_request(listener: &TcpListener) {
+async fn assert_no_request(listener: &TestListener) {
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
@@ -97,9 +92,10 @@ fn head(status: u16, instances: &[&str], content_length: usize) -> String {
     head
 }
 
-async fn reply(mut stream: TcpStream, status: u16, instances: &[&str], body: &str) {
+async fn reply(mut stream: TestStream, status: u16, instances: &[&str], body: &str) {
     let response = format!("{}{body}", head(status, instances, body.len()));
     stream.write_all(response.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
 }
 
 fn health_body(features: Value) -> String {
@@ -162,7 +158,7 @@ fn instance(observation: &DaemonObservation) -> Option<String> {
 /// Answer `count` health requests, one per entry, each with the given header
 /// values.
 fn serve_health(
-    listener: TcpListener,
+    listener: TestListener,
     headers: Vec<Vec<&'static str>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -178,7 +174,7 @@ fn serve_health(
 async fn generation_is_stable_for_one_id_and_rises_on_a_new_id_or_a_missing_header() {
     let dir = tempfile::tempdir().unwrap();
     let server = serve_health(
-        listener(dir.path()).await,
+        TestListener::bind(dir.path()).await,
         vec![vec![A], vec![A], vec![B], vec![], vec![], vec![B], vec![B]],
     );
     let client = client(dir.path());
@@ -215,7 +211,7 @@ async fn generation_is_stable_for_one_id_and_rises_on_a_new_id_or_a_missing_head
 #[tokio::test]
 async fn clones_share_one_tracker() {
     let dir = tempfile::tempdir().unwrap();
-    let server = serve_health(listener(dir.path()).await, vec![vec![A], vec![B]]);
+    let server = serve_health(TestListener::bind(dir.path()).await, vec![vec![A], vec![B]]);
     let client = client(dir.path());
     let clone = client.clone();
 
@@ -240,7 +236,7 @@ async fn a_transport_failure_without_a_response_records_nothing() {
     assert_eq!(client.daemon_observation().generation, 0);
 
     // A daemon that reads the request and closes without answering.
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         let (stream, _) = request(&listener).await;
         reply(stream, 200, &[A], &health_body(json!([]))).await;
@@ -258,12 +254,13 @@ async fn a_transport_failure_without_a_response_records_nothing() {
 #[tokio::test]
 async fn a_failed_body_read_still_records_the_head() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = request(&listener).await;
         // Declare a body longer than what is sent, then close.
         let response = format!("{}{{\"version\"", head(200, &[B], 100));
         stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
     });
     let client = client(dir.path());
     assert!(client.health().await.is_err());
@@ -276,7 +273,7 @@ async fn a_failed_body_read_still_records_the_head() {
 #[tokio::test]
 async fn the_status_only_fallback_records_the_head() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         let (mut stream, _) = request(&listener).await;
         // A bare 413 whose body never arrives: the keyed attempt falls back to
@@ -321,7 +318,7 @@ async fn the_header_must_be_one_short_token() {
 
     for (values, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let listener = listener(dir.path()).await;
+        let listener = TestListener::bind(dir.path()).await;
         let values_for_server = values.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = request(&listener).await;
@@ -340,7 +337,7 @@ async fn the_header_must_be_one_short_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_observed_support_check_reports_its_own_response_while_a_clone_records() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let (head_sent_tx, head_sent_rx) = tokio::sync::oneshot::channel();
     let (clone_done_tx, clone_done_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
@@ -395,7 +392,7 @@ async fn the_observed_support_check_reports_its_own_response_while_a_clone_recor
 #[tokio::test]
 async fn the_observed_support_check_matches_the_plain_one() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         let (stream, _) = request(&listener).await;
         reply(stream, 200, &[], &health_body(json!([]))).await;
@@ -411,7 +408,7 @@ async fn the_observed_support_check_matches_the_plain_one() {
 #[tokio::test]
 async fn recovery_sends_exactly_two_requests_across_an_identity_change() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         // The first attempt is ambiguous (a 502 from instance A); recovery is
         // answered by a replacement, instance B.

@@ -120,9 +120,10 @@ demonstrate the finding.
 Keyed generic events (`generic-event@1`, from 0.5.0) carry opaque payloads that
 downstream apps store through the daemon. Their trust boundary:
 
-- **Same user only.** The daemon's socket is mode `0600` in a `0700` directory.
-  The `X-Kindling-Project` header routes a request to a project database; it
-  does not authenticate the caller.
+- **Same-user access.** The daemon's socket is mode `0600` in a `0700` directory.
+  The loopback TCP transport requires TLS and a per-daemon bearer for data
+  access. Keep the rendezvous files in a user-controlled directory. The
+  `X-Kindling-Project` header routes a request to a project database.
 - **Plaintext.** Payloads are stored unencrypted, and exported unencrypted in
   `"2.0"` bundles.
 - **The detector is best effort.** `GenericEventDetector` rejects a payload,

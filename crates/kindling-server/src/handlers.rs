@@ -14,7 +14,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::Json;
+use axum::{Extension, Json};
 use kindling_service::AppendObservationOptions;
 use kindling_types::{
     build_capability, Capsule, ListObservationsRequest, ListObservationsResult, Pin,
@@ -127,19 +127,35 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// `GET /v1/health` — capability handshake plus touched project ids.
-/// Requires no project header.
-pub async fn health(State(state): State<AppState>) -> Json<Value> {
+/// Set by the TCP bearer gate when a health request is anonymous.
+#[derive(Clone)]
+pub(crate) struct PublicHealth;
+
+/// `GET /v1/health` — capability handshake. Local metadata is returned over
+/// a Unix socket or to a bearer-authenticated TCP caller.
+pub(crate) async fn health(
+    State(state): State<AppState>,
+    public: Option<Extension<PublicHealth>>,
+) -> Json<Value> {
+    let storage_path = if public.is_some() {
+        String::new()
+    } else {
+        state.kindling_home().display().to_string()
+    };
     let capability = build_capability(
         env!("CARGO_PKG_VERSION"),
         kindling_store::wire_version(),
-        state.kindling_home().display().to_string(),
+        storage_path,
     )
     .with_schema_revision(kindling_store::schema_revision())
     .with_features(vec![crate::generic_events::capability_feature(&state)]);
     let mut body = serde_json::to_value(capability).expect("capability serializes");
     if let Some(obj) = body.as_object_mut() {
-        obj.insert("projects".to_string(), json!(state.known_project_ids()));
+        if public.is_some() {
+            obj.remove("storagePath");
+        } else {
+            obj.insert("projects".to_string(), json!(state.known_project_ids()));
+        }
     }
     Json(body)
 }

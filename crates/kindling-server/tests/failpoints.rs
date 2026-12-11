@@ -8,7 +8,7 @@
 //! [`kindling_service::FAILPOINT_EXIT_CODE`] at that point. The daemon uses
 //! its platform transport: a Unix socket, or loopback TCP on Windows.
 //!
-//! The requests are plain HTTP/1 written here, not `kindling-client`: a
+//! The requests are written here instead of using `kindling-client`: a
 //! versioned dev-dependency on the client would form a publish cycle with the
 //! client's own dev-dependency on this crate. A request the daemon dies
 //! during gets no response, which `kindling-client` reports as
@@ -140,12 +140,27 @@ fn connect(home: &Path) -> Option<(Box<dyn Stream>, Option<String>)> {
             .trim()
             .parse()
             .ok()?;
-        let token = std::fs::read_to_string(home.join("kindling.token")).ok()?;
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{self, pki_types::ServerName};
+
+        let credentials = std::fs::read_to_string(home.join("kindling.token")).ok()?;
+        let mut lines = credentials.lines();
+        assert_eq!(lines.next()?, "kindling-tls-v1");
+        let token = lines.next()?.to_owned();
+        let mut roots = rustls::RootCertStore::empty();
+        let cert = STANDARD.decode(lines.next()?).ok()?;
+        roots.add(cert.into()).ok()?;
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let tls = rustls::ClientConnection::new(Arc::new(config), name).ok()?;
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        Some((Box::new(stream), Some(token.trim().to_string())))
+        Some((Box::new(rustls::StreamOwned::new(tls, stream)), Some(token)))
     }
 }
 
@@ -164,7 +179,10 @@ fn request(home: &Path, method: &str, path: &str, body: Option<&Value>) -> Reply
         head.push_str(&format!("authorization: Bearer {token}\r\n"));
     }
     head.push_str("\r\n");
-    if stream.write_all(head.as_bytes()).is_err() || stream.write_all(body.as_bytes()).is_err() {
+    if stream.write_all(head.as_bytes()).is_err()
+        || stream.write_all(body.as_bytes()).is_err()
+        || stream.flush().is_err()
+    {
         return Reply::Unreachable;
     }
     let mut raw = Vec::new();

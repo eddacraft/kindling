@@ -28,10 +28,11 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
@@ -42,6 +43,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio_rustls::{
+    rustls::{self, pki_types::CertificateDer, pki_types::ServerName},
+    TlsConnector,
+};
 
 use crate::config::{append_spawn_log, ClientConfig, Spawner, Transport};
 use crate::error::ClientError;
@@ -186,18 +191,24 @@ async fn request_inner(
                 cfg.effective_spawn_log_path().as_deref(),
             )
             .await?;
-            // Loopback TCP has no per-user boundary, so the daemon requires a
-            // per-daemon bearer secret on every non-health request (KINTEG-010).
-            // The secret lives in an owner-only sibling of the port file, written
-            // by the daemon before it binds — so it exists once we can connect.
-            // Read it best-effort: a missing token yields a 401 from the daemon
-            // (surfaced as a normal error) rather than a panic here.
-            let token =
-                read_optional_token(&token_path_for(&cfg.port_path), setup_deadline).await?;
+            let (token, connector) =
+                read_tcp_credentials(&token_path_for(&cfg.port_path), setup_deadline).await?;
+            // Authentication is on the same TLS connection that carries the
+            // HTTP request. A stale or wrong listener receives no HTTP bytes.
+            let stream = within_budget(
+                setup_deadline,
+                connector.connect(
+                    ServerName::try_from("localhost").expect("valid name"),
+                    stream,
+                ),
+            )
+            .await
+            .map_err(|_| ClientError::Unavailable("TCP daemon TLS handshake timed out".into()))?
+            .map_err(|err| ClientError::Unavailable(format!("verifying TCP daemon: {err}")))?;
             send_http(
                 stream,
                 req,
-                token.as_deref(),
+                Some(&token),
                 tracker,
                 request_timeout,
                 progress,
@@ -210,8 +221,7 @@ async fn request_inner(
 /// Token-file path for a given port-file rendezvous.
 ///
 /// The conventional default `kindling.port` keeps its stable legacy token
-/// filename (`kindling.token`) so existing daemons and clients keep agreeing
-/// across an upgrade. Any other rendezvous appends `.token` to the full
+/// filename (`kindling.token`). Any other rendezvous appends `.token` to the full
 /// filename: distinct custom files (`tenant-a.port`, `tenant-a.rendezvous`)
 /// can never share a credential, and a file already named `*.token` cannot map
 /// onto itself. Mirrors the daemon's `token_path_for` so both agree without a
@@ -335,8 +345,8 @@ where
             builder = builder.header(PROJECT_HEX_HEADER, hex_encode(p.as_bytes()));
         }
     }
-    // TCP transport only: present the per-daemon bearer secret. Harmless on the
-    // health route (the daemon ignores it there) and never sent over UDS.
+    // Only verified TCP connections carry a bearer, which also authorizes the
+    // local metadata in the health response.
     if let Some(token) = auth_token {
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
@@ -681,21 +691,49 @@ async fn read_setup_file(path: &Path, deadline: Instant) -> io::Result<String> {
     bounded_setup(deadline, move || std::fs::read_to_string(path)).await
 }
 
-/// Read the TCP bearer token without making a missing file fatal. A read that
-/// exceeds the setup budget is a connectivity failure: sending no token would
-/// turn it into a 401, which must not be mistaken for a daemon rejection.
-async fn read_optional_token(
+/// Load the bearer and the daemon's public certificate from one snapshot.
+async fn read_tcp_credentials(
     path: &Path,
     deadline: Instant,
-) -> Result<Option<String>, ClientError> {
-    match read_setup_file(path, deadline).await {
-        Ok(contents) => Ok(Some(contents.trim().to_string())),
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(ClientError::Unavailable(format!(
-            "reading daemon token {}: {e}",
+) -> Result<(String, TlsConnector), ClientError> {
+    let contents = read_setup_file(path, deadline).await.map_err(|err| {
+        ClientError::Unavailable(format!(
+            "reading TCP daemon credentials {}: {err}",
             path.display()
-        ))),
-        Err(_) => Ok(None),
+        ))
+    })?;
+    configured_tcp_credentials(&contents).ok_or_else(|| {
+        ClientError::Unavailable(format!(
+            "invalid TLS credentials at {}; restart the kindling daemon",
+            path.display()
+        ))
+    })
+}
+
+fn configured_tcp_credentials(contents: &str) -> Option<(String, TlsConnector)> {
+    let mut lines = contents.lines();
+    if lines.next()? != "kindling-tls-v1" {
+        return None;
     }
+    let token = lines.next()?;
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let der = STANDARD.decode(lines.next()?).ok()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(der)).ok()?;
+    // Choose the provider locally so an embedding process cannot change it.
+    #[allow(deprecated, reason = "classical TLS for the local transport")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Some((token.to_string(), TlsConnector::from(Arc::new(config))))
 }
 
 /// Best-effort spawn diagnostics detached from the call. Short-lived callers
@@ -842,27 +880,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_token_read_is_unavailable_not_a_missing_token() {
-        // A token read that cannot finish inside the setup budget must be a
-        // connectivity failure, not a missing token: sending without one
-        // would turn into a 401 and could stop the event being spooled.
+    async fn expired_credential_read_is_unavailable() {
         let path = Path::new("/definitely/not/read/kindling.token");
         let deadline = Instant::now() - Duration::from_secs(1);
-        let err = read_optional_token(path, deadline).await.unwrap_err();
-        assert!(
-            matches!(err, ClientError::Unavailable(_)),
-            "expected a connectivity failure, got {err:?}"
-        );
+        let err = read_tcp_credentials(path, deadline)
+            .await
+            .err()
+            .expect("no credentials");
+        assert!(matches!(err, ClientError::Unavailable(_)));
     }
 
     #[tokio::test]
-    async fn missing_token_file_is_best_effort() {
+    async fn missing_and_legacy_tcp_credentials_are_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kindling.token");
-        let token = read_optional_token(&path, Instant::now() + Duration::from_secs(1))
-            .await
-            .expect("a missing token is not a transport failure");
-        assert_eq!(token, None);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(matches!(
+            read_tcp_credentials(&path, deadline).await,
+            Err(ClientError::Unavailable(_))
+        ));
+        std::fs::write(&path, "a".repeat(64)).unwrap();
+        assert!(matches!(
+            read_tcp_credentials(&path, deadline).await,
+            Err(ClientError::Unavailable(_))
+        ));
     }
 
     #[tokio::test]

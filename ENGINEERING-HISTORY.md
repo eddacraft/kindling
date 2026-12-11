@@ -1133,6 +1133,17 @@ at each release; older distribution approaches may now be superseded.
   [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
   [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html).
 
+- **Authenticated loopback transport.** The daemon publishes a fresh TLS
+  certificate and bearer together in a sibling credential file. The client
+  trusts that certificate for the request connection before sending any HTTP
+  bytes. Credential rotation installs a new file atomically, with Unix
+  owner-only permissions from creation. An anonymous `/v1/health` response
+  omits `storagePath` and `projects`. Authenticated TCP clients and Unix socket
+  clients continue to receive both fields.
+- **Hook input confidentiality.** The hook masker consumes quoted assignments
+  through the closing delimiter, or to the end of input for an incomplete
+  quoted value. Stdin parse errors format only a fixed category and position.
+
 - **Vite test tooling upgraded (PR #278).** The workspace uses Vite 8.3.8
   with Vitest 5.1.1, moving outside the five Vite advisory ranges affecting
   7.3.5. Vite brings Rolldown 1.2.19 and the Rollup override is removed.

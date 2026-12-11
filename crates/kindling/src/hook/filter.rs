@@ -1,4 +1,4 @@
-//! Content filtering — a byte-for-byte port of the **adapter** filter at
+//! Content filtering, based on the **adapter** filter at
 //! `packages/kindling-adapter-claude-code/src/claude-code/filter.ts`.
 //!
 //! # Why not `kindling-filter`?
@@ -49,20 +49,68 @@ pub const MAX_RESULT_LENGTH: usize = 10_000;
 /// filter port.
 const SKIP_RESULT_TOOLS: &[&str] = &["WebSearch"];
 
+const SECRET_ASSIGNMENT_KEY: &str = concat!(
+    r#"['"]?(?:[A-Za-z0-9_-]*(?:api[-_]?key|apikey|token|secret|password|passwd|pwd)[A-Za-z0-9_-]*"#,
+    r#"|(?:private|access|auth|client|signing|encryption|ssh|master)[-_]?key)['"]?"#,
+);
+
+// An unfinished quote or escape consumes through end of input so only
+// the redaction marker survives.
+const DOUBLE_QUOTED_FRAGMENT: &str = r#""(?:\\[\s\S]|[^"\\])*(?:"|\\?\z)"#;
+const SINGLE_QUOTED_TEXT_FRAGMENT: &str = r#"'(?:\\[\s\S]|[^'\\])*(?:'|\\?\z)"#;
+const SINGLE_QUOTED_SHELL_FRAGMENT: &str = r#"'[^']*(?:'|\z)"#;
+const ESCAPED_FRAGMENT: &str = r"\\(?:[\s\S]|\z)";
+
+fn protected_assignment_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Structural punctuation separates free-form assignments, including
+        // adjacent JSON fields. Inside quotes it is part of the value.
+        let bare = r#"[^\s'"\\,;|&()<>{}\[\]]"#;
+        let protected = format!(
+            "(?:{DOUBLE_QUOTED_FRAGMENT}|{SINGLE_QUOTED_TEXT_FRAGMENT}|{ESCAPED_FRAGMENT})"
+        );
+        // Let the URL sanitizer handle URL spans that start before a key.
+        // A value that encloses a URL still matches from its assignment key.
+        Regex::new(&format!(
+            r"(?:{})|(?i:(?P<key>{SECRET_ASSIGNMENT_KEY})\s*[:=]\s*{bare}*{protected}(?:{protected}|{bare})*)",
+            url_in_text_regex().as_str()
+        ))
+        .expect("protected assignment regex compiles")
+    })
+}
+
+/// Mask full quoted and escaped values while the original delimiters are intact.
+fn mask_protected_assignments(content: &str) -> std::borrow::Cow<'_, str> {
+    redact_assignments(protected_assignment_regex(), content)
+}
+
+fn redact_assignments<'a>(pattern: &Regex, content: &'a str) -> std::borrow::Cow<'a, str> {
+    pattern.replace_all(content, |caps: &regex::Captures<'_>| {
+        let Some(key) = caps.name("key") else {
+            return caps[0].to_owned();
+        };
+        let prefix = caps.name("pre").map_or("", |pre| pre.as_str());
+        format!("{prefix}{}=[REDACTED]", key.as_str())
+    })
+}
+
 /// The adapter's `SECRET_PATTERNS`, in application order.
 ///
 /// These differ from the plugin filter's patterns (which `kindling-filter`
-/// uses); they are transcribed verbatim from `filter.ts`. The Rust `regex`
-/// crate has no lookahead, so the "generic API token" pattern
+/// uses). The assignment rule recognizes quoted values and escaped
+/// delimiters. The "generic API token" pattern
 /// (`\b(?=…)(?=…)[A-Za-z0-9]{32,}\b`) is rewritten without lookahead into an
 /// equivalent that matches a 32+ alphanumeric run containing at least one digit
 /// and at least one letter (see `GENERIC_TOKEN`).
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
+        let assignment = format!(
+            r#"(?i){SECRET_ASSIGNMENT_KEY}\s*[:=]\s*(?:\[REDACTED(?:_SECRET)?\](?P<separator>[\s,;|&()<>{{}}\[\]]|\z)|[^\s'"]+)"#
+        );
         [
-            // API keys and tokens: key/value assignments (including prefixed/suffixed key names).
-            r#"(?i)['"]?(?:[A-Za-z0-9_-]*(?:api[-_]?key|apikey|token|secret|password|passwd|pwd)[A-Za-z0-9_-]*|(?:private|access|auth|client|signing|encryption|ssh|master)[-_]?key)['"]?\s*[:=]\s*['"]?[^\s'"]+['"]?"#,
+            assignment.as_str(),
             // AWS keys.
             r#"(?:AWS|aws)[-_]?(?:SECRET|secret)[-_]?(?:ACCESS|access)[-_]?(?:KEY|key)\s*[:=]\s*['"]?[A-Za-z0-9/+=]{40}['"]?"#,
             // Generic API tokens — see GenericToken below (lookahead-free).
@@ -106,6 +154,13 @@ fn generic_token_qualifies(s: &str) -> bool {
 /// True if the content matches any known secret pattern. Mirrors
 /// `containsSecrets`.
 pub fn contains_secrets(content: &str) -> bool {
+    protected_assignment_regex()
+        .captures_iter(content)
+        .any(|caps| caps.name("key").is_some())
+        || contains_simple_secrets(content)
+}
+
+fn contains_simple_secrets(content: &str) -> bool {
     for (idx, pattern) in secret_patterns().iter().enumerate() {
         if idx == GENERIC_TOKEN_IDX {
             if pattern
@@ -131,7 +186,10 @@ pub fn contains_secrets(content: &str) -> bool {
 /// This is a cleartext-logging sanitizer. CodeQL is taught that via
 /// `.github/codeql/extensions/kindling-rust`.
 pub fn mask_secrets(content: &str) -> String {
-    let mut masked = content.to_string();
+    mask_simple_secrets(mask_protected_assignments(content).into_owned())
+}
+
+fn mask_simple_secrets(mut masked: String) -> String {
     for (idx, pattern) in secret_patterns().iter().enumerate() {
         masked = pattern
             .replace_all(&masked, |caps: &regex::Captures<'_>| {
@@ -140,7 +198,11 @@ pub fn mask_secrets(content: &str) -> String {
                     // Not a real match for the lookahead-gated pattern: leave it.
                     return matched.to_string();
                 }
-                redact_secret_match(idx, matched)
+                let mut replacement = redact_secret_match(idx, matched);
+                if let Some(separator) = caps.name("separator") {
+                    replacement.push_str(separator.as_str());
+                }
+                replacement
             })
             .into_owned();
     }
@@ -173,9 +235,10 @@ pub fn truncate_content(content: &str, max_length: usize) -> String {
 /// URLs carrying credentials/queries/fragments, then truncate to `max_length`.
 /// Mirrors `filterContent` (with `maskSecrets` defaulting on).
 pub fn filter_content(content: &str, max_length: usize) -> String {
-    let url_clean = sanitize_urls_in_text(content);
-    let filtered = if contains_secrets(&url_clean) {
-        mask_secrets(&url_clean)
+    let protected = mask_protected_assignments(content);
+    let url_clean = sanitize_urls_in_text(&protected);
+    let filtered = if contains_simple_secrets(&url_clean) {
+        mask_simple_secrets(url_clean)
     } else {
         url_clean
     };
@@ -270,9 +333,11 @@ pub fn sanitize_urls_in_text(text: &str) -> String {
 fn command_assignment_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r#"(?:^|(?P<pre>[\s;|&(]))(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s'";|&)]+)+"#,
-        )
+        let bare = r#"[^\s'"\\;|&)]"#;
+        Regex::new(&format!(
+            r"(?:{})|(?:^|(?P<pre>[\s;|&(]))(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?:{DOUBLE_QUOTED_FRAGMENT}|{SINGLE_QUOTED_SHELL_FRAGMENT}|{ESCAPED_FRAGMENT}|{bare})+",
+            url_in_text_regex().as_str()
+        ))
         .expect("command assignment regex compiles")
     })
 }
@@ -285,9 +350,7 @@ pub fn sanitize_command_assignments(text: &str) -> String {
     if !text.contains('=') {
         return text.to_string();
     }
-    command_assignment_regex()
-        .replace_all(text, "${pre}${name}=[REDACTED]")
-        .into_owned()
+    redact_assignments(command_assignment_regex(), text).into_owned()
 }
 
 /// Extract the executable/command name from a shell command string, skipping
@@ -552,6 +615,71 @@ mod tests {
             !masked.contains("supersecretvalue123"),
             "plaintext secret must not remain"
         );
+    }
+
+    #[test]
+    fn quoted_assignments_mask_the_whole_value() {
+        for text in [
+            r#"password="two words" remaining"#,
+            r#"password='two words' remaining"#,
+            r#"password="word \" word" remaining"#,
+            r#"password='word \' word' remaining"#,
+            r#"password=start"middle words"'last words' remaining"#,
+            r#"password='two'\'' words' remaining"#,
+            r#"password="https://example.test/?x=part\" another word" remaining"#,
+        ] {
+            assert_eq!(
+                filter_content(text, MAX_CONTENT_LENGTH),
+                "password=[REDACTED] remaining"
+            );
+        }
+        let unfinished = "password=\"two words\nand another line\\";
+        assert_eq!(mask_secrets(unfinished), "password=[REDACTED]");
+        assert_eq!(
+            mask_secrets(r#"{"password":"two words","note":"kept"}"#),
+            r#"{"password"=[REDACTED],"note":"kept"}"#
+        );
+        assert_eq!(
+            mask_secrets("password=[REDACTED]suffix"),
+            "password=[REDACTED]"
+        );
+        assert_eq!(
+            filter_content(
+                r#"visit "https://example.test/?token=placeholder" then continue"#,
+                MAX_CONTENT_LENGTH
+            ),
+            r#"visit "https://example.test/" then continue"#
+        );
+    }
+
+    #[test]
+    fn tool_capture_sanitizes_adjacent_and_unfinished_assignment_fragments() {
+        use crate::hook::{map_capture, HookInput, HookType};
+
+        for (command, captured) in [
+            (
+                r#"SETTING=start"two words"'and more' next"#,
+                "$ SETTING=[REDACTED] next",
+            ),
+            (
+                r#"SETTING="first fragment"'unfinished fragment"#,
+                "$ SETTING=[REDACTED]",
+            ),
+            (r#"SETTING='bare\' next"#, "$ SETTING=[REDACTED] next"),
+            (
+                r#"tool "https://example.test/?a=example&token=placeholder" next"#,
+                r#"$ tool "https://example.test/" next"#,
+            ),
+        ] {
+            let input = HookInput {
+                tool_name: Some("Bash".into()),
+                tool_input: Some(json!({ "command": command })),
+                ..HookInput::default()
+            };
+            let observation = map_capture(HookType::PostToolUse, &input).unwrap();
+            assert!(observation.content.contains(captured));
+            assert!(!observation.content.contains(" fragment"));
+        }
     }
 
     #[test]
