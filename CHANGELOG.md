@@ -102,6 +102,9 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 
 ### Security
 
+- Redaction covers bracketed URLs and escaped shell assignment values.
+  Wrapped command capture drops an incomplete final token when truncating.
+
 - Updated `serde_json` to 1.0.157 to address three RustSec advisories.
 
 - The loopback TCP daemon now uses TLS. Restart the daemon and upgrade TCP

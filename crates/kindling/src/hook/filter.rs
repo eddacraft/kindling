@@ -297,7 +297,10 @@ fn strip_url_sensitive_parts(url: &str) -> String {
 fn url_in_text_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'"<>)\]]+"#).expect("url regex compiles")
+        // Keep bracketed IPv6 hosts intact while preserving closing brackets
+        // as boundaries elsewhere, including in redaction markers.
+        Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://(?:\[[0-9A-Fa-f:.]+\]|[^\s'"<>)\]])+"#)
+            .expect("url regex compiles")
     })
 }
 
@@ -615,6 +618,17 @@ mod tests {
             !masked.contains("supersecretvalue123"),
             "plaintext secret must not remain"
         );
+    }
+
+    #[test]
+    fn inline_url_sanitizer_preserves_bracketed_hosts() {
+        let text = "see http://[2001:db8::1]/path?query=example now";
+        assert_eq!(
+            sanitize_urls_in_text(text),
+            "see http://[2001:db8::1]/path now"
+        );
+        let clean = "see [http://[::1]/path] now";
+        assert_eq!(sanitize_urls_in_text(clean), clean);
     }
 
     #[test]
