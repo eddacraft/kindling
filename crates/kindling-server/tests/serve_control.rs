@@ -359,13 +359,14 @@ async fn the_instance_id_is_not_the_tcp_secret() {
         transport: kindling_server::Transport::Tcp,
         ..config(home.path())
     };
+    let token_path = config.port_path.with_extension("token");
     let (control, handle) = serve_control();
     let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
     assert!(tokio::time::timeout(Duration::from_secs(5), handle.ready())
         .await
         .unwrap());
     let id = handle.instance_id().unwrap();
-    let secret = std::fs::read_to_string(home.path().join("kindling.token")).unwrap();
+    let secret = std::fs::read_to_string(token_path).unwrap();
     let secret = secret.trim();
     assert!(!secret.is_empty());
     assert_ne!(id, secret);
