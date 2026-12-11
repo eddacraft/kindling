@@ -29,7 +29,8 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 ### Added
 
 - **Read-only release evidence preflight (proposed process hardening).**
-  `scripts/release.py` (standard library only) checks a candidate's full
+  `scripts/release.mjs` (dependency-free Node, run with
+  `node scripts/release.mjs preflight`) checks a candidate's full
   immutable SHA and version against an external local evidence manifest: an
   optional manual seven-target rehearsal build, ext4 gate, exact-SHA APFS
   report, the ordinary Rust/TypeScript/schema/VSIX/release-doc checks, a
@@ -113,25 +114,6 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 - **Claude Code gets one context block after compaction and on resume, with each pin listed once (#337, #361).** After compaction or on resume, the SessionStart hook used to inject two blocks, the session-start block and the pre-compact block, so every pinned item appeared twice. It now makes one request and injects one block: pinned items, recent activity, then a `## Session Summary` section with the latest session summary when there is one. Startup, `/clear`, fork and any other SessionStart source get exactly the same output as before. The PreCompact hook asks the summariser to keep the current task and next steps. `/v1/context/pre-compact` still returns pins and the latest summary for other callers.
   - `/v1/context/session-start` accepts an optional `source`. `compact` and `resume` add the summary section; any other value, or none, returns the same block as before. The Rust client gains `SessionStartContextOptions` and `Client::session_start_context_with`, and the TypeScript client's `sessionStartContext(maxResults, { source })` takes the same option. Existing calls are unchanged.
   - **Restart a running daemon after upgrading.** A daemon started by an older binary ignores `source`, so until it exits (after 30 idle minutes) or is restarted, compaction and resume inject the block without the session summary. Nothing is duplicated or wrong in the meantime.
-- **Release preflight tooling moved from Python to dependency-free Node
-  ESM.** `scripts/release.mjs` and `scripts/test_release.mjs` replace the two
-  Python files; the release-docs workflow sets up Node from `.nvmrc` and runs
-  `node --test scripts/test_release.mjs` before the remaining Python checks.
-  The Node port preserves fail-closed candidate/evidence binding, freshness,
-  explicit human dispositions/hold and UNVERIFIED boundaries, and adds
-  regression coverage for escaped-equivalent duplicate keys, integer lexical
-  form, finite numbers, own-key/prototype safety, malformed UTF-8, date
-  rollover/timezone parsing and CLI behavior. No product version changes and
-  no Python is invoked by the preflight or its tests.
-- **Release preflight timestamp parsing matches CPython 3.11–3.13 edge
-  semantics.** The dependency-free Node parser accepts a space before the
-  timezone where `datetime.fromisoformat` does (for example
-  `.123456 +00:00`), rejects 1–5 digit fractions followed by whitespace before
-  the zone (for example `.1\tZ`), and applies CPython's zero-offset special
-  case so `+00:00.5` and `-00:00.5` mean UTC rather than shifting the instant
-  by 500 ms. Differential regressions cover fraction lengths, ASCII
-  whitespace forms, extended/basic timestamps and zone forms; the preflight
-  and its tests still invoke no Python.
 - **Publish dry-run now uses one whole-workspace Cargo invocation.**
   `DRY_RUN=1 scripts/publish.sh` runs
   `cargo publish --dry-run --workspace --exclude kindling-bench`, covering all
