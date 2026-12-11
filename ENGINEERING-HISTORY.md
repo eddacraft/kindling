@@ -1298,6 +1298,7 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Spool lock files unlock before they close (`kindling-client`).** `FileLock::Held` now wraps a `HeldLock` whose `Drop` calls `File::unlock`. A lock file is opened close-on-exec, but a process another thread is spawning holds a duplicate of the descriptor until it execs. A `flock` lock belongs to the open file description, so closing our descriptor did not release the lock while that duplicate existed, and the next `try_lock` on a freshly opened descriptor returned `WouldBlock`, skipping the drain. This made `overloaded_daemon_never_dead_letters_an_entry` (and, less often, `poison_head_is_dead_lettered_after_three_failures`) fail when other tests in the binary spawned child processes: under 8-way parallel runs of `spool_process_lock`, about half the runs failed before and 64 of 64 passed after. An explicit unlock releases the lock for every copy of the description.
 - **Non-keyed client setup is bounded and off the runtime thread (#454).**
   `request_inner` (`crates/kindling-client/src/transport.rs`) now starts one
   setup deadline and passes it to the UDS and TCP connect paths and to the
