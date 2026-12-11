@@ -60,14 +60,15 @@ fn vocab(conn: &Connection, vocab_table: &str) -> Vec<String> {
         .unwrap()
 }
 
-/// `observations_fts` ranks exactly like a fresh FTS5 index over the
-/// non-redacted observations.
+/// The terms on which `observations_fts` disagrees with a freshly built FTS5
+/// index over the non-redacted observations, sorted and deduplicated. An empty
+/// list means the two indexes rank every shared term identically.
 ///
 /// FTS5's own `integrity-check` can't be used: it reports a selectively
 /// indexed external-content table as malformed even when it is healthy.
 /// Damage from a stray `'delete'` shows up as different (or NULL) `bm25`
 /// scores, so compare matches and scores term by term.
-fn assert_fts_consistent(conn: &Connection) {
+fn fts_disagreements(conn: &Connection) -> Vec<String> {
     conn.execute_batch(
         "DROP TABLE IF EXISTS temp.ref_fts;
          DROP TABLE IF EXISTS temp.ref_vocab;
@@ -81,22 +82,32 @@ fn assert_fts_consistent(conn: &Connection) {
     .unwrap();
     let ref_terms = vocab(conn, "temp.ref_vocab");
     let obs_terms = vocab(conn, "temp.obs_vocab");
-    let mut terms = ref_terms.clone();
+    let mut terms = ref_terms;
     terms.extend(obs_terms);
     terms.sort();
     terms.dedup();
     assert!(!terms.is_empty(), "expected some indexed terms");
+    let mut disagreements = Vec::new();
     for term in &terms {
-        assert_eq!(
-            hits(conn, "observations_fts", term),
-            hits(conn, "ref_fts", term),
-            "observations_fts disagrees with a fresh index for term {term:?}"
-        );
+        if hits(conn, "observations_fts", term) != hits(conn, "ref_fts", term) {
+            disagreements.push(term.clone());
+        }
     }
     conn.execute_batch(
         "DROP TABLE temp.obs_vocab; DROP TABLE temp.ref_vocab; DROP TABLE temp.ref_fts;",
     )
     .unwrap();
+    disagreements
+}
+
+/// `observations_fts` ranks exactly like a fresh FTS5 index over the
+/// non-redacted observations.
+fn assert_fts_consistent(conn: &Connection) {
+    let disagreements = fts_disagreements(conn);
+    assert!(
+        disagreements.is_empty(),
+        "observations_fts disagrees with a fresh index for terms {disagreements:?}"
+    );
 }
 
 /// No forgotten row is in the index (its `[redacted]` placeholder included).
@@ -240,11 +251,18 @@ fn damaged_revision_8_db(path: &Path) {
     seed(&conn);
     redact(&conn, "o1");
     redact(&conn, "o1");
-    // Prove the fixture is really damaged.
-    let damaged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_fts_consistent(&conn)
-    }));
-    assert!(damaged.is_err(), "fixture should start out damaged");
+    // Prove the fixture is really damaged: `observations_fts` disagrees with a
+    // fresh index for exactly these terms. The double forget sends FTS5 a
+    // `'delete'` for the row it already removed, so `alpha`, `beta` and
+    // `redact` (stemmed from the seeded `redacted`) rank with a NULL `bm25`
+    // score where a fresh index scores them, and the digit terms' scores shift
+    // because the phantom entries perturb `bm25`'s document statistics.
+    let disagreements = fts_disagreements(&conn);
+    assert_eq!(
+        disagreements,
+        ["0", "2", "3", "4", "alpha", "beta", "redact"],
+        "the double forget must corrupt exactly these terms"
+    );
 }
 
 /// The update and delete triggers are the guarded ones: each sends FTS5 a
