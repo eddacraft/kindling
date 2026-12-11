@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kindling_client::spool::SpoolConfig;
+use kindling_client::{default_port_path, default_socket_path, ClientConfig, Transport};
 use kindling_service::filter::sanitize_observation_with_evidence;
 use kindling_types::{Observation, ObservationInput};
 
@@ -48,12 +49,57 @@ pub(crate) fn hook_spool_path(project_root: &str) -> Option<PathBuf> {
     kindling_store::default_kindling_home().map(|home| hook_spool_path_in(&home, project_root))
 }
 
+/// The capture spool for a concrete daemon destination.
+///
+/// The historical default rendezvous keeps its stable filename so an upgrade
+/// replays its existing backlog. A non-default socket or TCP port gets a
+/// destination-qualified filename instead, preventing a backlog captured for
+/// one configured daemon from being replayed to another after configuration
+/// changes. Legacy custom-destination spools are deliberately left untouched:
+/// replaying an unbound backlog would be unsafe.
+pub(crate) fn hook_spool_path_for_client(client: &ClientConfig) -> Option<PathBuf> {
+    kindling_store::default_kindling_home().map(|home| {
+        let destination = match client.transport {
+            #[cfg(unix)]
+            Transport::Uds => format!("uds:{}", client.socket_path.display()),
+            Transport::Tcp => format!("tcp:{}", client.port_path.display()),
+        };
+        let default_destination = match client.transport {
+            #[cfg(unix)]
+            Transport::Uds => default_socket_path().map(|path| format!("uds:{}", path.display())),
+            Transport::Tcp => default_port_path().map(|path| format!("tcp:{}", path.display())),
+        };
+        hook_spool_path_for_destination_in(
+            &home,
+            &client.project_root,
+            &destination,
+            default_destination.as_deref() == Some(destination.as_str()),
+        )
+    })
+}
+
 /// `<kindling_home>/projects/<project id>/hook-spool.ndjson`.
 pub(crate) fn hook_spool_path_in(kindling_home: &Path, project_root: &str) -> PathBuf {
     kindling_home
         .join("projects")
         .join(kindling_store::project_id(project_root))
         .join(HOOK_SPOOL_FILE)
+}
+
+fn hook_spool_path_for_destination_in(
+    kindling_home: &Path,
+    project_root: &str,
+    destination: &str,
+    is_default_destination: bool,
+) -> PathBuf {
+    let project_dir = kindling_home
+        .join("projects")
+        .join(kindling_store::project_id(project_root));
+    if is_default_destination {
+        return project_dir.join(HOOK_SPOOL_FILE);
+    }
+    let destination_id = kindling_store::project_id(destination);
+    project_dir.join(format!("hook-spool-{destination_id}.ndjson"))
 }
 
 /// The capture hooks' spool configuration (see the module docs).
@@ -401,6 +447,24 @@ mod tests {
         // Not asserted: masking is not idempotent for every input, and this
         // corpus may or may not hit such a case. Printed for the record.
         eprintln!("second pass changed {changed} of 20000 generated inputs");
+    }
+
+    #[test]
+    fn non_default_destinations_never_share_a_capture_spool() {
+        let home = Path::new("/tmp/kindling-capture-spool-home");
+        let default = hook_spool_path_for_destination_in(
+            home,
+            ROOT,
+            "uds:/home/u/.kindling/kindling.sock",
+            true,
+        );
+        let first =
+            hook_spool_path_for_destination_in(home, ROOT, "uds:/run/kindling/first.sock", false);
+        let second =
+            hook_spool_path_for_destination_in(home, ROOT, "uds:/run/kindling/second.sock", false);
+        assert_eq!(default, hook_spool_path_in(home, ROOT));
+        assert_ne!(first, default);
+        assert_ne!(first, second);
     }
 
     #[test]

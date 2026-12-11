@@ -211,7 +211,7 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
     // project's hook spool, so an event the daemon can't take is kept and
     // replayed rather than dropped (#346).
     let output = if is_capture(hook_type) {
-        match capture_spool::hook_spool_path(&client.config().project_root) {
+        match capture_spool::hook_spool_path_for_client(client.config()) {
             Some(path) => {
                 let spooled =
                     SpooledClient::with_config(client, capture_spool::hook_spool_config(path));
