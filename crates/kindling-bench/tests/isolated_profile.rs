@@ -44,21 +44,21 @@ fn isolated_run_honours_a_customized_profile() {
     // The report keeps the customized profile...
     assert_eq!(report["profile"]["writeOperations"].as_u64(), Some(7));
 
-    // ...and the direct-service child actually ran the customized write count,
-    // not the preset's 200.
-    let direct = report["groups"]
-        .as_array()
-        .expect("groups array")
-        .iter()
-        .find(|group| group["name"] == "direct-service")
-        .expect("direct-service group");
-    let append = direct["metrics"]
-        .as_array()
-        .expect("metrics array")
-        .iter()
-        .find(|metric| metric["name"] == "append")
-        .expect("append metric");
-    assert_eq!(append["operationCount"].as_u64(), Some(7));
+    // ...and every isolated child that sizes its work from `write_operations`
+    // ran the customized count (7), not the "smoke" preset it would otherwise
+    // reconstruct from the name (200). Only `direct-service` (append) and
+    // `daemon` (spooled-append-warm) drive writes from `write_operations`; the
+    // remaining groups size their work from other profile fields.
+    for (group, metric) in [
+        ("direct-service", "append"),
+        ("daemon", "spooled-append-warm"),
+    ] {
+        assert_eq!(
+            metric_operation_count(&report, group, metric),
+            7,
+            "group '{group}' metric '{metric}' did not run the customized write count"
+        );
+    }
 }
 
 #[test]
@@ -86,6 +86,30 @@ fn help_lists_profile_json() {
         .arg("--help")
         .output()
         .expect("run --help");
+    assert!(
+        output.status.success(),
+        "--help must exit successfully, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let help = String::from_utf8_lossy(&output.stderr);
     assert!(help.contains("--profile-json JSON"), "help: {help}");
+}
+
+/// The `operationCount` of a named metric in a named group of a report.
+fn metric_operation_count(report: &serde_json::Value, group_name: &str, metric_name: &str) -> u64 {
+    let group = report["groups"]
+        .as_array()
+        .unwrap_or_else(|| panic!("report has no groups array"))
+        .iter()
+        .find(|group| group["name"] == group_name)
+        .unwrap_or_else(|| panic!("no group named '{group_name}'"));
+    let metric = group["metrics"]
+        .as_array()
+        .unwrap_or_else(|| panic!("group '{group_name}' has no metrics array"))
+        .iter()
+        .find(|metric| metric["name"] == metric_name)
+        .unwrap_or_else(|| panic!("group '{group_name}' has no metric '{metric_name}'"));
+    metric["operationCount"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("metric '{group_name}/{metric_name}' has no operationCount"))
 }
