@@ -26,6 +26,17 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 
 ### Added
 
+- **Read-only release evidence preflight.** `scripts/release.py` (standard
+  library only) checks a candidate's full immutable SHA and version against a
+  local evidence manifest: an optional manual seven-target rehearsal build,
+  ext4 gate, exact-SHA APFS report, packaged-crate round-trip, final-commit
+  manual failpoint matrix, plugin/upgrade/docs qualification, a human security
+  acceptance reference, and Josh's explicit release authorization. Missing,
+  stale, skipped, or wrong-candidate evidence fails closed. It never builds,
+  installs, fetches, publishes, or executes commands from evidence; tag,
+  GitHub Release, crates.io and Homebrew publication, and post-publish clean
+  installs remain manual.
+
 - **Published OpenCode and PocketFlow adapter fixtures (KINTEG-007).** `fixtures/hook-payloads/opencode.json` and `pocketflow.json`, with matching package copies and dedicated `@eddacraft/kindling/fixtures/opencode` and `@eddacraft/kindling/fixtures/pocketflow` exports, complete the adapter-fixture set. OpenCode cases run through `mapEvent`; PocketFlow cases run through the real `KindlingNode`/`KindlingFlow` lifecycle against a fake client. The consumer suite loads all three families, validates observation kinds and scopes, and round-trips them. The existing export-bundle compatibility guarantee remains in `docs/data-model.md`.
 
 - `kindling wrap -- <command>` runs a command, streams its output, and preserves its exit code. It records the command, exit code and bounded stdout/stderr as a searchable command observation.

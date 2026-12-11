@@ -216,4 +216,10 @@ so in the PR description.
 ### Release
 
 See [guides/release-runbook.md](guides/release-runbook.md). Nothing publishes to
-npm.
+npm. The read-only release evidence preflight is `scripts/release.py` (run
+`python3 scripts/release.py --help`); its synthetic fixture suite runs with
+the other script tests:
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+```
