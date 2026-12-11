@@ -21,10 +21,12 @@ import {
   actualPluginVersions,
   gitEnvironment,
   isJsonObject,
+  MAX_FUTURE_SKEW_MICROS,
   parseArgs,
   parseJson,
   parseTimestamp,
   pythonRepr,
+  RecordCheck,
   runGit as runGitMetadata,
   stringifyJson,
 } from './release.mjs';
@@ -1548,13 +1550,121 @@ test('timestamp parsing handles offsets, fractions, and zone rollover', () => {
     Number(parseTimestamp('2024-01-01T00:00:00+01:02.5')),
     utc - (62 * 60 * 1000 * 1000 + 500000),
   );
+  // CPython 3.11-3.13 return the UTC singleton whenever the offset's
+  // whole-second part is zero, discarding the fractional part for either sign.
+  for (const zone of [
+    '+00:00.5',
+    '-00:00.5',
+    '+00:00.000001',
+    '-00:00.000001',
+    '+00:00:00.5',
+    '+00.5',
+    '+0000.5',
+  ]) {
+    assert.equal(
+      Number(parseTimestamp(`2024-01-01T00:00:00${zone}`)),
+      utc,
+      zone,
+    );
+  }
   assert.equal(
-    Number(parseTimestamp('2024-01-01T00:00:00+00:00.5')),
-    utc - 500000,
+    Number(parseTimestamp('2024-01-01T00:00:00+00:00:01.5')),
+    utc - 1500000,
   );
   // Basic ISO forms accepted by datetime.fromisoformat.
   assert.equal(Number(parseTimestamp('20240101T000000Z')), utc);
   assert.equal(Number(parseTimestamp('2020-W53-7T00:00:00Z')), Date.UTC(2021, 0, 3) * 1000);
+});
+
+test('timestamp parsing matches CPython 3.11-3.13 fraction and whitespace forms', () => {
+  const base = Date.UTC(2026, 11, 11, 13, 42, 25) * 1000;
+  const whitespaceForms = [
+    '',
+    ' ',
+    '\t',
+    '\n',
+    '\v',
+    '\f',
+    '\r',
+    '\x1c',
+    '\x1d',
+    '\x1e',
+    '\x1f',
+  ];
+  const zoneForms = [
+    ['Z', 0],
+    ['+00:00', 0],
+    ['-00:00', 0],
+    ['+01:00', 3600 * 1000 * 1000],
+    ['-05:30', -(5 * 3600 + 30 * 60) * 1000 * 1000],
+  ];
+  const forms = [
+    { prefix: '2026-12-11T13:42:25', implicitBasic: false },
+    { prefix: '20261211T134225', implicitBasic: true },
+  ];
+  for (const { prefix, implicitBasic } of forms) {
+    const styles = [
+      (digits) => (digits === 0 ? '' : `.${'1'.repeat(digits)}`),
+      (digits) => (digits === 0 ? '' : `,${'1'.repeat(digits)}`),
+    ];
+    if (implicitBasic) {
+      styles.push((digits) => (digits === 0 ? '' : '1'.repeat(digits)));
+    }
+    for (const [styleIndex, style] of styles.entries()) {
+      for (let digits = 0; digits <= 9; digits += 1) {
+        const fraction = style(digits);
+        // In the implicit basic form CPython treats one trailing digit as a
+        // separator, not a fractional second.
+        const ignoredBasicDigit =
+          implicitBasic && styleIndex === 2 && digits === 1;
+        const fractionMicros =
+          digits === 0 || ignoredBasicDigit
+            ? 0
+            : Number(('1'.repeat(digits) + '000000').slice(0, 6));
+        for (const whitespace of whitespaceForms) {
+          for (const [zone, offsetMicros] of zoneForms) {
+            const value = `${prefix}${fraction}${whitespace}${zone}`;
+            // CPython 3.11-3.13 reject a 1-5 digit fraction followed by a
+            // character before the zone; no fraction or 6+ digits accept it.
+            const rejects =
+              whitespace !== '' && digits >= 1 && digits <= 5;
+            if (rejects) {
+              assert.throws(() => parseTimestamp(value), Error, value);
+            } else {
+              assert.equal(
+                Number(parseTimestamp(value)),
+                base + fractionMicros - offsetMicros,
+                value,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test('fractional zero offsets preserve freshness and future-skew boundaries', () => {
+  const now = BigInt(Date.UTC(2026, 0, 1)) * 1000n;
+  assert.equal(MAX_FUTURE_SKEW_MICROS, 5n * 60n * 1000000n);
+
+  const future = new RecordCheck(null, null, now, 7);
+  future.timestamp(
+    { observed_at: '2026-01-01T00:05:00-00:00.5' },
+    'observed_at',
+    'future_boundary',
+    true,
+  );
+  assert.deepEqual(future.errors, []);
+
+  const stale = new RecordCheck(null, null, now, 7);
+  stale.timestamp(
+    { observed_at: '2025-12-25T00:00:00+00:00.5' },
+    'observed_at',
+    'stale_boundary',
+    true,
+  );
+  assert.deepEqual(stale.errors, []);
 });
 
 test('timestamp parsing rejects non-finite-like and over-precise date garbage', () => {

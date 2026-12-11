@@ -26,6 +26,15 @@ ended with v0.4.0.
   form, finite numbers, own-key/prototype safety, malformed UTF-8, date
   rollover/timezone parsing and CLI behavior. No product version changes and
   no Python is invoked by the preflight or its tests.
+- **Release preflight timestamp parsing matches CPython 3.11–3.13 edge
+  semantics.** The dependency-free Node parser accepts a space before the
+  timezone where `datetime.fromisoformat` does (for example
+  `.123456 +00:00`), rejects 1–5 digit fractions followed by whitespace before
+  the zone (for example `.1\tZ`), and applies CPython's zero-offset special
+  case so `+00:00.5` and `-00:00.5` mean UTC rather than shifting the instant
+  by 500 ms. Differential regressions cover fraction lengths, ASCII
+  whitespace forms, extended/basic timestamps and zone forms; the preflight
+  and its tests still invoke no Python.
 - **Publish dry-run now uses one whole-workspace Cargo invocation.**
   `DRY_RUN=1 scripts/publish.sh` runs
   `cargo publish --dry-run --workspace --exclude kindling-bench`, covering all
@@ -33,8 +42,11 @@ ended with v0.4.0.
   fail to select an unpublished workspace dependency on Cargo 1.100.1.
   `kindling-bench` is private benchmarking tooling and is excluded. Real
   publication keeps the dependency-ordered loop, credential gate, indexing
-  pause, resumability and stop-on-failure behavior; the dry-run performs one
-  invocation, does not publish or sleep, and propagates every Cargo error.
+  pause and stop-on-failure behavior; it has no checkpoint, skip, or automatic
+  resume, so a partial publication requires the maintainer to resume manually
+  from the failed crate rather than rerunning the whole script. The dry-run
+  performs one invocation, does not publish or sleep, and propagates every
+  Cargo error.
   The audited `publish_preflight` evidence command remains
   `DRY_RUN=1 scripts/publish.sh`; its recorded outcome is still a dry-run
   result, not a crates.io publication or a release authorization.

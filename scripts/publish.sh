@@ -33,9 +33,10 @@
 #
 # Notes:
 #   * crates.io needs a short moment to index a freshly published crate before
-#     the next (dependent) crate can resolve it. We pause between publishes; if
-#     a dependent publish fails with "no matching package", wait and re-run from
-#     that crate.
+#     the next (dependent) crate can resolve it. We pause between publishes.
+#     A real run has no checkpoint or skip behavior: if a dependent publish
+#     fails with "no matching package", wait for indexing and resume manually
+#     from that crate; rerunning this script starts again at the first crate.
 #   * DRY_RUN=1 validates the publishable workspace as one unit with
 #     `cargo publish --dry-run --workspace --exclude kindling-bench`. This is
 #     the Cargo 1.100.1 supported form: per-crate dry-runs can fail to select

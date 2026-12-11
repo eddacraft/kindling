@@ -28,6 +28,21 @@ at each release; older distribution approaches may now be superseded.
   only subprocesses, with `GIT_OPTIONAL_LOCKS=0`. The release-docs workflow
   sets up Node from `.nvmrc`, runs the `node:test` suite, and keeps the
   unrelated Python release-doc and APFS checks.
+- **Release preflight timestamp parsing matches CPython 3.11–3.13 edge
+  semantics.** Differential testing against the removed Python
+  `datetime.fromisoformat` implementation found three port divergences: the
+  ASCII whitespace helper omitted space (U+0020), which CPython accepts before
+  a zone after a six-digit fraction; the whitespace-before-zone path accepted
+  1–5 digit fractions that CPython rejects; and a fractional timezone offset
+  with a zero whole-second part was applied instead of CPython's UTC-singleton
+  special case (`+00:00.5`/`-00:00.5` are UTC). The parser now tracks the time
+  fraction's digit count, permits the separator only for no fraction or six or
+  more digits, includes space in ISO whitespace, and discards the fractional
+  offset when the whole-second part is zero. Regressions enumerate fraction
+  lengths 0–9, comma/dot and implicit basic forms, all ASCII ISO whitespace
+  characters, and multiple zone forms; freshness and future-skew boundary
+  tests pin the zero-offset behavior. No Python runtime is used by the
+  preflight or its tests.
 - **Publish dry-run is a whole-workspace Cargo operation.** On Cargo 1.100.1
   the per-crate dry-run could pass `kindling-types` and then fail
   `kindling-store` with `failed to select a version for the requirement`
@@ -41,9 +56,11 @@ at each release; older distribution approaches may now be superseded.
   `no matching package` as success is removed: every Cargo failure now
   propagates. The dry-run is one invocation with no sleep and no real
   publish. The real path is unchanged: dependency order, crates.io
-  credential prerequisite, per-crate `cargo publish`, indexing sleep,
-  resumability from a failed crate, and `set -e` stop-on-failure. The
-  release-docs workflow exercises the script with process mocks; the
+  credential prerequisite, per-crate `cargo publish`, indexing sleep, and
+  `set -e` stop-on-failure. It has no checkpoint or skip state: a partial
+  real publication requires the maintainer to resume manually from the
+  failed crate, and rerunning the script starts again at `kindling-types`.
+  The release-docs workflow exercises the script with process mocks; the
   audited `publish_preflight` evidence command remains
   `DRY_RUN=1 scripts/publish.sh`, and a dry-run is never represented as a
   published/verified receipt.
