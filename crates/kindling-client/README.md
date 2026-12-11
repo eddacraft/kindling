@@ -4,7 +4,7 @@
 
 Use `kindling-client` when your Rust application, agent, editor extension or workflow tool needs to read and write kindling memory safely while other tools may be running at the same time.
 
-This is the recommended Rust SDK for most integrations. It is a thin async client that speaks HTTP/1 over a Unix domain socket (TCP fallback on Windows), auto-spawns the daemon on first use, and re-exports the domain types so you depend on this crate alone.
+This is the recommended Rust SDK for most integrations. It is a thin async client that speaks HTTP/1 over a Unix domain socket (TLS over loopback TCP on Windows), auto-spawns the daemon on first use, and re-exports the domain types so you depend on this crate alone.
 
 ## Install
 

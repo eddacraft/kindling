@@ -6,6 +6,8 @@
 //! transport error instead of hanging the caller.
 
 mod support;
+#[path = "support/tls.rs"]
+mod tls;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,7 +40,7 @@ fn stall_uds(listener: tokio::net::UnixListener) {
     });
 }
 
-fn stall_tcp(listener: tokio::net::TcpListener) {
+fn stall_tcp(listener: tls::TestListener) {
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -139,14 +141,8 @@ async fn stalled_uds_daemon_times_out_request_with_body() {
 #[tokio::test]
 async fn stalled_tcp_daemon_times_out() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind stalled TCP listener");
-    let port = listener.local_addr().unwrap().port();
+    stall_tcp(tls::TestListener::bind(dir.path()).await);
     let port_path = dir.path().join("kindling.port");
-    std::fs::write(&port_path, port.to_string()).unwrap();
-    std::fs::write(dir.path().join("kindling.token"), "test-token").unwrap();
-    stall_tcp(listener);
 
     let client = Client::with_config(config(
         dir.path().join("unused.sock"),

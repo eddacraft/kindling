@@ -77,6 +77,7 @@ pub mod inject;
 mod options;
 mod pid;
 mod state;
+mod tcp;
 
 pub use config::{ServerConfig, Transport, DEFAULT_IDLE_TIMEOUT};
 pub use error::{ApiError, ServerError};
@@ -218,8 +219,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Token-file path for a given port-file rendezvous.
 ///
 /// The conventional default `kindling.port` keeps its stable legacy token
-/// filename (`kindling.token`) so existing daemons and clients keep agreeing
-/// across an upgrade. Any other rendezvous appends `.token` to the full
+/// filename (`kindling.token`). Any other rendezvous appends `.token` to the full
 /// filename: distinct custom files (`tenant-a.port`, `tenant-a.rendezvous`)
 /// can never share a credential, and a file already named `*.token` cannot map
 /// onto itself. Both the daemon and the client derive it from the shared
@@ -241,10 +241,9 @@ fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
 /// request.
 ///
 /// `tcp_secret` carries the per-daemon bearer secret when serving over loopback
-/// TCP (KINTEG-010): when `Some`, every request except `GET /v1/health` must
-/// present `Authorization: Bearer <secret>` or it is rejected `401`. When `None`
-/// (the UDS path, where filesystem permissions are the per-user boundary), no
-/// bearer check is applied. The `X-Kindling-Project` header is routing only and
+/// TCP (KINTEG-010): when `Some`, a valid bearer authorizes data routes and
+/// the full health response. Anonymous health requests receive capabilities
+/// only. When `None` (UDS), socket permissions authorize all requests. The `X-Kindling-Project` header is routing only and
 /// is never treated as authorization.
 pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
     let activity = Arc::clone(state.activity());
@@ -328,24 +327,23 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
         // it runs OUTERMOST — an unauthenticated request is rejected before it
         // touches a handler. A no-op when `tcp_secret` is None (UDS path).
         .layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
+            move |mut req: axum::extract::Request, next: axum::middleware::Next| {
                 let tcp_secret = tcp_secret.clone();
                 async move {
                     if let Some(secret) = tcp_secret.as_deref() {
-                        // Health is the only unauthenticated route: it carries no
-                        // project data and is the client's contract-drift probe.
-                        if req.uri().path() != "/v1/health" {
-                            let presented = req
-                                .headers()
-                                .get(axum::http::header::AUTHORIZATION)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.strip_prefix("Bearer "));
-                            let ok = presented.is_some_and(|tok| {
-                                constant_time_eq(tok.as_bytes(), secret.as_bytes())
-                            });
-                            if !ok {
+                        let presented = req
+                            .headers()
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.strip_prefix("Bearer "));
+                        let authorized = presented.is_some_and(|token| {
+                            constant_time_eq(token.as_bytes(), secret.as_bytes())
+                        });
+                        if !authorized {
+                            if req.uri().path() != "/v1/health" {
                                 return axum::http::StatusCode::UNAUTHORIZED.into_response();
                             }
+                            req.extensions_mut().insert(handlers::PublicHealth);
                         }
                     }
                     next.run(req).await
@@ -413,6 +411,9 @@ async fn serve_with_state(
     state: AppState,
     mut control: ServeControl,
 ) -> Result<(), ServerError> {
+    if config.transport == Transport::Tcp {
+        tcp::prepare_rendezvous(&config.port_path)?;
+    }
     let _pid_guard = acquire_pid_lock(&config.pid_path)?;
     // One id per serve call, minted once this call owns the lock, so a daemon
     // that loses the lock race never has one (KINTEG-016).
@@ -582,21 +583,17 @@ async fn serve_on_tcp(
 ) -> Result<(), ServerError> {
     use tokio::net::TcpListener;
 
-    if let Some(parent) = config.port_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    // Publish the auth secret to an owner-only token file BEFORE binding, so by
-    // the time a client can discover the port (written after bind) the token it
-    // must present already exists. The client reads this same sibling file.
-    let token_path = token_path_for(&config.port_path);
-    write_owner_only(&token_path, secret.as_bytes())?;
-
+    let (acceptor, credentials) = tcp::identity(secret)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    std::fs::write(&config.port_path, port.to_string())?;
+    // The client can authenticate the TLS peer as soon as it discovers the port.
+    let token_path = token_path_for(&config.port_path);
+    tcp::publish_credentials(&token_path, credentials.as_bytes())?;
+    if let Err(err) = std::fs::write(&config.port_path, port.to_string()) {
+        let _ = remove_path_if_exists(&token_path);
+        return Err(err.into());
+    }
+    let listener = tcp::TlsListener::new(listener, acceptor);
     control.mark_ready();
 
     let idle_timeout = config.idle_timeout;
@@ -616,20 +613,6 @@ async fn serve_on_tcp(
     let _ = remove_path_if_exists(&config.port_path);
     let _ = remove_path_if_exists(&token_path);
     serve_result?;
-    Ok(())
-}
-
-/// Write `bytes` to `path`, restricted to the owning user. On Unix the file is
-/// created (or truncated) and chmod'd to `0600`; on other platforms it inherits
-/// the default ACLs of the per-user `~/.kindling` directory (best effort — the
-/// secret, not just the port, is what gates access).
-fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
     Ok(())
 }
 

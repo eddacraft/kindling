@@ -7,30 +7,36 @@
 //! Windows by the `windows-tcp` CI job), so exercising it here proves the full
 //! transport end-to-end without needing a Windows runner for the happy path.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use tokio_rustls::rustls::{self, pki_types::ServerName};
 
 use kindling_client::{CapsuleType, Client, ClientConfig, ScopeIds, Spawner, Transport};
 use kindling_server::{serve, ServerConfig, Transport as ServerTransport};
 
-/// Send one blocking HTTP/1.1 request over loopback TCP and return the response
-/// status code. Deliberately raw (no client crate) so the test controls exactly
-/// which headers are present — in particular whether the bearer token is sent.
-fn raw_status(
+/// Send one HTTP request over verified TLS with precisely controlled headers.
+fn raw_response(
     port: u16,
+    tls: &Arc<rustls::ClientConfig>,
     method: &str,
     path: &str,
     auth: Option<&str>,
     project: Option<&str>,
     body: &str,
-) -> u16 {
+) -> (u16, serde_json::Value) {
     use std::io::{Read, Write};
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
     // Bound the blocking read so a server that fails to close the connection
     // (despite the `connection: close` request header) fails the test instead of
     // hanging forever on `read_to_end`.
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("set read timeout");
+    let peer = ServerName::try_from("localhost").unwrap();
+    let session = rustls::ClientConnection::new(Arc::clone(tls), peer).unwrap();
+    let mut stream = rustls::StreamOwned::new(session, stream);
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nhost: kindling.local\r\n\
          content-type: application/json\r\nconnection: close\r\n"
@@ -43,6 +49,7 @@ fn raw_status(
     }
     req.push_str(&format!("content-length: {}\r\n\r\n{}", body.len(), body));
     stream.write_all(req.as_bytes()).expect("write request");
+    stream.flush().expect("flush request");
     let mut resp = Vec::new();
     if let Err(err) = stream.read_to_end(&mut resp) {
         // Keep whatever arrived before the error (e.g. the 5s read timeout) so
@@ -53,16 +60,17 @@ fn raw_status(
         );
     }
     let text = String::from_utf8_lossy(&resp);
-    let status_line = text.lines().next().unwrap_or("");
-    status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or_else(|| panic!("no status in response: {text:?}"))
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body = if body.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body).expect("JSON response")
+    };
+    (status, body)
 }
 
-/// Poll a side-channel file until it has content (the daemon writes the port
-/// after bind and the token before bind), within a short budget.
+/// Wait for the daemon to publish its rendezvous files.
 fn wait_for_file(path: &std::path::Path) -> String {
     for _ in 0..200 {
         if let Ok(s) = std::fs::read_to_string(path) {
@@ -102,20 +110,33 @@ fn tcp_transport_requires_bearer_secret() {
     let _server = runtime.spawn(async move { serve(server_config).await });
 
     let port: u16 = wait_for_file(&port_path).parse().expect("port is a number");
-    let token = wait_for_file(&token_path);
+    let credentials = wait_for_file(&token_path);
+    let mut lines = credentials.lines();
+    assert_eq!(lines.next(), Some("kindling-tls-v1"));
+    let token = lines.next().unwrap();
+    let cert = STANDARD.decode(lines.next().unwrap()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.into()).unwrap();
+    let tls = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
 
     let body = r#"{"kind":"message","content":"hi","scopeIds":{"sessionId":"s1"}}"#;
 
     // No bearer token → 401, even with a project header.
     assert_eq!(
-        raw_status(
+        raw_response(
             port,
+            &tls,
             "POST",
             "/v1/observations",
             None,
             Some("/proj/a"),
             body
-        ),
+        )
+        .0,
         401,
         "data request without the secret must be rejected"
     );
@@ -123,52 +144,64 @@ fn tcp_transport_requires_bearer_secret() {
     // A bogus project header without the secret still cannot read another
     // project's memory — the project header is routing, not authorization.
     assert_eq!(
-        raw_status(
+        raw_response(
             port,
+            &tls,
             "POST",
             "/v1/observations/list",
             None,
             Some("/proj/victim"),
             r#"{"scopeIds":{}}"#
-        ),
+        )
+        .0,
         401,
         "project header alone must not authorize access"
     );
 
     // The correct bearer token is accepted.
     assert_eq!(
-        raw_status(
+        raw_response(
             port,
+            &tls,
             "POST",
             "/v1/observations",
-            Some(&token),
+            Some(token),
             Some("/proj/a"),
             body
-        ),
+        )
+        .0,
         201,
         "data request with the secret must be accepted"
     );
 
     // A wrong token is rejected.
     assert_eq!(
-        raw_status(
+        raw_response(
             port,
+            &tls,
             "POST",
             "/v1/observations",
             Some("deadbeef"),
             Some("/proj/a"),
             body
-        ),
+        )
+        .0,
         401,
         "a wrong secret must be rejected"
     );
 
-    // Health needs no token (the contract-drift probe stays open).
-    assert_eq!(
-        raw_status(port, "GET", "/v1/health", None, None, ""),
-        200,
-        "health must not require the secret"
-    );
+    // Health continues to advertise capabilities without a valid bearer.
+    for auth in [None, Some("wrong-token")] {
+        let (status, public) = raw_response(port, &tls, "GET", "/v1/health", auth, None, "");
+        assert_eq!(status, 200);
+        assert_eq!(public["schemaVersion"], schema_version_u32());
+        assert!(public.get("storagePath").is_none());
+        assert!(public.get("projects").is_none());
+    }
+    let (status, private) = raw_response(port, &tls, "GET", "/v1/health", Some(token), None, "");
+    assert_eq!(status, 200);
+    assert_eq!(private["storagePath"].as_str(), home.to_str());
+    assert_eq!(private["projects"].as_array().unwrap().len(), 1);
 
     // The token file is owner-only on Unix.
     #[cfg(unix)]
@@ -248,5 +281,25 @@ fn tcp_transport_round_trip() {
             .expect("open_capsule over TCP");
         assert_eq!(capsule.intent, "tcp round trip");
         assert_eq!(capsule.kind, CapsuleType::Session);
+
+        // A stale certificate from a different daemon must fail during setup.
+        let path = home.join("kindling.token");
+        let credentials = std::fs::read_to_string(&path).unwrap();
+        let token = credentials.lines().nth(1).unwrap();
+        let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "kindling-tls-v1\n{token}\n{}\n",
+                STANDARD.encode(other.cert.der())
+            ),
+        )
+        .unwrap();
+        let err = client.health().await.unwrap_err();
+        assert!(matches!(
+            err,
+            kindling_client::ClientError::Unavailable(ref detail)
+                if detail.starts_with("verifying TCP daemon:")
+        ));
     });
 }

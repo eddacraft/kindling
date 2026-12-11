@@ -40,6 +40,10 @@ tower = "0.5"
 # OS CSPRNG for the per-daemon TCP auth secret (KINTEG-010). Raw bytes only;
 # no formatting/encoding pulled in.
 getrandom = "0.4"
+base64 = "0.22"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 serde_path_to_error = "0.1"
@@ -52,7 +56,6 @@ thiserror = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
-tempfile = "3"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = [
     "client",

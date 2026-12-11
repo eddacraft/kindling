@@ -8,7 +8,11 @@ use kindling_client::{
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+
+#[path = "support/tls.rs"]
+mod tls;
+use tls::{TestListener, TestStream};
 
 const PROJECT: &str = "/tmp/kindling-client-test/generic-events";
 
@@ -37,22 +41,15 @@ fn client(dir: &Path) -> Client {
     })
 }
 
-async fn listener(dir: &Path) -> TcpListener {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::fs::write(dir.join("kindling.port"), port.to_string()).unwrap();
-    listener
-}
-
 /// Read exactly one request, including its body. Closing the connection after
 /// this helper returns is an unambiguous failure after the send boundary.
-async fn request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
+async fn request(listener: &TestListener) -> (TestStream, String, Vec<u8>) {
     tokio::time::timeout(Duration::from_secs(5), read_request(listener))
         .await
         .expect("timed out waiting for the client request")
 }
 
-async fn read_request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
+async fn read_request(listener: &TestListener) -> (TestStream, String, Vec<u8>) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
@@ -84,15 +81,16 @@ async fn read_request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
     (stream, header, body)
 }
 
-async fn reply(mut stream: TcpStream, status: u16, body: &str) {
+async fn reply(mut stream: TestStream, status: u16, body: &str) {
     let response = format!(
         "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
 }
 
-async fn assert_no_request(listener: &TcpListener) {
+async fn assert_no_request(listener: &TestListener) {
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
@@ -178,13 +176,18 @@ async fn deadline_while_spawning_is_unavailable_and_never_sends() {
         result.expect("keyed request waited for the spawner").unwrap(),
         Err(AppendEventError::Unavailable { message }) if message == "attempt timed out"
     ));
-    assert_no_request(&listener).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "the abandoned call opened a connection"
+    );
 }
 
 #[tokio::test]
 async fn drop_after_send_replays_identical_bytes_and_returns_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let replay = receipt();
     let server = tokio::spawn(async move {
         let (stream, head, original) = request(&listener).await;
@@ -208,7 +211,7 @@ async fn drop_after_send_replays_identical_bytes_and_returns_receipt() {
 #[tokio::test]
 async fn non_receipt_non_conflict_recovery_results_are_indeterminate() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let statuses = [404, 413, 401, 409, 503, 507, 500];
     let server = tokio::spawn(async move {
         for status in statuses {
@@ -237,7 +240,7 @@ async fn non_receipt_non_conflict_recovery_results_are_indeterminate() {
 #[tokio::test]
 async fn deadline_after_send_replays_and_accepts_a_typed_conflict() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         // Keep the first connection open without responding.
         let (_first, _, original) = request(&listener).await;
@@ -268,20 +271,25 @@ async fn deadline_after_send_replays_and_accepts_a_typed_conflict() {
 #[tokio::test]
 async fn a_413_is_terminal_even_if_its_body_stalls() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         let (mut stream, _, _) = request(&listener).await;
         stream
             .write_all(b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 100\r\n\r\n")
             .await
             .unwrap();
-        // The next frame never arrives; wait for the client to close its socket.
+        stream.flush().await.unwrap();
+        // The next frame never arrives. Cancellation can drop the connection
+        // without waiting for a TLS close notification.
         let mut byte = [0; 1];
-        let count = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte))
+        let result = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut byte))
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(count, 0);
+        match result {
+            Ok(0) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            other => panic!("expected closed connection, received {other:?}"),
+        }
         assert_no_request(&listener).await;
     });
 
@@ -335,7 +343,7 @@ async fn terminal_negative_results_are_typed_and_never_spooled() {
         (path, before)
     };
 
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let cases = [
         (503, json!({"code":"store_busy"})),
         (500, json!({"code":"commit_failed"})),
@@ -437,7 +445,7 @@ async fn terminal_negative_results_are_typed_and_never_spooled() {
 #[tokio::test]
 async fn lookup_preserves_typed_results_without_retrying_failures() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let responses = [
         (200, r#"{"state":"notFound"}"#),
         (
@@ -490,7 +498,7 @@ async fn lookup_preserves_typed_results_without_retrying_failures() {
 #[tokio::test]
 async fn health_tolerates_unknown_entries_and_only_types_supported_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
         let limits = json!({
             "maxPayloadBytes":262_144,"maxKeyBytes":256,"maxSchemaNameBytes":128,
@@ -548,7 +556,7 @@ async fn forget_without_a_connection_is_unavailable() {
 #[tokio::test]
 async fn forget_maps_terminal_results_without_resending() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let redacted_body = redacted().to_string();
     let responses: Vec<(u16, String)> = vec![
         (200, redacted_body),
@@ -640,7 +648,7 @@ enum Ambiguous {
 #[tokio::test]
 async fn ambiguous_forget_resends_once_and_accepts_either_terminal_state() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let cases = [
         (Ambiguous::Indeterminate, redacted().to_string()),
         (Ambiguous::UnknownServerError, redacted().to_string()),
@@ -698,7 +706,7 @@ async fn ambiguous_forget_resends_once_and_accepts_either_terminal_state() {
 #[tokio::test]
 async fn a_forget_resend_that_is_not_terminal_is_indeterminate() {
     let dir = tempfile::tempdir().unwrap();
-    let listener = listener(dir.path()).await;
+    let listener = TestListener::bind(dir.path()).await;
     let resends: [(u16, &str); 7] = [
         (404, ""),
         (

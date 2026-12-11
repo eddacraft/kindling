@@ -542,8 +542,8 @@ async fn the_instance_id_is_not_the_tcp_secret() {
         .await
         .unwrap());
     let id = handle.instance_id().unwrap();
-    let secret = std::fs::read_to_string(token_path).unwrap();
-    let secret = secret.trim();
+    let credentials = std::fs::read_to_string(token_path).unwrap();
+    let secret = credentials.lines().nth(1).unwrap();
     assert!(!secret.is_empty());
     assert_ne!(id, secret);
     assert!(!secret.contains(&id) && !id.contains(secret));
