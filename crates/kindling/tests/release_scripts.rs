@@ -326,103 +326,225 @@ fn capture_reports_build_failure_even_when_later_pnpm_checks_pass() {
     assert!(npm.contains("[exit=1]"), "{npm}");
 }
 
-fn run_publish(stub_body: &str) -> Output {
+const EXPECTED_PUBLISH_CRATES: [&str; 8] = [
+    "kindling-types",
+    "kindling-store",
+    "kindling-provider",
+    "kindling-service",
+    "kindling-server",
+    "kindling-client",
+    "kindling-runtime",
+    "eddacraft-kindling",
+];
+
+fn cargo_stub(body: &str) -> String {
+    format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CARGO_LOG\"\n{body}")
+}
+
+struct PublishRun {
+    _tmp: TempDir,
+    out: Output,
+    cargo_calls: Vec<String>,
+    sleep_calls: Vec<String>,
+}
+
+fn run_publish(cargo_body: &str, extra_env: &[(&str, &str)]) -> PublishRun {
     let tmp = tempfile::tempdir().unwrap();
     let stub_dir = tmp.path().join("stub");
     fs::create_dir_all(&stub_dir).unwrap();
-    write_exec(&stub_dir.join("cargo"), stub_body);
+    let cargo_log = tmp.path().join("cargo.log");
+    let sleep_log = tmp.path().join("sleep.log");
+    write_exec(&stub_dir.join("cargo"), &cargo_stub(cargo_body));
+    write_exec(
+        &stub_dir.join("sleep"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SLEEP_LOG\"\nexit 0\n",
+    );
     let path = format!("{}:{}", stub_dir.display(), std::env::var("PATH").unwrap());
-    Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg(workspace_root().join("scripts/publish.sh"))
-        .env("DRY_RUN", "1")
         .env("PATH", path)
-        .output()
-        .expect("run publish.sh")
+        .env("CARGO_LOG", &cargo_log)
+        .env("SLEEP_LOG", &sleep_log)
+        .env("INDEX_WAIT", "0");
+    if !extra_env.iter().any(|(key, _)| *key == "DRY_RUN") {
+        command.env("DRY_RUN", "1");
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let out = command.output().expect("run publish.sh");
+    let read_lines = |path: &Path| {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    PublishRun {
+        _tmp: tmp,
+        out,
+        cargo_calls: read_lines(&cargo_log),
+        sleep_calls: read_lines(&sleep_log),
+    }
+}
+
+fn successful_cargo() -> String {
+    "printf 'cargo ok\\n'\nexit 0\n".to_string()
 }
 
 #[test]
-fn publish_dry_run_succeeds_when_every_crate_dry_run_succeeds() {
-    let out = run_publish("#!/bin/sh\necho \"dry-run ok $*\"\nexit 0\n");
+fn publish_workspace_covers_exactly_the_eight_publishable_crates() {
+    let script = fs::read_to_string(workspace_root().join("scripts/publish.sh")).unwrap();
+    let block = script
+        .split("CRATES=\"\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\"").next())
+        .expect("CRATES block");
+    let actual = block.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(actual, EXPECTED_PUBLISH_CRATES);
     assert!(
-        out.status.success(),
+        script.contains("cargo publish --dry-run --workspace --exclude kindling-bench"),
+        "{script}"
+    );
+    assert!(
+        !script.contains("cargo publish --dry-run -p"),
+        "per-crate dry-run must not be used: {script}"
+    );
+}
+
+#[test]
+fn publish_dry_run_is_one_workspace_invocation_without_sleep() {
+    let run = run_publish(&successful_cargo(), &[]);
+    assert!(
+        run.out.status.success(),
         "expected success, got {:?}\n{}",
-        out.status.code(),
-        combined(&out)
+        run.out.status.code(),
+        combined(&run.out)
     );
-    let text = combined(&out);
+    assert_eq!(
+        run.cargo_calls,
+        vec!["publish --dry-run --workspace --exclude kindling-bench"]
+    );
+    assert!(run.sleep_calls.is_empty(), "{:?}", run.sleep_calls);
+    let text = combined(&run.out);
     assert!(text.contains("done."), "{text}");
-    assert!(!text.contains("unexpected dry-run failure"), "{text}");
+    assert!(!text.contains("publish -p"), "{text}");
 }
 
 #[test]
-fn publish_dry_run_treats_missing_crates_io_deps_as_expected() {
-    let out = run_publish(
-        "#!/bin/sh\necho 'error: no matching package named `kindling-types` found' >&2\nexit 1\n",
+fn publish_dry_run_propagates_failed_to_select_version() {
+    let body = "printf 'error: failed to select a version for the requirement `kindling-types = \"^0.5.0\"`\\n' >&2\nexit 101\n";
+    let run = run_publish(body, &[]);
+    assert_eq!(run.out.status.code(), Some(101), "{}", combined(&run.out));
+    let text = combined(&run.out);
+    assert!(text.contains("failed to select a version"), "{text}");
+    assert!(!text.contains("done."), "{text}");
+    assert_eq!(
+        run.cargo_calls,
+        vec!["publish --dry-run --workspace --exclude kindling-bench"]
     );
-    assert!(
-        out.status.success(),
-        "dependency-resolution failures are expected until deps are on crates.io\n{}",
-        combined(&out)
-    );
-    let text = combined(&out);
-    assert!(
-        text.contains("may fail until its deps are on crates.io"),
-        "{text}"
-    );
-    assert!(text.contains("done."), "{text}");
+    assert!(run.sleep_calls.is_empty(), "{:?}", run.sleep_calls);
 }
 
 #[test]
-fn publish_dry_run_fails_on_unexpected_cargo_errors() {
-    let out = run_publish("#!/bin/sh\necho 'error: failed to compile crate' >&2\nexit 101\n");
-    assert!(
-        !out.status.success(),
-        "compile failures must not be converted into a successful dry-run\n{}",
-        combined(&out)
-    );
-    let text = combined(&out);
-    assert!(text.contains("unexpected dry-run failure"), "{text}");
-    assert!(text.contains("failed to compile crate"), "{text}");
+fn publish_dry_run_propagates_missing_package_errors() {
+    let body = "printf 'error: no matching package named `kindling-types` found\\n' >&2\nexit 1\n";
+    let run = run_publish(body, &[]);
+    assert!(!run.out.status.success(), "{}", combined(&run.out));
+    let text = combined(&run.out);
+    assert!(text.contains("no matching package"), "{text}");
     assert!(!text.contains("done."), "{text}");
 }
 
 #[test]
-fn publish_dry_run_does_not_mask_a_compile_error_after_an_expected_dep_miss() {
-    let out = run_publish(
-        r#"#!/bin/sh
-crate=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "-p" ]; then
-    crate="$arg"
-  fi
-  prev="$arg"
-done
-case "$crate" in
-  kindling-types)
-    echo "ok"
-    exit 0
-    ;;
-  kindling-store)
-    echo "error: no matching package named \`kindling-types\` found" >&2
-    exit 1
-    ;;
-  *)
-    echo "error: failed to compile $crate" >&2
-    exit 101
+fn publish_dry_run_propagates_network_and_auth_errors() {
+    let body =
+        "printf 'error: failed to get successful HTTP response: 403 Forbidden\\n' >&2\nexit 1\n";
+    let run = run_publish(body, &[]);
+    assert!(!run.out.status.success(), "{}", combined(&run.out));
+    let text = combined(&run.out);
+    assert!(text.contains("403 Forbidden"), "{text}");
+    assert!(!text.contains("done."), "{text}");
+}
+
+#[test]
+fn publish_dry_run_propagates_arbitrary_real_failures() {
+    let body = "printf 'error: simulated cargo failure\\n' >&2\nexit 42\n";
+    let run = run_publish(body, &[]);
+    assert_eq!(run.out.status.code(), Some(42), "{}", combined(&run.out));
+    let text = combined(&run.out);
+    assert!(text.contains("simulated cargo failure"), "{text}");
+    assert!(!text.contains("done."), "{text}");
+}
+
+#[test]
+fn real_publish_keeps_order_indexing_sleeps_and_no_workspace_shortcut() {
+    let run = run_publish(
+        &successful_cargo(),
+        &[("DRY_RUN", "0"), ("INDEX_WAIT", "7")],
+    );
+    assert!(
+        run.out.status.success(),
+        "expected success, got {:?}\n{}",
+        run.out.status.code(),
+        combined(&run.out)
+    );
+    let expected = EXPECTED_PUBLISH_CRATES
+        .iter()
+        .map(|crate_name| format!("publish -p {crate_name}"))
+        .collect::<Vec<_>>();
+    assert_eq!(run.cargo_calls, expected);
+    assert_eq!(run.sleep_calls, vec!["7"; 8]);
+    assert!(combined(&run.out).contains("done."));
+}
+
+#[test]
+fn real_publish_stops_at_the_failed_crate_without_later_sleeps() {
+    let body = r#"case "$*" in
+  *"publish -p kindling-service"*)
+    printf 'error: simulated publish failure\n' >&2
+    exit 42
     ;;
 esac
-"#,
+printf 'cargo ok\n'
+exit 0
+"#;
+    let run = run_publish(body, &[("DRY_RUN", "0"), ("INDEX_WAIT", "7")]);
+    assert_eq!(run.out.status.code(), Some(42), "{}", combined(&run.out));
+    assert_eq!(
+        run.cargo_calls,
+        vec![
+            "publish -p kindling-types",
+            "publish -p kindling-store",
+            "publish -p kindling-provider",
+            "publish -p kindling-service",
+        ]
     );
-    assert!(
-        !out.status.success(),
-        "an unexpected cargo error after an expected dep miss must still fail\n{}",
-        combined(&out)
+    assert_eq!(run.sleep_calls, vec!["7", "7", "7"]);
+    let text = combined(&run.out);
+    assert!(text.contains("simulated publish failure"), "{text}");
+    assert!(!text.contains("done."), "{text}");
+}
+
+#[test]
+fn real_publish_can_be_rerun_after_a_failure() {
+    let failing = r#"case "$*" in
+  *"publish -p kindling-service"*)
+    printf 'error: simulated publish failure\n' >&2
+    exit 42
+    ;;
+esac
+printf 'cargo ok\n'
+exit 0
+"#;
+    let first = run_publish(failing, &[("DRY_RUN", "0"), ("INDEX_WAIT", "0")]);
+    assert_eq!(first.out.status.code(), Some(42));
+    let second = run_publish(
+        &successful_cargo(),
+        &[("DRY_RUN", "0"), ("INDEX_WAIT", "0")],
     );
-    let text = combined(&out);
-    assert!(
-        text.contains("may fail until its deps are on crates.io"),
-        "{text}"
-    );
-    assert!(text.contains("unexpected dry-run failure"), "{text}");
+    assert!(second.out.status.success(), "{}", combined(&second.out));
+    assert_eq!(second.cargo_calls.len(), 8);
+    assert!(combined(&second.out).contains("done."));
 }

@@ -14,6 +14,31 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **Release preflight tooling moved from Python to dependency-free Node
+  ESM.** `scripts/release.mjs` and `scripts/test_release.mjs` replace the two
+  Python files; the release-docs workflow sets up Node from `.nvmrc` and runs
+  `node --test scripts/test_release.mjs` before the remaining Python checks.
+  The Node port preserves fail-closed candidate/evidence binding, freshness,
+  explicit human dispositions/hold and UNVERIFIED boundaries, and adds
+  regression coverage for escaped-equivalent duplicate keys, integer lexical
+  form, finite numbers, own-key/prototype safety, malformed UTF-8, date
+  rollover/timezone parsing and CLI behavior. No product version changes and
+  no Python is invoked by the preflight or its tests.
+- **Publish dry-run now uses one whole-workspace Cargo invocation.**
+  `DRY_RUN=1 scripts/publish.sh` runs
+  `cargo publish --dry-run --workspace --exclude kindling-bench`, covering all
+  eight publishable crates together instead of per-crate dry-runs that can
+  fail to select an unpublished workspace dependency on Cargo 1.100.1.
+  `kindling-bench` is private benchmarking tooling and is excluded. Real
+  publication keeps the dependency-ordered loop, credential gate, indexing
+  pause, resumability and stop-on-failure behavior; the dry-run performs one
+  invocation, does not publish or sleep, and propagates every Cargo error.
+  The audited `publish_preflight` evidence command remains
+  `DRY_RUN=1 scripts/publish.sh`; its recorded outcome is still a dry-run
+  result, not a crates.io publication or a release authorization.
+
 ## [0.5.0] - 2026-12-11
 
 ### Upgrade notes

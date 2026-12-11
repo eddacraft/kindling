@@ -13,6 +13,41 @@ at each release; older distribution approaches may now be superseded.
 
 ## [Unreleased]
 
+### Changed
+
+- **Release preflight is dependency-free Node ESM.** `scripts/release.mjs`
+  and `scripts/test_release.mjs` replace the two Python files without adding
+  dependencies or invoking Python. The Node implementation preserves the
+  fail-closed candidate/evidence contract while making the JavaScript-specific
+  boundaries explicit: a purpose-built scanner rejects duplicate decoded
+  keys (including escape equivalents) at every depth; integer tokens stay
+  distinct from `1.0`/`1e0`; booleans and non-finite values fail numeric
+  consumers; parsed objects use null prototypes/own-key access; input is
+  decoded as fatal UTF-8; and a calendar-aware timestamp parser replaces host
+  `Date` rollover. Fixed read-only `git rev-parse`/`status` calls remain the
+  only subprocesses, with `GIT_OPTIONAL_LOCKS=0`. The release-docs workflow
+  sets up Node from `.nvmrc`, runs the `node:test` suite, and keeps the
+  unrelated Python release-doc and APFS checks.
+- **Publish dry-run is a whole-workspace Cargo operation.** On Cargo 1.100.1
+  the per-crate dry-run could pass `kindling-types` and then fail
+  `kindling-store` with `failed to select a version for the requirement`
+  because the unpublished workspace dependency was not resolvable as a
+  published crate. `DRY_RUN=1 scripts/publish.sh` now executes one
+  `cargo publish --dry-run --workspace --exclude kindling-bench`, which
+  covers all eight publishable crates (`kindling-types`, `kindling-store`,
+  `kindling-provider`, `kindling-service`, `kindling-server`,
+  `kindling-client`, `kindling-runtime`, `eddacraft-kindling`) and excludes
+  the private benchmark harness. The previous regex that treated
+  `no matching package` as success is removed: every Cargo failure now
+  propagates. The dry-run is one invocation with no sleep and no real
+  publish. The real path is unchanged: dependency order, crates.io
+  credential prerequisite, per-crate `cargo publish`, indexing sleep,
+  resumability from a failed crate, and `set -e` stop-on-failure. The
+  release-docs workflow exercises the script with process mocks; the
+  audited `publish_preflight` evidence command remains
+  `DRY_RUN=1 scripts/publish.sh`, and a dry-run is never represented as a
+  published/verified receipt.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
