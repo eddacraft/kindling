@@ -17,7 +17,7 @@ kindling-runtime = { path = "../kindling-runtime" }
 kindling-service = { path = "../kindling-service" }
 kindling-types = { path = "../kindling-types" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 

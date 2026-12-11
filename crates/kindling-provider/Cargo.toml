@@ -20,7 +20,7 @@ workspace = true
 kindling-store = { path = "../kindling-store", version = "0.5.0" }
 kindling-types = { path = "../kindling-types", version = "0.5.0" }
 rusqlite = { version = "0.43", features = ["bundled"] }
-serde_json = "1"
+serde_json.workspace = true
 thiserror = "2"
 
 [dev-dependencies]

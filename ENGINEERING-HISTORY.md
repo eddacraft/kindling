@@ -1127,6 +1127,12 @@ at each release; older distribution approaches may now be superseded.
 
 ### Security
 
+- **JSON dependency floor.** The Rust workspace requires `serde_json` 1.0.157
+  or later, including in published crate dependency metadata.
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html),
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html).
+
 - **Vite test tooling upgraded (PR #278).** The workspace uses Vite 8.3.8
   with Vitest 5.1.1, moving outside the five Vite advisory ranges affecting
   7.3.5. Vite brings Rolldown 1.2.19 and the Rollup override is removed.
