@@ -23,6 +23,8 @@ SCHEMA_VERSION = 1
 REPOSITORY = "eddacraft/kindling"
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$")
+# Proposed configurable default for this process hardening, not a previously
+# ratified freshness policy. The owner must accept it before adoption.
 DEFAULT_MAX_OBSERVATION_AGE_DAYS = 7
 MAX_FUTURE_SKEW = datetime_module.timedelta(minutes=5)
 
@@ -62,13 +64,71 @@ DOC_CHECKS = (
     "hosted_install_guide",
     "readme_install",
 )
+# The four advisory identifiers are data-only review-scope keys. The evidence
+# file must never contain advisory details, conclusions or exploit material.
+SECURITY_ADVISORIES = (
+    "GHSA-jx2j-p2x6-3fwr",
+    "GHSA-r2h2-m43q-j62x",
+    "GHSA-cm97-gg6r-7v24",
+    "GHSA-5qfw-p5w5-5j9c",
+)
+SECURITY_REVIEW_TOPICS = {
+    "url_redaction": "URL redaction",
+    "shell_assignment_redaction": "shell-assignment redaction",
+    "capture_truncation": "capture truncation",
+    "windows_path_acl": "Windows path/ACL handling",
+    "credential_cleanup_ownership": "credential cleanup ownership",
+    "default_backlog_upgrade_transitions": (
+        "default-backlog upgrade transitions"
+    ),
+}
+QUALIFYING_DISPOSITIONS = ("accepted", "remediated", "not-applicable")
+BLOCKING_DISPOSITIONS = ("hold", "reject", "rejected")
+PLACEHOLDERS = frozenset(
+    {
+        "none", "n/a", "na", "tbd", "todo", "unknown", "ci", "automation",
+        "bot",
+    }
+)
+LOCAL_CHECK_COMMANDS = {
+    "cargo_fmt": "cargo fmt --all -- --check",
+    "cargo_clippy": "cargo clippy --all-targets --all-features -- -D warnings",
+    "cargo_build": "cargo build --release",
+    "cargo_test": "cargo test",
+    "schema_sync": "scripts/sync-vendored-schema.sh",
+    "pnpm_build": "pnpm run build",
+    "pnpm_type_check": "pnpm run type-check",
+    "pnpm_lint": "pnpm run lint",
+    "pnpm_test": "pnpm run test",
+    "vsix_package": (
+        "pnpm --filter @eddacraft/kindling-adapter-vscode run package "
+        "-- --out /tmp/kindling-vsix"
+    ),
+    "release_docs": (
+        "python3 scripts/check-release-docs.py --release-version <version>"
+    ),
+}
+PUBLISH_PREFLIGHT_COMMAND = "DRY_RUN=1 scripts/publish.sh"
+APFS_CONTROLLER_REF = "refs/heads/main"
+APFS_WORKFLOW_REF_PREFIX = (
+    f"{REPOSITORY}/.github/workflows/apfs-benchmark.yml@"
+)
+
+
+def workflow_ref_name(value):
+    """Return the ref component of GitHub's full workflow_ref string."""
+    if value.startswith(APFS_WORKFLOW_REF_PREFIX):
+        return value[len(APFS_WORKFLOW_REF_PREFIX):]
+    return value
 
 # external: time-varying observation, refreshed within the freshness window.
 # immutable: test evidence bound to the exact candidate SHA and version.
 REQUIRED_RECORDS = {
     "ext4_gate": "immutable",
+    "local_checks": "immutable",
     "apfs_report": "external",
     "packaged_crates_roundtrip": "immutable",
+    "publish_preflight": "immutable",
     "failpoint_matrix": "external",
     "plugin_upgrade": "immutable",
     "docs_qualification": "external",
@@ -83,6 +143,31 @@ OPTIONAL_RECORDS = {
 
 class EvidenceError(Exception):
     """An actionable input error; never a traceback for the operator."""
+
+
+class DuplicateJSONKeyError(ValueError):
+    """A JSON object repeated a key; ambiguous input is never accepted."""
+
+
+def reject_duplicate_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateJSONKeyError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def parse_json(text):
+    return json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+
+
+def has_exact_schema_version(data):
+    # bool is an int subclass and 1.0 == 1, so equality alone would accept a
+    # malformed schema version. The wire contract requires integer exactly 1.
+    return type(data.get("schema_version")) is int and (
+        data.get("schema_version") == SCHEMA_VERSION
+    )
 
 
 def parse_timestamp(value):
@@ -112,8 +197,8 @@ def load_json_object(path, label):
     if not path.is_file():
         raise EvidenceError(f"{label} file not found: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        data = parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateJSONKeyError) as exc:
         raise EvidenceError(f"{label} file {path} is not readable JSON: {exc}") from None
     if not isinstance(data, dict):
         raise EvidenceError(f"{label} file {path} must contain a JSON object")
@@ -125,12 +210,20 @@ def resolve_path(root, value):
     return path if path.is_absolute() else root / path
 
 
-def run_git(root, *args):
-    # Fixed git metadata reads only. No command from candidate/evidence data is
-    # ever executed, and no shell is involved.
+def git_environment():
     env = dict(os.environ)
     env.pop("GIT_DIR", None)
     env.pop("GIT_WORK_TREE", None)
+    # Read-only metadata checks must never take optional index locks or race a
+    # concurrent writer in the candidate checkout.
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def run_git(root, *args):
+    # Fixed git metadata reads only. No command from candidate/evidence data is
+    # ever executed, and no shell is involved.
+    env = git_environment()
     try:
         return subprocess.run(
             ["git", "-C", str(root), *args],
@@ -174,8 +267,8 @@ def check_checkout(root, candidate_sha):
 
 def read_version_file(path, label, errors):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        data = parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, DuplicateJSONKeyError) as exc:
         errors.append(f"version: cannot read {label}: {exc}")
         return None
     version = data.get("version") if isinstance(data, dict) else None
@@ -253,6 +346,14 @@ class RecordCheck:
             self.errors.append(f"{name}: {key} must be a non-empty string")
             return None
         return value.strip()
+
+    def non_placeholder_string(self, record, key, name, expectation):
+        value = self.string(record, key, name)
+        if value is not None and value.strip().lower() in PLACEHOLDERS:
+            self.errors.append(
+                f"{name}: {key} must be {expectation}, not a placeholder"
+            )
+        return value
 
     def timestamp(self, record, key, name, fresh):
         value = record.get(key)
@@ -378,6 +479,22 @@ def check_ext4_gate(record, check):
         )
 
 
+def check_local_checks(record, check):
+    name = "local_checks"
+    check.binding(record, name)
+    check.timestamp(record, "recorded_at", name, fresh=False)
+    check.string(record, "evidence_ref", name)
+    checks = record.get("checks")
+    if not isinstance(checks, dict):
+        check.errors.append(f"{name}: checks must be an object")
+        return
+    for step, command in LOCAL_CHECK_COMMANDS.items():
+        check.require(
+            checks.get(step) == "pass",
+            f"{name}: checks.{step} must be 'pass' ({command})",
+        )
+
+
 def check_apfs_report(record, check):
     name = "apfs_report"
     check.binding(record, name)
@@ -389,7 +506,69 @@ def check_apfs_report(record, check):
         isinstance(workflow_sha, str) and bool(SHA_PATTERN.fullmatch(workflow_sha)),
         f"{name}: workflow_sha must be a full 40-hex SHA",
     )
-    check.string(record, "workflow_ref", name)
+    workflow_ref = check.non_placeholder_string(
+        record, "workflow_ref", name, "the controller workflow ref"
+    )
+    controller_ref_short = (
+        workflow_ref_name(workflow_ref) if workflow_ref is not None else None
+    )
+    if (
+        controller_ref_short is not None
+        and controller_ref_short != APFS_CONTROLLER_REF
+    ):
+        controller = record.get("controller_evidence")
+        if not isinstance(controller, dict):
+            check.errors.append(
+                f"{name}: workflow_ref must be {APFS_CONTROLLER_REF!r}, or "
+                "controller_evidence must record explicit human-approved "
+                "immutable controller evidence"
+            )
+        else:
+            controller_name = f"{name}: controller_evidence"
+            controller_ref = check.non_placeholder_string(
+                controller,
+                "ref",
+                controller_name,
+                "an immutable controller ref or full commit SHA",
+            )
+            if controller_ref is not None:
+                check.require(
+                    controller_ref == workflow_ref,
+                    f"{controller_name}.ref must equal workflow_ref",
+                )
+                controller_evidence_ref_short = workflow_ref_name(controller_ref)
+                check.require(
+                    SHA_PATTERN.fullmatch(controller_evidence_ref_short) is not None
+                    or controller_evidence_ref_short.startswith("refs/tags/"),
+                    f"{controller_name}.ref must be an immutable 40-hex "
+                    "commit or refs/tags/... ref",
+                )
+            check.non_placeholder_string(
+                controller,
+                "approved_by",
+                controller_name,
+                "the human who approved the controller",
+            )
+            check.non_placeholder_string(
+                controller,
+                "reference",
+                controller_name,
+                "a protected human approval reference",
+            )
+    candidate_ref = record.get("candidate_ref")
+    if candidate_ref is not None:
+        candidate_ref = check.non_placeholder_string(
+            record, "candidate_ref", name, "the distinct candidate ref"
+        )
+        if (
+            candidate_ref is not None
+            and controller_ref_short is not None
+            and workflow_ref_name(candidate_ref) == controller_ref_short
+        ):
+            check.errors.append(
+                f"{name}: candidate_ref must be distinct from the controller "
+                "workflow_ref; candidate_sha remains the exact binding"
+            )
     check.require(
         record.get("candidate_checkout_clean") is True,
         f"{name}: candidate_checkout_clean must be true",
@@ -430,7 +609,22 @@ def check_packaged_roundtrip(record, check):
     name = "packaged_crates_roundtrip"
     check.binding(record, name)
     check.timestamp(record, "recorded_at", name, fresh=False)
-    check.string(record, "evidence_ref", name)
+    evidence_ref = check.string(record, "evidence_ref", name)
+    roundtrip_ref = check.non_placeholder_string(
+        record,
+        "roundtrip_ref",
+        name,
+        "the scratch-crate commit/restart/lookup transcript",
+    )
+    if (
+        evidence_ref is not None
+        and roundtrip_ref is not None
+        and evidence_ref == roundtrip_ref
+    ):
+        check.errors.append(
+            f"{name}: roundtrip_ref must be distinct from the package "
+            "listing/evidence_ref; a package list alone is not a round-trip"
+        )
     check.require(
         record.get("outcome") == "pass",
         f"{name}: outcome must be 'pass'",
@@ -457,6 +651,67 @@ def check_packaged_roundtrip(record, check):
             check.require(
                 checks.get(step) == "pass",
                 f"{name}: checks.{step} must be 'pass'",
+            )
+
+
+def check_publish_preflight(record, check):
+    name = "publish_preflight"
+    check.binding(record, name)
+    check.timestamp(record, "recorded_at", name, fresh=False)
+    check.string(record, "evidence_ref", name)
+    command = check.string(record, "command", name)
+    if command is not None:
+        check.require(
+            command == PUBLISH_PREFLIGHT_COMMAND,
+            f"{name}: command must be {PUBLISH_PREFLIGHT_COMMAND!r} "
+            "(audit only, never executed)",
+        )
+    check.require(
+        record.get("outcome") == "pass",
+        f"{name}: outcome must be 'pass'; a blocked or failed dry-run is not "
+        "passed",
+    )
+    crates = record.get("crates")
+    if not isinstance(crates, dict):
+        check.errors.append(f"{name}: crates must be an object keyed by crate name")
+        return
+    blocked_outcomes = {
+        "blocked",
+        "missing-package",
+        "missing_package",
+        "blocked-missing-package",
+        "blocked_missing_package",
+    }
+    for crate in PUBLISHED_CRATES:
+        entry = crates.get(crate)
+        if not isinstance(entry, dict):
+            check.errors.append(
+                f"{name}: crates.{crate} must record the dry-run outcome"
+            )
+            continue
+        outcome = entry.get("outcome")
+        if outcome == "pass":
+            continue
+        if outcome in blocked_outcomes:
+            reason = entry.get("reason")
+            detail = (
+                f" ({reason.strip()})"
+                if isinstance(reason, str) and reason.strip()
+                else ""
+            )
+            check.errors.append(
+                f"{name}: crates.{crate} dry-run is blocked/not passed{detail}; "
+                "missing-package prerequisite resolution is manual, and "
+                "preflight never runs publish.sh"
+            )
+        elif outcome == "fail":
+            check.errors.append(
+                f"{name}: crates.{crate} dry-run failed; it is not passed"
+            )
+        else:
+            check.errors.append(
+                f"{name}: crates.{crate}.outcome must be 'pass', 'blocked' "
+                "or 'fail'"
             )
 
 
@@ -497,7 +752,7 @@ def actual_plugin_versions(root):
     marketplace_path = root / ".claude-plugin/marketplace.json"
     plugin_path = root / "plugins/kindling-claude-code/.claude-plugin/plugin.json"
     try:
-        marketplace = json.loads(marketplace_path.read_text(encoding="utf-8"))
+        marketplace = parse_json(marketplace_path.read_text(encoding="utf-8"))
         metadata_version = marketplace["metadata"]["version"]
         entry = next(
             plugin
@@ -515,7 +770,7 @@ def actual_plugin_versions(root):
         metadata_version = None
         entry_version = None
     try:
-        plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+        plugin = parse_json(plugin_path.read_text(encoding="utf-8"))
         plugin_version = plugin["version"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"plugin_upgrade: cannot read {plugin_path}: {exc}")
@@ -593,22 +848,71 @@ def check_security_acceptance(record, check):
     name = "security_acceptance"
     check.binding(record, name)
     check.timestamp(record, "accepted_at", name, fresh=True)
-    accepted_by = check.string(record, "accepted_by", name)
-    reference = check.string(record, "reference", name)
-    placeholders = {
-        "none", "n/a", "na", "tbd", "todo", "unknown", "ci", "automation", "bot",
-    }
-    if accepted_by is not None:
-        check.require(
-            accepted_by.strip().lower() not in placeholders,
-            f"{name}: accepted_by must name the human who accepted the "
-            "security review, not a placeholder",
+    check.non_placeholder_string(
+        record,
+        "accepted_by",
+        name,
+        "the human who accepted the security review",
+    )
+    check.non_placeholder_string(
+        record,
+        "reference",
+        name,
+        "a protected human security-acceptance record "
+        "(issue, PR, signed note, or review)",
+    )
+    check.require(
+        record.get("decision") == "accepted",
+        f"{name}: decision must be 'accepted'; hold, reject or missing blocks",
+    )
+    dispositions = record.get("dispositions")
+    if not isinstance(dispositions, dict):
+        check.errors.append(
+            f"{name}: dispositions must be an object with an explicit human "
+            "disposition for every GHSA and review area"
         )
-    if reference is not None:
-        check.require(
-            reference.strip().lower() not in placeholders,
-            f"{name}: reference must point to the human security acceptance "
-            "record (issue, PR, signed note, or review)",
+        return
+    required = [(key, key) for key in SECURITY_ADVISORIES] + list(
+        SECURITY_REVIEW_TOPICS.items()
+    )
+    for key, label in required:
+        item = dispositions.get(key)
+        item_name = f"{name}: dispositions.{key}"
+        if not isinstance(item, dict):
+            check.errors.append(
+                f"{item_name} is missing; an explicit human disposition and "
+                f"protected reference are required for {label}"
+            )
+            continue
+        disposition = item.get("disposition")
+        if disposition in BLOCKING_DISPOSITIONS:
+            check.errors.append(
+                f"{item_name}.disposition is {disposition!r}; hold/reject "
+                "blocks the release"
+            )
+        else:
+            check.require(
+                disposition in QUALIFYING_DISPOSITIONS,
+                f"{item_name}.disposition must be 'accepted', 'remediated' "
+                "or 'not-applicable'; hold, reject or missing blocks",
+            )
+        check.non_placeholder_string(
+            item,
+            "decided_by",
+            item_name,
+            f"the human who decided {label}",
+        )
+        check.non_placeholder_string(
+            item,
+            "rationale",
+            item_name,
+            "an explicit human rationale",
+        )
+        check.non_placeholder_string(
+            item,
+            "reference",
+            item_name,
+            "a protected human ledger reference",
         )
 
 
@@ -616,8 +920,15 @@ def check_josh_authorization(record, check):
     name = "josh_authorization"
     check.binding(record, name)
     check.timestamp(record, "authorized_at", name, fresh=True)
-    authorized_by = check.string(record, "authorized_by", name)
-    check.string(record, "reference", name)
+    authorized_by = check.non_placeholder_string(
+        record, "authorized_by", name, "Josh"
+    )
+    check.non_placeholder_string(
+        record,
+        "reference",
+        name,
+        "Josh's protected owner-authorization record",
+    )
     decision = record.get("decision")
     if decision == "hold":
         reason = record.get("hold_reason") or record.get("reference") or "no reason given"
@@ -638,8 +949,12 @@ def check_josh_authorization(record, check):
 RECORD_CHECKS = {
     "candidate_build": lambda record, check, root: check_candidate_build(record, check),
     "ext4_gate": lambda record, check, root: check_ext4_gate(record, check),
+    "local_checks": lambda record, check, root: check_local_checks(record, check),
     "apfs_report": lambda record, check, root: check_apfs_report(record, check),
     "packaged_crates_roundtrip": lambda record, check, root: check_packaged_roundtrip(
+        record, check
+    ),
+    "publish_preflight": lambda record, check, root: check_publish_preflight(
         record, check
     ),
     "failpoint_matrix": lambda record, check, root: check_failpoint_matrix(record, check),
@@ -665,9 +980,11 @@ def parse_args(argv):
             "installs, fetches, publishes, cleans up, or runs evidence commands."
         ),
         epilog=(
-            "Stages: built and qualified are described by evidence; published "
-            "and verified are manual/unimplemented. There is no enforcement "
-            "integration with publish.sh or GitHub workflows."
+            "Output is STRUCTURALLY VALID/UNVERIFIED, never release "
+            "clearance. Built and qualified are reported separately; "
+            "published and verified are manual/unimplemented. There is no "
+            "enforcement integration with publish.sh or GitHub workflows, "
+            "and the owner hold is not lifted."
         ),
     )
     parser.add_argument(
@@ -730,8 +1047,8 @@ def preflight(args):
             f"{exc}; create it with schema_version=1, candidate_sha set to the "
             "full 40-character lowercase commit SHA, and version set to X.Y.Z"
         ) from None
-    if candidate.get("schema_version") != SCHEMA_VERSION:
-        errors.append("candidate: schema_version must be 1")
+    if not has_exact_schema_version(candidate):
+        errors.append("candidate: schema_version must be the integer 1")
     candidate_sha = candidate.get("candidate_sha")
     if not isinstance(candidate_sha, str) or not SHA_PATTERN.fullmatch(candidate_sha):
         errors.append(
@@ -746,18 +1063,21 @@ def preflight(args):
 
     if candidate_sha is not None:
         errors.extend(check_checkout(root, candidate_sha))
+    version_errors = []
     if version is not None:
-        errors.extend(check_versions(root, version))
+        version_errors = check_versions(root, version)
+        errors.extend(version_errors)
 
     try:
         evidence = load_json_object(evidence_path, "evidence")
     except EvidenceError as exc:
         raise EvidenceError(
-            f"{exc}; see docs/guides/release-runbook.md#evidence-preflight "
+            f"{exc}; see "
+            "docs/guides/release-runbook.md#evidence-preflight-read-only "
             "for the required records"
         ) from None
-    if evidence.get("schema_version") != SCHEMA_VERSION:
-        errors.append("evidence: schema_version must be 1")
+    if not has_exact_schema_version(evidence):
+        errors.append("evidence: schema_version must be the integer 1")
     if candidate_sha is not None and evidence.get("candidate_sha") != candidate_sha:
         errors.append("evidence: candidate_sha must equal the candidate SHA")
     if version is not None and evidence.get("version") != version:
@@ -803,17 +1123,44 @@ def preflight(args):
         ),
         None,
     )
+    candidate_identity_valid = (
+        candidate_sha is not None
+        and version is not None
+        and has_exact_schema_version(candidate)
+        and has_exact_schema_version(evidence)
+        and evidence.get("candidate_sha") == candidate_sha
+        and evidence.get("version") == version
+        and not version_errors
+    )
     if build_result is None:
         built = "not-recorded"
-    elif build_result[1] or errors:
+    elif not candidate_identity_valid:
+        built = "no"
+    elif build_result[1]:
         built = "no"
     else:
+        # Build evidence is independent of unrelated records. A valid
+        # candidate_build still describes the rehearsal even when, for
+        # example, local_checks fails; invalid candidate identity never does.
         built = "yes"
     qualified = not all_errors
+    evidence_status = (
+        "structurally-valid-unverified"
+        if qualified
+        else "structurally-invalid-unverified"
+    )
     return {
         "candidate_sha": candidate_sha,
         "version": version,
         "status": "qualified" if qualified else "not_qualified",
+        "evidence_status": evidence_status,
+        "verification": "unverified",
+        "interpretation": (
+            "Local structural evidence only; not independently observed "
+            "truth, human identity authentication, security acceptance "
+            "authenticity, or release clearance. The owner hold remains "
+            "until explicitly lifted."
+        ),
         "stages": {
             "built": built,
             "qualified": "yes" if qualified else "no",
@@ -830,6 +1177,15 @@ def preflight(args):
 
 
 def print_human(result):
+    if result["evidence_status"] == "structurally-valid-unverified":
+        print("EVIDENCE STRUCTURALLY VALID / UNVERIFIED")
+    else:
+        print("EVIDENCE STRUCTURALLY INVALID / UNVERIFIED")
+    print(
+        "Local shape, freshness and candidate-binding checks only: this is "
+        "not independently observed truth, human identity authentication, "
+        "security acceptance authenticity, or release clearance."
+    )
     print(
         f"candidate {result['version'] or '<invalid>'} "
         f"{result['candidate_sha'] or '<invalid>'}"
@@ -850,14 +1206,16 @@ def print_human(result):
     )
     if result["status"] == "qualified":
         print(
-            "QUALIFIED: required pre-publish evidence is present, fresh and "
-            "bound to this candidate. Publication and post-publish "
-            "verification remain manual."
+            "QUALIFIED (reported local evidence only): required records are "
+            "structurally valid and candidate-bound. This is not release "
+            "authorization; the owner hold and candidate-specific Josh "
+            "approval remain required. Publication and post-publish "
+            "verification remain manual/unimplemented."
         )
     else:
         print(
             f"NOT QUALIFIED: {len(result['errors'])} problem(s). Fix the "
-            "evidence or the candidate; do not publish.",
+            "evidence or the candidate; do not tag, create or publish.",
             file=sys.stderr,
         )
 
