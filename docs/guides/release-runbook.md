@@ -49,7 +49,10 @@ KINTEG-015d, before releasing from `main`. Check the release commit against
 that plan before promoting the `Unreleased` notes or cutting the tag.
 
 - Record the ext4 performance gate and the APFS benchmark report in
-  `ENGINEERING-HISTORY.md`. Run the crash suite with `test-failpoints`.
+  `ENGINEERING-HISTORY.md`. Produce the APFS report at the exact candidate
+  SHA with the [APFS benchmark report workflow](apfs-benchmark.md); it is
+  report-only and hosted results are not power-loss proof. Run the crash
+  suite with `test-failpoints`.
 - Package the workspace and run the commit, restart and lookup round-trip
   against the packaged crates before publication. Repeat the round-trip after
   installing from crates.io.

@@ -12,6 +12,9 @@
       "import": "./dist/index.js"
     },
     "./fixtures": "./fixtures/hook-payloads/claude-code.json",
+    "./fixtures/claude-code": "./fixtures/hook-payloads/claude-code.json",
+    "./fixtures/opencode": "./fixtures/hook-payloads/opencode.json",
+    "./fixtures/pocketflow": "./fixtures/hook-payloads/pocketflow.json",
     "./fixtures/*": "./fixtures/*"
   },
   "files": [

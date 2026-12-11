@@ -36,7 +36,7 @@ pnpm install && pnpm build && pnpm test         # TS packages (optional)
 | `packages/kindling-adapter-*`     | OpenCode, PocketFlow, and VS Code adapters (private, not on npm).                                    |
 | `plugins/kindling-claude-code/`   | Claude Code plugin: `hooks.json` (`kindling hook <type>`), plus `/kindling:memory-*` commands.       |
 | `examples/`                       | Minimal adapter example.                                                                             |
-| `fixtures/`                       | Sample Claude Code hook payloads used by tests and examples.                                         |
+| `fixtures/`                       | Published Claude Code, OpenCode and PocketFlow adapter fixture families, plus test/example data.     |
 | `packaging/`, `install.sh`        | Homebrew tap and install script.                                                                     |
 | `scripts/`                        | Release, publish, schema sync, and npm deprecation scripts.                                          |
 | `docs/`                           | Developer and user docs. See [docs/README.md](README.md); historical research under `docs/archive/`. |
@@ -53,6 +53,7 @@ same PR.
 | `schema/schema.sql` or `schema/version.json` | `scripts/sync-vendored-schema.sh`, then the binding steps above (the thin client copies the schema too) | `vendored-schema`, `ts-generated-copy` |
 | Any Rust code                                | `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`                        | `fmt`, `clippy`                        |
 | TS or Markdown                               | `pnpm run format` (oxfmt) and `pnpm run lint` (oxlint)                                                  | `ci.yml / check`                       |
+| Adapter fixture source cases                 | `node packages/kindling/scripts/sync-fixtures.mjs`, then the adapter and consumer fixture tests         | `ci.yml / test`                        |
 | `schema/fixtures/generic-event-*-v1.json`    | Nothing: these are frozen `generic-event@1` contracts. Changing one needs `@2` (see invariant 5)        | `test`                                 |
 
 The `windows-tcp` job runs on a native Windows runner. It runs the loopback-TCP
