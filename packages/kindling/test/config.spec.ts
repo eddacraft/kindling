@@ -156,11 +156,13 @@ describe('resolveProjectRoot', () => {
   }
 
   function isolatedToplevel(cwd: string): string {
-    return execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    const out = execFileSync('git', ['rev-parse', '--show-toplevel'], {
       cwd,
       encoding: 'utf8',
       env: gitEnv(),
-    }).replace(/\r?\n$/, '');
+    });
+    if (process.platform === 'win32' && out.endsWith('\r\n')) return out.slice(0, -2);
+    return out.endsWith('\n') ? out.slice(0, -1) : out;
   }
 
   function scratch(prefix: string): string {
@@ -252,6 +254,19 @@ describe('resolveProjectRoot', () => {
     const root = resolveProjectRoot(repo);
     expect(root).toBe(isolatedToplevel(repo));
     expect(root).not.toBe(root.trim());
+  });
+
+  it('preserves a trailing carriage return in a POSIX repository path', () => {
+    if (process.platform === 'win32') return;
+    const dir = scratch('kindling-cr-');
+    const plain = join(dir, 'repo');
+    const withCr = join(dir, 'repo\r');
+    mkdirSync(plain);
+    mkdirSync(withCr);
+    git(plain, ['init', '-q']);
+    git(withCr, ['init', '-q']);
+    expect(resolveProjectRoot(withCr)).toBe(isolatedToplevel(withCr));
+    expect(resolveProjectRoot(withCr)).not.toBe(resolveProjectRoot(plain));
   });
 });
 

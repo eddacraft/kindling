@@ -95,12 +95,13 @@ function gitDiscoveryEnv() {
 }
 
 /**
- * Strip the single trailing newline Git appends to `--show-toplevel`.
- * Unlike `String.prototype.trim`, this leaves spaces and tabs in the path.
+ * Strip the single trailing line terminator Git appends to `--show-toplevel`.
+ * On POSIX, `\r` is a valid filename character and Git terminates lines with
+ * `\n`, so only `\n` is stripped there.
  */
-function stripTrailingGitNewline(s) {
-  if (s.endsWith('\r\n')) return s.slice(0, -2);
-  if (s.endsWith('\n') || s.endsWith('\r')) return s.slice(0, -1);
+function stripTrailingGitNewline(s, win32 = process.platform === 'win32') {
+  if (win32 && s.endsWith('\r\n')) return s.slice(0, -2);
+  if (s.endsWith('\n')) return s.slice(0, -1);
   return s;
 }
 

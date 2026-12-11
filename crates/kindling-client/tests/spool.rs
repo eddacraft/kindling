@@ -453,7 +453,7 @@ async fn api_error_propagates_not_spooled() {
 async fn invalid_project_header_on_append_is_not_spooled() {
     let daemon = TestDaemon::start().await;
     let (_dir, spool_path) = spool_tempdir();
-    let invalid_project = "/tmp/kindling-spool-test/project\nwith-newline";
+    let invalid_project = "/tmp/kindling-spool-test/project\0with-nul";
     let spooled = SpooledClient::new(daemon.client(invalid_project), spool_path.clone());
 
     let err = spooled
@@ -504,7 +504,7 @@ async fn invalid_project_header_on_replay_propagates() {
     );
 
     let daemon = TestDaemon::start().await;
-    let invalid_project = "/tmp/kindling-spool-test/project\nwith-newline";
+    let invalid_project = "/tmp/kindling-spool-test/project\0with-nul";
     let bad = SpooledClient::new(daemon.client(invalid_project), spool_path.clone());
 
     let err = bad

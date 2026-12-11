@@ -106,7 +106,7 @@ pub fn resolve_db_path(explicit: Option<&str>) -> Result<PathBuf, CliError> {
 /// same per-project database the hooks write (GH-205).
 pub(crate) fn current_project_root() -> Result<String, CliError> {
     let cwd = std::env::current_dir()?;
-    Ok(hook::project::project_root(&cwd.to_string_lossy()))
+    Ok(kindling_client::resolve_project_root(cwd))
 }
 
 /// Open an in-process service at the resolved DB path.

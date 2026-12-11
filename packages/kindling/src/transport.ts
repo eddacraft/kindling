@@ -19,6 +19,23 @@ import { DaemonUnavailableError } from './errors.js';
 /** Header carrying the project root for per-project DB routing. */
 export const PROJECT_HEADER = 'x-kindling-project';
 
+/**
+ * Companion header carrying hex-encoded UTF-8 project-root bytes when raw
+ * HTTP/1.1 header framing would strip surrounding whitespace or reject
+ * control/non-ASCII bytes.
+ */
+const PROJECT_HEX_HEADER = 'x-kindling-project-hex';
+
+function isLosslessHeaderValue(projectRoot: string): boolean {
+  if (projectRoot.length === 0) return false;
+  if (projectRoot.startsWith(' ') || projectRoot.endsWith(' ')) return false;
+  for (let i = 0; i < projectRoot.length; i += 1) {
+    const code = projectRoot.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
+
 /** A request to dispatch. */
 export interface OutgoingRequest {
   method: string;
@@ -67,11 +84,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function spawnDaemon(cfg: ResolvedConfig): void {
   const bin = cfg.binaryPath ?? 'kindling';
   const home = dirname(cfg.socketPath);
-  const child = spawn(
-    bin,
-    ['serve', '--socket', cfg.socketPath, '--kindling-home', home],
-    { detached: true, stdio: 'ignore' },
-  );
+  const child = spawn(bin, ['serve', '--socket', cfg.socketPath, '--kindling-home', home], {
+    detached: true,
+    stdio: 'ignore',
+  });
   child.on('error', () => {
     /* swallowed: a failed spawn surfaces as a never-reachable socket below */
   });
@@ -106,9 +122,7 @@ async function ensureConnected(cfg: ResolvedConfig): Promise<Socket> {
   try {
     spawnDaemon(cfg);
   } catch (err) {
-    throw new DaemonUnavailableError(
-      `failed to spawn kindling daemon: ${(err as Error).message}`,
-    );
+    throw new DaemonUnavailableError(`failed to spawn kindling daemon: ${(err as Error).message}`);
   }
 
   const deadline = Date.now() + cfg.connectTimeoutMs;
@@ -139,23 +153,27 @@ async function ensureConnected(cfg: ResolvedConfig): Promise<Socket> {
  * Connect to the daemon (spawning + polling as needed), send one request over
  * the established socket, and collect the response.
  */
-export async function request(
-  cfg: ResolvedConfig,
-  req: OutgoingRequest,
-): Promise<RawResponse> {
-  const socket = await ensureConnected(cfg);
-
+export async function request(cfg: ResolvedConfig, req: OutgoingRequest): Promise<RawResponse> {
   const headers: Record<string, string> = {
     host: 'kindling.local',
     'content-type': 'application/json',
   };
   if (req.project) {
-    headers[PROJECT_HEADER] = cfg.projectRoot;
+    if (cfg.projectRoot.length === 0 || cfg.projectRoot.includes('\0')) {
+      throw new Error(`invalid ${PROJECT_HEADER} header value`);
+    }
+    if (isLosslessHeaderValue(cfg.projectRoot)) {
+      headers[PROJECT_HEADER] = cfg.projectRoot;
+    } else {
+      headers[PROJECT_HEX_HEADER] = Buffer.from(cfg.projectRoot, 'utf8').toString('hex');
+    }
   }
   const body = req.body ?? '';
   if (body.length > 0) {
     headers['content-length'] = String(Buffer.byteLength(body));
   }
+
+  const socket = await ensureConnected(cfg);
 
   return await new Promise<RawResponse>((resolvePromise, reject) => {
     const clientReq = httpRequest(
