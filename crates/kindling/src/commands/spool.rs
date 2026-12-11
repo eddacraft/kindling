@@ -6,7 +6,7 @@ use kindling_client::spool::{SpoolLossCounters, SpoolStatus, SpooledClient};
 use serde::Serialize;
 
 use crate::cli::SpoolStatusArgs;
-use crate::hook::capture_spool::hook_spool_path;
+use crate::hook::capture_spool::hook_spool_path_for_client;
 use crate::output::format_json;
 use crate::{current_project_root, CliError, CliResult};
 
@@ -60,8 +60,15 @@ fn resolve_spool_path(explicit: &str) -> Result<PathBuf, CliError> {
     if !explicit.is_empty() {
         return Ok(PathBuf::from(explicit));
     }
-    let project_root = current_project_root()?;
-    hook_spool_path(&project_root).ok_or_else(|| {
+    // Mirror the capture hooks' client config (including the KINDLING_SOCK
+    // override) so the default resolves to the destination-qualified spool the
+    // hooks actually write, not the historic default filename.
+    let mut config = kindling_client::ClientConfig::defaults()?;
+    config.project_root = current_project_root()?;
+    if let Some(sock) = std::env::var_os("KINDLING_SOCK") {
+        config.socket_path = sock.into();
+    }
+    hook_spool_path_for_client(&config).ok_or_else(|| {
         CliError::Invalid(
             "could not find the hook spool: no --spool-path and no home directory \
              (HOME/USERPROFILE)"

@@ -62,6 +62,31 @@ impl Daemon {
         }
     }
 
+    /// Start a daemon on a specific socket, with its own fresh kindling home.
+    /// The caller owns the socket path's lifetime (the outage tests keep
+    /// `home` alive for the test). Used to bring the daemon back on the same
+    /// socket the outage hooks pointed at, so a destination-bound spool replays.
+    async fn start_on(socket_path: PathBuf) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        let config = kindling_server::ServerConfig {
+            socket_path: socket_path.clone(),
+            kindling_home: home_path.clone(),
+            pid_path: home_path.join("k.pid"),
+            port_path: home_path.join("k.port"),
+            idle_timeout: Duration::from_secs(3600),
+            transport: kindling_server::Transport::default(),
+        };
+        let handle = tokio::spawn(async move { kindling_server::serve(config).await });
+        wait_for_socket(&socket_path).await;
+        Self {
+            socket_path,
+            kindling_home: home_path,
+            _home: home,
+            handle,
+        }
+    }
+
     /// Open the project DB the daemon routed to for `REPO_ROOT`.
     fn open_store(&self) -> SqliteKindlingStore {
         let path = project_db_path(&self.kindling_home, REPO_ROOT);
@@ -2377,7 +2402,7 @@ async fn capture_hook_exits_zero_within_budget_when_daemon_stalls() {
         "hook should spool the event, got: {stderr}"
     );
     assert_eq!(
-        spool_entries(&hook_spool(home.path())).len(),
+        spool_entries(&hook_spool(home.path(), &socket_path)).len(),
         1,
         "the stalled event is spooled"
     );
@@ -2522,12 +2547,25 @@ async fn compact_and_resume_inject_subdirectory_pins_and_summaries() {
 
 // ---- Hook spool (#346) --------------------------------------------------------
 
-/// The hook spool for `REPO_ROOT` under `home` (the hook's `HOME`).
-fn hook_spool(home: &Path) -> PathBuf {
+/// The capture spool for `REPO_ROOT` under `home` (the hook's `HOME`), bound
+/// to the daemon destination `socket`. These tests drive hooks over a
+/// non-default socket, so the spool is destination-qualified (see
+/// `hook::capture_spool::hook_spool_path_for_client`): the filename carries the
+/// destination hash rather than the historic `hook-spool.ndjson`.
+fn hook_spool(home: &Path, socket: &Path) -> PathBuf {
+    let destination = format!("uds:{}", socket.display());
     home.join(".kindling")
         .join("projects")
         .join(kindling_store::project_id(REPO_ROOT))
-        .join("hook-spool.ndjson")
+        .join(format!(
+            "hook-spool-{}.ndjson",
+            kindling_store::project_id(&destination)
+        ))
+}
+
+/// The socket the outage helpers point a hook at to simulate a downed daemon.
+fn outage_socket(home: &Path) -> PathBuf {
+    home.join("no-daemon.sock")
 }
 
 /// The parsed lines of an NDJSON spool file (none when it is missing).
@@ -2598,8 +2636,13 @@ async fn run_hook_with_home(
 /// A capture hook with no daemon reachable, as the hook would see it during
 /// an outage. Asserts it exits 0 and says it spooled.
 async fn run_hook_during_outage(home: &Path, hook_type: &str, stdin_json: &str) {
-    let socket = home.join("no-daemon.sock");
-    let (ok, stderr) = run_hook_with_home(home, &socket, hook_type, stdin_json).await;
+    run_hook_during_outage_on(home, &outage_socket(home), hook_type, stdin_json).await;
+}
+
+/// [`run_hook_during_outage`] against a specific socket, so a backlog can be
+/// queued against the same destination a later (recovering) hook will use.
+async fn run_hook_during_outage_on(home: &Path, socket: &Path, hook_type: &str, stdin_json: &str) {
+    let (ok, stderr) = run_hook_with_home(home, socket, hook_type, stdin_json).await;
     assert!(ok, "{hook_type} exits 0 during an outage");
     assert!(
         stderr.contains("spooled: daemon unreachable"),
@@ -2630,7 +2673,7 @@ async fn outage_events_spool_and_replay_once_with_their_capture_time() {
     }
     let after = now_ms();
 
-    let spool = hook_spool(home.path());
+    let spool = hook_spool(home.path(), &outage_socket(home.path()));
     let raw = std::fs::read_to_string(&spool).expect("the hook spool was written");
     assert!(!raw.contains(&token), "the fake secret is masked on disk");
     assert!(raw.contains("[REDACTED]"), "{raw}");
@@ -2646,9 +2689,10 @@ async fn outage_events_spool_and_replay_once_with_their_capture_time() {
     }
     let stale = raw.clone();
 
-    // The daemon comes back, later than every capture.
+    // The daemon comes back, later than every capture, on the same socket the
+    // outage pointed at so the destination-bound spool replays.
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let daemon = Daemon::start().await;
+    let daemon = Daemon::start_on(outage_socket(home.path())).await;
     let replayed_after = now_ms();
     let prompt = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "back online" });
     let (ok, stderr) = run_hook_with_home(
@@ -2710,7 +2754,7 @@ async fn concurrent_outage_hooks_leave_two_entries() {
         run_hook_during_outage(home.path(), "post-tool-use", &second),
     );
 
-    let entries = spool_entries(&hook_spool(home.path()));
+    let entries = spool_entries(&hook_spool(home.path(), &outage_socket(home.path())));
     assert_eq!(entries.len(), 2, "{entries:?}");
     let ids: std::collections::HashSet<String> =
         entries.iter().map(|e| spooled_id_ts(e).0).collect();
@@ -2757,7 +2801,7 @@ async fn corrupt_spool_does_not_stop_capture_with_a_healthy_daemon() {
 
     // Malformed lines.
     let home = tempfile::tempdir().unwrap();
-    let spool = hook_spool(home.path());
+    let spool = hook_spool(home.path(), &daemon.socket_path);
     std::fs::create_dir_all(spool.parent().unwrap()).unwrap();
     std::fs::write(&spool, "{not json\n\u{1}\u{2}\n{\"input\":\n").unwrap();
     let (ok, stderr) = run_hook_with_home(
@@ -2772,7 +2816,8 @@ async fn corrupt_spool_does_not_stop_capture_with_a_healthy_daemon() {
 
     // An unreadable spool: the path is a directory.
     let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(hook_spool(home.path()).join("not-a-file")).unwrap();
+    std::fs::create_dir_all(hook_spool(home.path(), &daemon.socket_path).join("not-a-file"))
+        .unwrap();
     let (ok, stderr) = run_hook_with_home(
         home.path(),
         &daemon.socket_path,
@@ -2811,14 +2856,24 @@ async fn capture_hook_meets_its_deadline_when_health_stalls_with_a_backlog() {
     let daemon = Daemon::start().await;
     daemon.warm_project().await;
     let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy_socket = dir.path().join("proxy.sock");
+
+    // A prior outage against the recovering destination queues a backlog before
+    // the proxy (that destination) starts listening.
     let earlier = json!({
         "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "queued during an outage"
     });
-    run_hook_during_outage(home.path(), "user-prompt-submit", &earlier.to_string()).await;
-    let spool = hook_spool(home.path());
+    run_hook_during_outage_on(
+        home.path(),
+        &proxy_socket,
+        "user-prompt-submit",
+        &earlier.to_string(),
+    )
+    .await;
+    let spool = hook_spool(home.path(), &proxy_socket);
     assert_eq!(spool_entries(&spool).len(), 1, "a backlog waits");
 
-    let dir = tempfile::tempdir().unwrap();
     let proxy = start_capsule_lookup_proxy(
         dir.path(),
         daemon.socket_path.clone(),
@@ -2865,11 +2920,13 @@ async fn replay_of_a_forgotten_event_stays_redacted() {
     let home = tempfile::tempdir().unwrap();
     let ctx = tool_event(SESSION, Some("toolu_forget"), "remember me").to_string();
     run_hook_during_outage(home.path(), "post-tool-use", &ctx).await;
-    let spool = hook_spool(home.path());
+    let spool = hook_spool(home.path(), &outage_socket(home.path()));
     let stale = std::fs::read_to_string(&spool).unwrap();
     let (id, _) = spooled_id_ts(&spool_entries(&spool)[0]);
 
-    let daemon = Daemon::start().await;
+    // The daemon comes back on the same socket, so the destination-bound spool
+    // replays.
+    let daemon = Daemon::start_on(outage_socket(home.path())).await;
     let next = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "replay" });
     let (ok, _) = run_hook_with_home(
         home.path(),

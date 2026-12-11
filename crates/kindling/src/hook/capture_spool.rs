@@ -6,8 +6,11 @@
 //! dropped, and the next capture hook that reaches the daemon replays it. The
 //! spool is [`kindling_client::spool::SpooledClient`] with:
 //!
-//! - the path `<kindling home>/projects/<project id>/hook-spool.ndjson`, next
-//!   to the project's default database (independent of `KINDLING_DB_PATH`);
+//! - a path under `<kindling home>/projects/<project id>/`, next to the
+//!   project's default database (independent of `KINDLING_DB_PATH`): the
+//!   historic `hook-spool.ndjson` for the default daemon destination, or a
+//!   destination-qualified `hook-spool-<destination id>.ndjson` for a
+//!   non-default socket or TCP port;
 //! - the cross-process lock, since every hook is its own process and parallel
 //!   tool calls run their hooks at once;
 //! - a drain budget of [`SPOOL_DRAIN_BUDGET`], so replaying a backlog fits in
@@ -43,10 +46,20 @@ const SPOOL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Retention: entries older than 7 days are dropped.
 const SPOOL_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-/// The hook spool for `project_root` under the default kindling home, or
-/// `None` when there is no home directory.
-pub(crate) fn hook_spool_path(project_root: &str) -> Option<PathBuf> {
-    kindling_store::default_kindling_home().map(|home| hook_spool_path_in(&home, project_root))
+/// Resolve a daemon endpoint path to an absolute path so the destination key
+/// is stable across hooks run from different working directories. A relative
+/// `KINDLING_SOCK` (or port path) is resolved against the process cwd — the
+/// directory the client connects from — so two hooks in different
+/// subdirectories of the same project that resolve the same relative path to
+/// different sockets no longer share a destination key and spool. The endpoint
+/// need not exist, so this never canonicalises through the filesystem.
+fn absolute_endpoint(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The capture spool for a concrete daemon destination.
@@ -61,8 +74,8 @@ pub(crate) fn hook_spool_path_for_client(client: &ClientConfig) -> Option<PathBu
     kindling_store::default_kindling_home().map(|home| {
         let destination = match client.transport {
             #[cfg(unix)]
-            Transport::Uds => format!("uds:{}", client.socket_path.display()),
-            Transport::Tcp => format!("tcp:{}", client.port_path.display()),
+            Transport::Uds => format!("uds:{}", absolute_endpoint(&client.socket_path).display()),
+            Transport::Tcp => format!("tcp:{}", absolute_endpoint(&client.port_path).display()),
         };
         let default_destination = match client.transport {
             #[cfg(unix)]
@@ -92,14 +105,14 @@ fn hook_spool_path_for_destination_in(
     destination: &str,
     is_default_destination: bool,
 ) -> PathBuf {
-    let project_dir = kindling_home
-        .join("projects")
-        .join(kindling_store::project_id(project_root));
     if is_default_destination {
-        return project_dir.join(HOOK_SPOOL_FILE);
+        return hook_spool_path_in(kindling_home, project_root);
     }
     let destination_id = kindling_store::project_id(destination);
-    project_dir.join(format!("hook-spool-{destination_id}.ndjson"))
+    kindling_home
+        .join("projects")
+        .join(kindling_store::project_id(project_root))
+        .join(format!("hook-spool-{destination_id}.ndjson"))
 }
 
 /// The capture hooks' spool configuration (see the module docs).
@@ -465,6 +478,16 @@ mod tests {
         assert_eq!(default, hook_spool_path_in(home, ROOT));
         assert_ne!(first, default);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn relative_endpoints_are_resolved_against_the_cwd() {
+        let abs = Path::new("/run/kindling/first.sock");
+        assert_eq!(absolute_endpoint(abs), abs);
+
+        let rel = Path::new("relative.sock");
+        let expected = std::env::current_dir().unwrap().join(rel);
+        assert_eq!(absolute_endpoint(rel), expected);
     }
 
     #[test]
