@@ -4,15 +4,15 @@
 | ------ | ------ | ----------- |
 | KINTEG | @aneki | In Progress |
 
-**Last reviewed:** 2026-12-07.
+**Last reviewed:** 2026-12-11.
 
 ## Purpose
 
 Maintain the mechanism contract consumed by anvil and other integrations.
 Thirteen delivered items are in the [archive](../archive/modules/06-downstream-integration-surface.aps.md)
-and [completed index](../completed.aps.md). Active work: the full
-adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
-(KINTEG-015), delivered in sequence through KINTEG-015a to 015e
+and [completed index](../completed.aps.md). KINTEG-007, KINTEG-015a..d and
+KINTEG-016 are merged and await release inclusion. KINTEG-015e owns the
+remaining 0.5.0 release prep
 ([design](../specs/2026-11-18-generic-event-keyed-append-design.md)).
 
 ## Current contract
@@ -53,8 +53,13 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
 - **Validation:** A consumer test that loads the published fixtures and
   round-trips them; doc lint that the compatibility note is reachable.
 - **Delivered dependencies:** KINTEG-004 (Complete; [archive](../archive/modules/06-downstream-integration-surface.aps.md)); its kind registry anchors fixture validity.
-- **Status:** In Progress
-- **Reconciliation (2026-11-13):** PR #135's Claude Code fixtures and compatibility documentation ship in v0.4.0/v0.4.1. fixtures/hook-payloads contains only claude-code.json; the expected OpenCode/PocketFlow fixture families and their consumer round-trips are not delivered. Keep the full item active rather than silently narrow its outcome.
+- **Status:** Merged — [#502](https://github.com/eddacraft/kindling/pull/502)
+  (`3821d41`, 2026-12-10); not yet released.
+- **Reconciliation (2026-12-11):** PR #502 completes the OpenCode and
+  PocketFlow scope left open by PR #135. The published fixture families and
+  consumer round-trips are on `main`; all PR checks passed and independent
+  verification was pass-with-advisories. Keep active until 0.5.0 release inclusion.
+- **Earlier reconciliation (2026-11-13):** PR #135's Claude Code fixtures and compatibility documentation ship in v0.4.0/v0.4.1. fixtures/hook-payloads contains only claude-code.json; the expected OpenCode/PocketFlow fixture families and their consumer round-trips are not delivered. Keep the full item active rather than silently narrow its outcome.
 - **Historical status:** Merged — PR #135 (`feat/publish-adapter-fixtures`, merged
   2026-07-12). Versioned Claude Code hook fixtures now ship from the repository
   and the `@eddacraft/kindling` package, with deterministic sync and consumer
@@ -62,7 +67,7 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
   contract.
 - **Notes:** The fixture set is derived from
   `crates/kindling/tests/fixtures/capture-cases.json`; `check:fixtures` gates drift
-  between the internal source, repository fixture, and npm package copy.
+  between the internal source, repository fixture, and package copy.
 
 ### KINTEG-015: Publish `generic-event@1` and a keyed direct-retained append in the next minor
 
@@ -435,10 +440,8 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
     [Performance](../specs/2026-11-18-generic-event-keyed-append-design.md#performance-contract-and-bench-t3-g-2)
     passes on the release commit. Its results, with the APFS report, are
     recorded in ENGINEERING-HISTORY. A gate failure blocks the release and
-    returns the decision to the maintainer. The `keyed-durable` group the gate
-    runs does not exist in `kindling-bench` yet (its groups are `cold-start`,
-    `direct-service`, `daemon` and `outage-recovery`); this item adds it as
-    the spec describes.
+    returns the decision to the maintainer. The gate runs the
+    `keyed-durable` group in `kindling-bench`.
   - Every document listed in
     [Documentation and release notes](../specs/2026-11-18-generic-event-keyed-append-design.md#documentation-and-release-notes)
     is current, including the macOS caveat and the upgrade note.
@@ -447,6 +450,11 @@ adapter-fixture scope (KINTEG-007) and the next-minor generic-event contract
     passes before anything is published.
   - Final 0.5.0 is published, with no release candidate, and tagged. A clean
     install from crates.io repeats the anvil round-trip.
+- **Reconciliation (2026-12-11):** The `keyed-durable` group (#474), docs sweep
+  (#475) and report-only APFS evidence (#503) are on `main`. PR #496 carries
+  the 0.5.0 version bump and ext4 gate evidence. Merge, the release-commit
+  failpoint matrix, notes promotion, crates.io publication, the `v0.5.0` tag,
+  GitHub Release and post-publish install remain.
 - **Validation:**
   - `cargo run -p kindling-bench --release -- --profile standard --only-group keyed-durable`
     meets the gate on ext4.
