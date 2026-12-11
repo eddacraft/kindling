@@ -41,7 +41,7 @@ tower = "0.5"
 # no formatting/encoding pulled in.
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
 serde_path_to_error = "0.1"
 thiserror = "2"
 # Used ONLY to resolve the machine-local UTC offset at a given instant for the

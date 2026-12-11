@@ -42,7 +42,7 @@ all-features = true
 [dev-dependencies]
 kindling-store = { path = "../kindling-store", version = "0.5.0" }
 kindling-server = { path = "../kindling-server", version = "0.5.0" }
-serde_json = "1"
+serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
 

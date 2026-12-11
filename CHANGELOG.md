@@ -102,6 +102,8 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
 
 ### Security
 
+- Updated `serde_json` to 1.0.157 to address three RustSec advisories.
+
 - Updated the Vite test dependency to 8.3.8 to address five development-tooling
   advisories. Vite is used by Vitest during development (#278).
 
