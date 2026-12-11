@@ -1128,6 +1128,24 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Non-keyed client setup is bounded and off the runtime thread (#454).**
+  `request_inner` (`crates/kindling-client/src/transport.rs`) now starts one
+  setup deadline and passes it to the UDS and TCP connect paths and to the
+  TCP token read; the old `offload_setup = progress.is_some()` switch is gone.
+  Spawn, port-file reads and token-file reads all run through
+  `run_blocking_setup` and a new `bounded_setup` helper, which maps an
+  expired budget to `io::ErrorKind::TimedOut`; the token read is no longer
+  dependent on the keyed attempt's outer timeout. Spawn-failure logging is a
+  detached `spawn_blocking` write with the original detail, so a slow log
+  filesystem does not hold the call and keyed logs no longer lose the
+  message. The hook calls `shutdown_background()` after `block_on`:
+  dropping a runtime waits for started blocking tasks, so offloading alone
+  would still have let a stuck `exec` or setup read hold the hook until
+  Claude Code killed it. Tests use a `Spawner::custom` that blocks until
+  released: a caller's 100 ms timeout now fires while it is blocked, and UDS
+  and TCP calls return at the connect budget; a hook unit test proves
+  teardown does not wait for a surviving blocking task. The existing
+  `default_spawner` external watchdogs stay.
 - **Timeout tests bound the request they await, and prove the configured
   deadline (#413, #426, #427).** Recovery tests in
   `crates/kindling-server/tests/recovery.rs` wrapped each HTTP exchange in

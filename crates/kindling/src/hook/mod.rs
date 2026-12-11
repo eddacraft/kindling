@@ -147,10 +147,21 @@ pub fn run_hook(type_arg: Option<String>) -> ExitCode {
         }
     };
 
-    if let Err((label, message)) = runtime.block_on(run_hook_inner(type_arg)) {
+    let result = runtime.block_on(run_hook_inner(type_arg));
+    shutdown_hook_runtime(runtime);
+    if let Err((label, message)) = result {
         eprintln!("[kindling] {label} error: {message}");
     }
     ExitCode::SUCCESS
+}
+
+/// Stop the hook's runtime without waiting for blocking setup that outlived a
+/// timed-out client call. Dropping a Tokio runtime waits for started
+/// `spawn_blocking` tasks, which would let a stuck daemon spawn or setup-file
+/// read consume Claude Code's hook budget. The hook process is about to exit,
+/// so there is nothing to wait for.
+fn shutdown_hook_runtime(runtime: tokio::runtime::Runtime) {
+    runtime.shutdown_background();
 }
 
 /// The fallible async body of [`run_hook`]. On error returns `(log_label,
@@ -804,6 +815,35 @@ mod tests {
             matches!(lookup.outage, Some(ClientError::Unavailable(_))),
             "{:?}",
             lookup.outage
+        );
+    }
+
+    /// A timed-out client call can leave a `spawn_blocking` task running.
+    /// Plain runtime drop waits for it, so the hook uses a teardown that does
+    /// not; otherwise Claude Code still kills the hook.
+    #[test]
+    fn hook_runtime_teardown_does_not_wait_for_abandoned_setup() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_secs(2));
+            });
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocking task started");
+
+        let start = Instant::now();
+        shutdown_hook_runtime(runtime);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "hook teardown waited for the abandoned blocking task: {elapsed:?}"
         );
     }
 
