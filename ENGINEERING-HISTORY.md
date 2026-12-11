@@ -13,6 +13,8 @@ at each release; older distribution approaches may now be superseded.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
 ### Added
 
 - **Read-only release evidence preflight (release-process hardening
