@@ -528,7 +528,11 @@ exit 0
 }
 
 #[test]
-fn real_publish_can_be_rerun_after_a_failure() {
+fn real_publish_rerun_after_failure_restarts_from_first_crate() {
+    // A failed real publish has no checkpoint or skip state. A second
+    // invocation starts again at kindling-types; the maintainer must resume
+    // manually from the failed crate instead of expecting a rerun to skip
+    // crates that are already on crates.io.
     let failing = r#"case "$*" in
   *"publish -p kindling-service"*)
     printf 'error: simulated publish failure\n' >&2
@@ -545,6 +549,10 @@ exit 0
         &[("DRY_RUN", "0"), ("INDEX_WAIT", "0")],
     );
     assert!(second.out.status.success(), "{}", combined(&second.out));
-    assert_eq!(second.cargo_calls.len(), 8);
+    let expected = EXPECTED_PUBLISH_CRATES
+        .iter()
+        .map(|crate_name| format!("publish -p {crate_name}"))
+        .collect::<Vec<_>>();
+    assert_eq!(second.cargo_calls, expected);
     assert!(combined(&second.out).contains("done."));
 }

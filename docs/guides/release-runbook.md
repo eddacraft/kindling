@@ -298,8 +298,11 @@ Publication channels:
    a marketplace.
 2. **crates.io:** the maintainer runs `scripts/publish.sh` in topological
    order (`kindling-types` through `eddacraft-kindling`). It is
-   credential-gated, pauses for indexing, and can resume from a failed crate.
-   crates.io does not allow the same version to be republished.
+   credential-gated and pauses for indexing. It has no checkpoint, skip, or
+   automatic resume behavior: after a partial failure the maintainer must
+   resume manually from the failed crate; rerunning the script starts again
+   at the first crate. crates.io does not allow the same version to be
+   republished.
 3. **Homebrew:** merge the `eddacraft/homebrew-tap` PR after the Release
    assets exist, then verify `brew install eddacraft/tap/kindling`.
 
@@ -490,9 +493,13 @@ Notes:
   requires new dry-run evidence. `cargo package --list -p <crate>` remains
   useful packaging diagnostics, but a package list alone does not satisfy
   `packaged_crates_roundtrip`.
-- If a publish fails partway, wait for indexing and re-run from the failed
-  crate. crates.io does not allow republishing the same version — bump the
-  workspace version and re-release the full set if needed.
+- If a publish fails partway, wait for indexing and resume manually from
+  the failed crate: run `cargo publish -p <failed-crate>` for that crate and
+  then each later crate in the documented order. Do not rerun the whole
+  `scripts/publish.sh` expecting it to skip already-published crates; it has
+  no checkpoint or skip behavior and starts again at `kindling-types`.
+  crates.io does not allow republishing the same version — bump the workspace
+  version and re-release the full set if needed.
 
 Verify:
 

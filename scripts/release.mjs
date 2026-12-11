@@ -604,7 +604,11 @@ export class ValueError extends Error {
 }
 
 function isAsciiIsoWhitespace(code) {
-  return (code >= 0x09 && code <= 0x0d) || (code >= 0x1c && code <= 0x1f);
+  return (
+    code === 0x20 ||
+    (code >= 0x09 && code <= 0x0d) ||
+    (code >= 0x1c && code <= 0x1f)
+  );
 }
 
 function twoDigits(text, index) {
@@ -646,14 +650,17 @@ function daysInMonth(year, month) {
 }
 
 function parseFractionMicros(text, index) {
-  // index points at '.' or ','; returns [microseconds, nextIndex] or null.
-  if (text[index] !== '.' && text[index] !== ',') return [0, index];
+  // index points at '.' or ','; returns [microseconds, nextIndex, digits] or
+  // null. The digit count is needed to match fromisoformat's handling of a
+  // separator before the timezone: a short fraction may not be followed by
+  // whitespace, while six or more digits may.
+  if (text[index] !== '.' && text[index] !== ',') return [0, index, 0];
   let end = index + 1;
   while (end < text.length && /[0-9]/.test(text[end])) end += 1;
   if (end === index + 1) return null;
   const digits = text.slice(index + 1, end);
   const micros = Number((digits + '000000').slice(0, 6));
-  return [micros, end];
+  return [micros, end, digits.length];
 }
 
 function parseImplicitBasicFraction(text, index) {
@@ -717,7 +724,12 @@ function parseTimeZone(text, index) {
     cursor = fraction[1];
   }
   if (cursor !== text.length) return null;
-  const total = sign * BigInt((hour * 3600 + minute * 60 + second) * 1000000 + micros);
+  const wholeSeconds = hour * 3600 + minute * 60 + second;
+  // CPython's fromisoformat returns the UTC singleton whenever the whole-
+  // second part of the offset is zero, discarding any fractional offset.
+  // Both +00:00.5 and -00:00.5 therefore mean UTC, not +/-500000us.
+  if (wholeSeconds === 0) return { offsetMicros: 0n, end: cursor };
+  const total = sign * BigInt(wholeSeconds * 1000000 + micros);
   if (total <= -MICROS_PER_DAY || total >= MICROS_PER_DAY) return null;
   return { offsetMicros: total, end: cursor };
 }
@@ -787,6 +799,7 @@ function parseIsoDateTime(text) {
   let minute = 0;
   let second = 0;
   let fractionMicros = 0;
+  let timeFractionDigits = 0;
 
   if (rest[cursor] === ':') {
     const parsedMinute = twoDigits(rest, cursor + 1);
@@ -802,6 +815,7 @@ function parseIsoDateTime(text) {
     const fraction = parseFractionMicros(rest, cursor);
     if (fraction === null) throw new SyntaxError('invalid time fraction');
     fractionMicros = fraction[0];
+    timeFractionDigits = fraction[2];
     cursor = fraction[1];
   } else if (twoDigits(rest, cursor) !== null) {
     // Basic form HHMM[SS][fraction]. A single trailing digit is ignored;
@@ -815,11 +829,13 @@ function parseIsoDateTime(text) {
     const implicit = parseImplicitBasicFraction(rest, cursor);
     if (implicit.digits > 0) {
       fractionMicros = implicit.micros;
+      timeFractionDigits = implicit.digits;
       cursor = implicit.end;
     } else {
       const fraction = parseFractionMicros(rest, cursor);
       if (fraction === null) throw new SyntaxError('invalid time fraction');
       fractionMicros = fraction[0];
+      timeFractionDigits = fraction[2];
       cursor = fraction[1];
     }
   } else {
@@ -827,9 +843,12 @@ function parseIsoDateTime(text) {
     const fraction = parseFractionMicros(rest, cursor);
     if (fraction === null) throw new SyntaxError('invalid time fraction');
     fractionMicros = fraction[0];
+    timeFractionDigits = fraction[2];
     cursor = fraction[1];
     if (/[0-9]/.test(rest[cursor] ?? '')) {
-      // One leftover basic digit after a bare hour is ignored.
+      // One leftover basic digit after a bare hour is ignored only when it is
+      // the final character before the timezone.
+      timeFractionDigits = 1;
       cursor += 1;
     }
   }
@@ -846,6 +865,13 @@ function parseIsoDateTime(text) {
     offsetMicros = zone.offsetMicros;
     cursor = zone.end;
   } else if (isAsciiIsoWhitespace(rest.charCodeAt(cursor))) {
+    // fromisoformat permits one character between the time and zone only
+    // when the time has no fraction or at least six fractional digits. With
+    // 1-5 fractional digits the zone must follow immediately: the character
+    // would otherwise be consumed as part of the fractional field.
+    if (timeFractionDigits > 0 && timeFractionDigits < 6) {
+      throw new SyntaxError('invalid timezone offset');
+    }
     const zone = parseTimeZone(rest, cursor + 1);
     if (zone === null) throw new SyntaxError('invalid timezone offset');
     offsetMicros = zone.offsetMicros;
