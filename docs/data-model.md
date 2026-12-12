@@ -432,10 +432,15 @@ unless `include_redacted` is set.
 
 ### Schema Versioning
 
-- Schema version tracked in `schema/version.json` (and `PRAGMA user_version`), with applied migrations recorded in the `schema_migrations` table
-- Current version is **6**; `minCompatible` is 1
-- Migrations are additive only (no destructive changes)
-- Export bundles include version for forward compatibility (see below)
+- Schema revision is `MAX(schema_migrations.version)`, also advertised as
+  `schemaRevision` on `/v1/health`. The stamp lives in `schema/version.json`.
+- Current revision is **9**; `minReader` and wire `schemaVersion` are **6**
+  (`PRAGMA user_version` stays at 6 so 0.4 binaries can still open the
+  database); `minCompatible` is 1.
+- Forward migrations in this line are additive. Forgotten observation content
+  is redacted in place (the row stays).
+- Export bundles carry their own version, independent of the SQLite revision
+  (see below).
 
 ### Export Bundle Compatibility
 

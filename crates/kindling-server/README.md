@@ -23,6 +23,8 @@ Use `kindling-server` if you are:
 
 For normal Rust integrations, use [`kindling-client`](https://crates.io/crates/kindling-client).
 
+Embedders can call `serve_with_options` with `ServeOptions` (including the keyed generic-event quota) and a `ServeHandle` for ready/shutdown. See [architecture](../../docs/architecture.md) and [`kindling-runtime`](https://crates.io/crates/kindling-runtime).
+
 ## Runtime role
 
 The daemon exists to make kindling safe and predictable when multiple tools are interacting with project memory at the same time. It handles:

@@ -26,7 +26,7 @@ kindling browse --db ~/.kindling/demo/kindling.db
 
 | Tool                            | Status    | How                                                                                                                            |
 | ------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| **Plain CLI**                   | Supported | `kindling log`, `search`, `browse`, `demo`                                                                                     |
+| **Plain CLI**                   | Supported | `kindling log`, `search`, `wrap`, `tui`, `browse`, `demo`                                                                      |
 | **Claude Code**                 | Supported | Built-in hooks; [plugin](./plugins/kindling-claude-code)                                                                       |
 | **VS Code / Cursor / Windsurf** | Supported | VSIX, file saves only (agent activity is not captured): [Cursor and Windsurf quickstart](./docs/quickstart/cursor-windsurf.md) |
 | **OpenCode**                    | Supported | [`kindling-adapter-opencode`](./packages/kindling-adapter-opencode) (from source)                                              |
@@ -163,7 +163,7 @@ Adapter guide: [docs/adapters/cookbook.md](./docs/adapters/cookbook.md)
 
 ## Architecture
 
-Rust is the engine. Adapters and the CLI reach project memory through the daemon (`kindling serve`), which owns the SQLite store and serialises concurrent access. The daemon listens on a Unix domain socket (`~/.kindling/kindling.sock`, mode `0600`; loopback TCP with a per-daemon secret on Windows) and keeps one database per project under `~/.kindling/projects/`.
+Rust is the engine. Adapters and the CLI reach project memory through the daemon (`kindling serve`), which owns the SQLite store and serialises concurrent access. The daemon listens on a Unix domain socket (`~/.kindling/kindling.sock`, mode `0600`; TLS over loopback TCP with a per-daemon bearer on Windows) and keeps one database per project under `~/.kindling/projects/`.
 
 ```diagram
         Adapters / hooks                CLI

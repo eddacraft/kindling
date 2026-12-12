@@ -43,7 +43,7 @@ pnpm run lint
 
 ```
 eddacraft-kindling   → the `kindling` CLI binary + Claude Code hooks (lib + bin)
-kindling-client      → daemon-backed Rust SDK (HTTP/1 over UDS); default for integrations; opt-in `spool` (durable emit)
+kindling-client      → daemon-backed Rust SDK (HTTP/1 over UDS; TLS loopback TCP on Windows); default for integrations; opt-in `spool` (durable emit)
 kindling-runtime     → facade for Rust downstreams: attach-or-start daemon (in-process) + spooled client
 kindling-service     → in-process orchestration (embedded, zero-IPC)
 kindling-server      → daemon runtime (`kindling serve`); per-project routing

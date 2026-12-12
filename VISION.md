@@ -42,7 +42,7 @@ These are the tests a proposal is measured against.
    capsules, pins, retrieval, redaction, and export. Deciding what is
    authoritative, approved, or promoted belongs to the tools built on top.
 7. **Small inspection experiences support the memory loop.** Tools such as
-   `kindling browse` and `kindling search` exist so people can see and trust
+   `kindling browse`, `kindling tui` and `kindling search` exist so people can see and trust
    their memory. A hosted application or general-purpose dashboard is not the
    product.
 
