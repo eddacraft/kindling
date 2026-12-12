@@ -2,7 +2,7 @@
 
 **Shared domain types for kindling** — local-first memory for AI-assisted development.
 
-`kindling-types` defines the core data shapes used across kindling: observations, capsules, summaries, pins, retrieval results, scope identifiers and related API types.
+`kindling-types` defines the core data shapes used across kindling: observations, capsules, summaries, pins, retrieval results, scope identifiers, generic-event envelopes and related API types.
 
 Most Rust integrations should depend on [`kindling-client`](https://crates.io/crates/kindling-client), which re-exports these types. Use this crate directly only when you need the domain model without the client, service or storage layers.
 

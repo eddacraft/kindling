@@ -4,12 +4,12 @@
 | ---- | ------ | ----------- |
 | PORT | @aneki | In Progress |
 
-**Last reviewed:** 2026-11-13.
+**Last reviewed:** 2026-12-12.
 
 ## Purpose
 
 Close the remaining acceptance and lifecycle work for the Rust-canonical port.
-The engine, daemon, CLI, hooks and thin client ship in v0.4.0 and v0.4.1.
+The engine, daemon, CLI, hooks and thin client ship in v0.4.0 through v0.5.0.
 Fifteen delivered items and the superseded npm binary-delivery item are in the
 [archive](../archive/modules/05-rust-port.aps.md), indexed by
 [completed.aps.md](../completed.aps.md). Superseded HOOK/CLI plans are historical;
@@ -45,7 +45,8 @@ they do not authorise parallel implementations.
 - **Expected Outcome:** GitHub Actions produces release artefacts for Linux (x86_64, aarch64, both gnu + musl), macOS (x86_64, aarch64), Windows (x86_64); `cargo-zigbuild` handles cross-targets from a single Linux runner; artefacts attached to GitHub Releases
 - **Validation:** CI matrix green; each artefact runs `kindling --version` successfully on the target platform (smoke-test step in CI)
 - **Status:** Merged
-- **Reconciliation (2026-11-13):** Seven target archives and checksums exist in v0.4.0/v0.4.1. The cross-build workflow executes Linux binaries but only checks macOS/Windows file formats; native execution acceptance is not established. Release workflow overall conclusions are failure, so a green matrix is not inferred.
+- **Reconciliation (2026-12-12):** Seven target archives and checksums exist in v0.5.0. The v0.5.0 `release.yml` run concluded success. Native execution acceptance on macOS/Windows is still not established.
+- **Earlier reconciliation (2026-11-13):** Seven target archives and checksums exist in v0.4.0/v0.4.1. The cross-build workflow executes Linux binaries but only checks macOS/Windows file formats; native execution acceptance is not established. Those release workflow overall conclusions are failure, so a green matrix is not inferred from them.
 - **Historical status:** Merged — `feat/rust-port-release-ci`, PR #70 (rebase `89df01b`+`bb77090`). `.github/workflows/release.yml`: cargo-zigbuild 7-target cross-build from one Linux runner; smoke `kindling --version` (native + QEMU arm64 via `docker/setup-qemu-action`, format-verify macOS/windows); tar.gz/zip + sha256 packaging; release-asset upload. QEMU binfmt fix (`docker/setup-qemu-action@v3`) added after first run hit `exec format error`.
 - **Delivered dependencies:** PORT-009 (Complete; [archive](../archive/modules/05-rust-port.aps.md)).
 
@@ -55,7 +56,8 @@ they do not authorise parallel implementations.
 - **Expected Outcome:** `cargo install kindling` publishes to crates.io; Homebrew tap at `eddacraft/tap` with formula; `curl -sSL install.kindling.dev | sh` installs the latest release binary for the detected platform (Linux/macOS); install script verifies SHA256 against the GitHub Release manifest
 - **Validation:** Fresh install on Linux, macOS, and Windows via each method; post-install Claude Code session exercises all 7 hook types end-to-end
 - **Status:** In Progress
-- **Reconciliation (2026-11-13):** Cargo, install.sh and GitHub Release publication are real; homebrew-tap#1 merged 2026-10-22. Linux 0.4.0 install receipts are in C12. Fresh installs and all seven hooks on the requested native platform matrix remain unverified. Use cargo install eddacraft-kindling and the repository install.sh; install.kindling.dev was an original proposal, not a verified channel.
+- **Reconciliation (2026-12-12):** Cargo, install.sh, GitHub Release and Homebrew tap publication are real at 0.5.0. Fresh installs and all seven hooks on the requested native platform matrix remain unverified.
+- **Earlier reconciliation (2026-11-13):** Cargo, install.sh and GitHub Release publication are real; homebrew-tap#1 merged 2026-10-22. Linux 0.4.0 install receipts are in C12. Fresh installs and all seven hooks on the requested native platform matrix remain unverified. Use cargo install eddacraft-kindling and the repository install.sh; install.kindling.dev was an original proposal, not a verified channel.
 - **Historical status:** Merged (in-repo slice) — `feat/rust-port-distribution`, PR #75 (`c735af2`). Landed: cargo-publish readiness (schema vendored into `crates/kindling-store/schema/` + `crates/kindling-client/schema/` to fix the `include_str!` outside-crate-dir blocker, `version="0.0.1"` on all path deps, `scripts/sync-vendored-schema.sh` + `vendored-schema` CI drift gate), `scripts/publish.sh` (dep-ordered), `packaging/{install.sh,homebrew/kindling.rb,README.md}`, `cargo publish --dry-run -p kindling-types` green. CREDENTIAL-GATED remainder deferred to user (tracked, not blocking the port): actual `cargo publish` (crates.io token), `eddacraft/tap` repo, `install.kindling.dev` domain, a real GitHub Release, cross-platform fresh-install validation.
 - **Dependencies:** PORT-010
 - **Delivered dependencies:** PORT-013 (Complete; [archive](../archive/modules/05-rust-port.aps.md)).
@@ -66,7 +68,8 @@ they do not authorise parallel implementations.
 - **Expected Outcome:** Plugin `hooks.json` calls `kindling hook <type>` (resolved via PATH or bundled binary location); Node.js hook scripts removed from the plugin; plugin install instructions updated
 - **Validation:** Fresh plugin install on a clean machine: hooks fire end-to-end via the Rust binary; observation rows present in the per-project DB
 - **Status:** Merged
-- **Reconciliation (2026-11-13):** The plugin cutover is included in v0.4.0/v0.4.1. A clean-machine plugin session proving hook observations in the routed database is still owed; release publication alone is not that receipt.
+- **Reconciliation (2026-12-12):** The plugin cutover (plugin 0.1.4) is included in v0.5.0. A clean-machine plugin session proving hook observations in the routed database is still owed; release publication alone is not that receipt.
+- **Earlier reconciliation (2026-11-13):** The plugin cutover is included in v0.4.0/v0.4.1. A clean-machine plugin session proving hook observations in the routed database is still owed.
 - **Historical status:** Merged — `feat/rust-port-plugin-cutover`, PR #76 (`a743f7d`). hooks.json's 7 commands now `kindling hook <type>` (PATH-resolved); the 7 Node hook scripts removed. README lists the `kindling` binary as a prerequisite. Note: the `/memory` slash-command scripts were subsequently cut to the Rust binary too (`4512ec8`, the PORT-020 prerequisite), and `hooks/lib/{init,filter}.js` + the bundled TS engine removed — the plugin now has zero dependency on the old TS implementation packages. End-to-end fresh-install validation needs the published binary (user, post-release).
 - **Dependencies:** PORT-014
 

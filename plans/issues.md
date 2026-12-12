@@ -1,7 +1,7 @@
 # Issues & Questions Tracker
 
 Development-time planning discoveries; GitHub owns routine bugs. Reconciled
-2026-11-13 against source, publication evidence and the current workspace.
+2026-12-12 against source, publication evidence and the current workspace.
 
 ## Issues
 
@@ -40,31 +40,31 @@ The module is Blocked. [GH-215](https://github.com/eddacraft/kindling/issues/215
 owns the restore-or-retire decision and migration guidance. This reconciliation
 neither restores the feature nor treats historical merges as a shipped surface.
 
-### ISS-006: Spec examples pin schema revision 7
-
-| Field      | Value                             |
-| ---------- | --------------------------------- |
-| Status     | Open                              |
-| Severity   | Low                               |
-| Discovered | Bookkeeping pass, 2026-11-29      |
-| Module     | 06-downstream-integration-surface |
-
-**Context:** The KINTEG-015 design spec shows `"schemaRevision": 7` in its
-capability examples, because 015a introduced revision 7. PERF-001 (#319) then
-added `observation_meta` in revision 8, and #324 repaired FTS triggers in
-revision 9. `schema/version.json` reports revision 9, with `minReader` and
-`wireVersion` both at 6. KINTEG-015b–015d add no DDL.
-
-**Impact:** Tests and docs written for 015c/015d should assert the current
-revision from `schema/version.json`, not a literal 7. The spec's examples can be
-corrected when 015d's docs sweep touches them.
-
 ## Questions
 
 No new product decision is made by the cleanup. The GH-215 and deferred
 PORT-020 1.0.0 decisions remain with the maintainer.
 
 ## Resolved
+
+### ISS-006: Spec examples pin schema revision 7
+
+| Field      | Value                             |
+| ---------- | --------------------------------- |
+| Status     | Resolved                          |
+| Severity   | Low                               |
+| Discovered | Bookkeeping pass, 2026-11-29      |
+| Module     | 06-downstream-integration-surface |
+
+**Context:** The KINTEG-015 design spec showed `"schemaRevision": 7` in its
+capability examples, because 015a introduced revision 7. PERF-001 (#319) then
+added `observation_meta` in revision 8, and #324 repaired FTS triggers in
+revision 9. `schema/version.json` reports revision 9, with `minReader` and
+`wireVersion` both at 6.
+
+**Resolution (2026-12-12):** v0.5.0 advertises `schemaRevision` 9. The design
+spec's capability examples now note that stamp. Tests and health responses
+read the live revision from `schema/version.json`.
 
 ### ISS-001: API rate limits lower than expected
 
@@ -128,6 +128,9 @@ The remaining release work is tracked under C12.
 homebrew-tap#1 is merged. Remaining acceptance belongs to C0/C2/C12, not this
 resolved no-release issue.
 
+**Reconciliation (2026-12-12):** v0.5.0 is latest. Remaining acceptance still
+belongs to C0/C2/C12, not this resolved no-release issue.
+
 ### ISS-007: No reconnect signal for the runtime re-check
 
 | Field      | Value                                 |
@@ -146,7 +149,7 @@ cannot be met as written.
 can go stale after a daemon is replaced. Receipts stay correct.
 
 **Resolution (2026-12-07):**
-[KINTEG-016](./modules/06-downstream-integration-surface.aps.md#kinteg-016-daemon-instance-signal-for-the-runtimes-re-check-after-reconnect)
+[KINTEG-016](./archive/modules/06-downstream-integration-surface.aps.md#kinteg-016-daemon-instance-signal-for-the-runtimes-re-check-after-reconnect)
 merged in [#472](https://github.com/eddacraft/kindling/pull/472) (`0bd732a`).
 Every daemon response carries an `X-Kindling-Instance` header. The client keeps
 a generation that rises when a different or unknown daemon answers. The

@@ -47,7 +47,7 @@ including the exact `--db` flag for later commands.
 Search across captured context with full-text retrieval:
 
 ```bash
-kindling search "JWT" --all-repos --db ~/.kindling/demo/kindling.db
+kindling search "JWT" --db ~/.kindling/demo/kindling.db
 ```
 
 Search returns pins first, then the latest closed-capsule summary in scope,

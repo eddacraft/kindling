@@ -4,7 +4,7 @@
 | ---- | ------ | ----------- |
 | CONV | @aneki | In Progress |
 
-**Last reviewed:** 2026-11-13 (v0.4.1 is the latest published release; C1/C3/C4 archived; C0/C2/C12 retain unmet acceptance).
+**Last reviewed:** 2026-12-12 (v0.5.0 is the latest published release; C1/C3/C4/C5/C6/C7/C8 archived; C0/C2/C12 retain unmet acceptance).
 
 ## Purpose
 
@@ -19,7 +19,7 @@ Execution plan: [../execution/2026-06-22-conversion-surface-delivery.md](../arch
 - ~~npm publish of `@eddacraft/kindling-adapter-vscode`~~ (_superseded by D-010_); VSIX on GitHub Release
 - OpenCode plugin bundled into and installed by the `kindling` binary (C13)
 - Asciinema demo embedded in README
-- Follow-up CLI depth (`stats`, `wrap`, `tui`, search filters) and docs sync (C1–C11)
+- Follow-up CLI depth: `stats` (C4, shipped), `wrap`/`tui`/search filters (C5–C7, shipped in v0.5.0), remaining docs sync (C9–C11)
 
 ## Out of Scope
 
@@ -48,12 +48,13 @@ Execution plan: [../execution/2026-06-22-conversion-surface-delivery.md](../arch
 
 ## Delivery boundary
 
-C1/C3/C4 are Complete and indexed in [completed.aps.md](../completed.aps.md);
-their details are in the [archive](../archive/modules/08-conversion-surface.aps.md).
-C0's merge and binary release are delivered, but the execution checklist still
-owes a recorded/embedded demo and verified external docs publication. C2's VSIX
-and docs are released; a Cursor/Windsurf install smoke receipt is missing.
-C12 remains In Progress until the remaining install/editor checks are supplied.
+C1/C3/C4 (v0.4.0) and C5/C6/C7/C8 (v0.5.0) are Complete and indexed in
+[completed.aps.md](../completed.aps.md); their details are in the
+[archive](../archive/modules/08-conversion-surface.aps.md). C0's merge and
+binary release are delivered, but the execution checklist still owes a
+recorded/embedded demo and verified hosted docs publication. C2's VSIX and
+docs are released; a Cursor/Windsurf install smoke receipt is missing. C12
+remains In Progress until the remaining install/editor checks are supplied.
 
 ## Work Items
 
@@ -62,10 +63,6 @@ C12 remains In Progress until the remaining install/editor checks are supplied.
 | C0  | Merge conversion surface + release  | 0    | In Progress | `feat/conversion-surface`                 |
 | C12 | Post-release verification           | 0    | In Progress | —                                         |
 | C2  | VSIX + Cursor/Windsurf docs         | 1    | Merged      | `feat/vscode-vsix-and-cursor-docs` (#155) |
-| C5  | kindling wrap                       | 2    | Draft       | `feat/cli-wrap`                           |
-| C6  | kindling tui                        | 2    | Draft       | `feat/cli-tui`                            |
-| C7  | Search filters                      | 2    | Draft       | `feat/cli-search-filters`                 |
-| C8  | VS Code wrap/tasks docs             | 2    | Draft       | `docs/vscode-wrap-tasks`                  |
 | C9  | why-kindling one-pager              | 3    | Draft       | `docs/why-kindling-and-sync`              |
 | C10 | External docs sync script           | 3    | Draft       | `docs/why-kindling-and-sync`              |
 | C11 | Composite GitHub Action             | 4    | Draft       | `feat/kindling-action`                    |
@@ -125,22 +122,38 @@ Re-run the Task 0.2 checklist once the v0.4.0 GitHub Release is published.
 
 ### C12 reconciliation (2026-11-13)
 
-- Latest published GitHub Release is [v0.4.1](https://github.com/eddacraft/kindling/releases/tag/v0.4.1)
+- Latest published GitHub Release was then [v0.4.1](https://github.com/eddacraft/kindling/releases/tag/v0.4.1)
   (2026-11-10), with seven binary archives, a VSIX and eight SHA256 sidecars.
   v0.4.0 remains published. Assets do not prove every native install journey.
 - [homebrew-tap#1](https://github.com/eddacraft/homebrew-tap/pull/1) merged on
   2026-10-22. Remove that merge from the outstanding checklist; a fresh install
   from tap main and the macOS/Linux matrix still need receipts.
-- crates.io carries all eight publishable workspace crates at 0.4.1. Runtime
+- crates.io carried all eight publishable workspace crates at 0.4.1. Runtime
   publication is no longer pending. npm remains retired; current deprecation
   notices were read back, not changed, in this reconciliation.
 - The release workflows for both v0.4.0 and v0.4.1 conclude failure even though
-  their binary and VSIX assets are present. Do not call release automation green;
-  Homebrew automation fixes after v0.4.1 are merged, unreleased maintenance.
+  their binary and VSIX assets are present. Do not call those runs green.
 - Still owed: native install coverage in PORT-010/014, fresh Claude Code session
   coverage in PORT-015, the Cursor/Windsurf VSIX smoke receipt, the demo embed,
-  external docs publication evidence, and confirmation that unused NPM_TOKEN
+  hosted docs publication evidence, and confirmation that unused NPM_TOKEN
   was removed. Secret values were not inspected and no release action was taken.
+
+### C12 reconciliation (2026-12-12)
+
+- Latest published GitHub Release is [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0)
+  (2026-12-12), with seven binary archives, a VSIX and checksum sidecars.
+  crates.io carries all eight publishable workspace crates at 0.5.0. The
+  Homebrew tap formula on `main` is version 0.5.0. The v0.5.0 `release.yml`
+  run concluded success.
+- C5 (`kindling wrap`, #258), C6 (`kindling tui`, #263), C7 (search filters,
+  #259) and C8 (VS Code wrap/tasks docs, #262) are included in v0.5.0 and
+  archived.
+- Still owed from earlier reconciliations: native install coverage in
+  PORT-010/014, fresh Claude Code session coverage in PORT-015, the
+  Cursor/Windsurf VSIX smoke receipt, the demo embed, hosted docs publication
+  evidence, and confirmation that unused NPM_TOKEN was removed. The v0.5.0
+  GitHub Release notes record that the hosted installation guide and CLI
+  reference update is merged but not yet deployed.
 
 ### C14: crates.io trusted publishing (Draft)
 
@@ -155,7 +168,7 @@ which are in the same position.
 
 ### C2 release and acceptance
 
-PR #155 is an ancestor of v0.4.0. Both v0.4.0 and v0.4.1 have the packaged
+PR #155 is an ancestor of v0.4.0. v0.4.0, v0.4.1 and v0.5.0 have the packaged
 VSIX and checksum attached; Cursor/Windsurf installation remains unverified.
 This is Merged with released implementation, pending the manual acceptance
 receipt. Thin-client/adapter daemon leaks remain tracked as ISS-004.

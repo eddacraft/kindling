@@ -4,23 +4,24 @@
 
 | Scope          | Status   | Items | Reconciled |
 | -------------- | -------- | ----- | ---------- |
-| Delivered work | Complete | 44    | 2026-11-13 |
+| Delivered work | Complete | 58    | 2026-12-12 |
 
 ## Purpose and archive rule
 
-This index follows the sibling anvil-001 pattern: historical task detail lives
-under `plans/archive/modules/`; [index.aps.md](./index.aps.md) locates active work.
-A merged change is archived as Complete only with release or live internal-use
-evidence and no outstanding acceptance for that item. Mixed modules retain their
-unfinished items. Later defects remain separately tracked; an archive receipt
-records delivery, not a claim that the implementation is defect-free.
+Historical task detail lives under `plans/archive/modules/`;
+[index.aps.md](./index.aps.md) locates active work. A merged change is archived
+as Complete only with release or live internal-use evidence and no outstanding
+acceptance for that item. Mixed modules retain their unfinished items. Later
+defects remain separately tracked; an archive receipt records delivery, not a
+claim that the implementation is defect-free.
 
 [The archived reconciliation report](./archive/reconciliation/2026-11-13-aps-cleanup.md)
 records the 2026-11-13 audit of 87 dispositions and delivery evidence. It recorded
-44 Complete, 14 Superseded and 29 active items at that time; the live index owns
-the current active set. Superseded work is listed separately and excluded from
-completed counts. No current supported intent-event implementation was found;
-KINTENT-001..006 remain blocked under GH-215.
+44 Complete, 14 Superseded and 29 active items at that time. The 2026-12-12
+pass added the v0.5.0 deliveries below. The live index owns the current active
+set. Superseded work is listed separately and excluded from completed counts.
+No current supported intent-event implementation was found; KINTENT-001..006
+remain blocked under GH-215.
 
 The [archive map](./archive/README.md) also indexes completed execution plans,
 post-merge reviews, superseded specs, brainstorms, Node-era plans and the
@@ -33,15 +34,21 @@ historical maintenance log.
 - [v0.4.1](https://github.com/eddacraft/kindling/releases/tag/v0.4.1), published
   2026-11-10, commit `1dc494883a55e6d4a0e883bd7d41469a7e4dbc18`;
   eight non-yanked workspace crates on crates.io, including kindling-runtime.
+- [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0), published
+  2026-12-12, commit `b5e6df7999e1cf7c013973ffff02c539531740ff`;
+  seven target archives and the VSIX, each with a checksum; crates.io 0.5.0
+  for all eight publishable workspace crates. The `release.yml` run for the tag
+  concluded success.
 - [npm v0.1.2 publication](https://github.com/eddacraft/kindling/actions/runs/22067119341)
   succeeded; the ten retired npm package notices were read back on 2026-11-13.
   PUBLISH-001's PR #35 postdates that release and is included in v0.4.0.
-- [anvil v0.9.0-beta](https://github.com/eddacraft/anvil-001/releases/tag/v0.9.0-beta),
-  published 2026-07-12, contains both PORT-011 integration PRs.
+- anvil v0.9.0-beta, published 2026-07-12, contains both PORT-011 integration
+  PRs.
 
 v0.3.0 is a tag and crates.io release, not a published GitHub Release.
-The v0.4.0/v0.4.1 binary/VSIX assets exist, while both release workflows have
-an overall failure conclusion. Native acceptance gaps stay in active modules.
+The v0.4.0/v0.4.1 binary/VSIX assets exist; those release workflows concluded
+failure. The v0.5.0 release workflow concluded success. Native acceptance gaps
+for PORT-010/014/015 and C0/C2/C12 stay in active modules.
 
 ## Historical npm delivery
 
@@ -101,6 +108,29 @@ an overall failure conclusion. Native acceptance gaps stay in active modules.
 | KINTEG-013 | Keep outage spooling independent of backlog depth            | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
 | KINTEG-014 | Index deterministic scoped reads                             | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
 
+## Downstream contracts included in v0.5.0
+
+| Item        | Description                                                      | Status   | Detail                                                                                          |
+| ----------- | ---------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------- |
+| KINTEG-007  | Publish adapter fixtures (Claude Code, OpenCode, PocketFlow)     | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+| KINTEG-015a | Generic-event types, detector profile and schema revision 7      | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+| KINTEG-015b | Keyed durable write path, barrier, forget and export/import      | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+| KINTEG-015c | Daemon append and lookup routes, concurrency and client recovery | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+| KINTEG-015d | Forget route, runtime facade, advertising and crash tests        | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+| KINTEG-016  | Daemon instance signal for support and settings re-checks        | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+
+KINTEG-015e remains in the [active module](./modules/06-downstream-integration-surface.aps.md)
+until the post-publish keyed round-trip receipt is recorded.
+
+## Retrieval performance included in v0.5.0
+
+| Item     | Description                                       | Status   | Detail                                                                        |
+| -------- | ------------------------------------------------- | -------- | ----------------------------------------------------------------------------- |
+| PERF-001 | Narrow metadata table for the candidate join      | Complete | [10-retrieval-performance](./archive/modules/10-retrieval-performance.aps.md) |
+| PERF-002 | Concurrent reads and writes in the daemon         | Complete | [10-retrieval-performance](./archive/modules/10-retrieval-performance.aps.md) |
+| PERF-003 | Session-scoped search (repo scope left unchanged) | Complete | [10-retrieval-performance](./archive/modules/10-retrieval-performance.aps.md) |
+| PERF-004 | Rank only the last 30 days for large match sets   | Complete | [10-retrieval-performance](./archive/modules/10-retrieval-performance.aps.md) |
+
 ## Conversion improvements included in v0.4.0
 
 | Item | Description                    | Status   | Detail                                                                  |
@@ -108,6 +138,15 @@ an overall failure conclusion. Native acceptance gaps stay in active modules.
 | C1   | install.sh demo prompt         | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
 | C3   | Workspace auto-detect (search) | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
 | C4   | kindling stats                 | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
+
+## Conversion improvements included in v0.5.0
+
+| Item | Description             | Status   | Detail                                                                  |
+| ---- | ----------------------- | -------- | ----------------------------------------------------------------------- |
+| C5   | kindling wrap           | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
+| C6   | kindling tui            | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
+| C7   | Search filters          | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
+| C8   | VS Code wrap/tasks docs | Complete | [08-conversion-surface](./archive/modules/08-conversion-surface.aps.md) |
 
 ## Public direction live on main and included in v0.4.0
 

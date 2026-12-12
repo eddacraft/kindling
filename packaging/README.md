@@ -84,14 +84,15 @@ nothing from npm.
 > `@eddacraft/*` packages on npm are the retired 0.1.x TypeScript engine and are
 > being deprecated with [`scripts/deprecate.sh`](../scripts/deprecate.sh). The
 > packages under `packages/` are `private` and live on as source, bundled into
-> the VSIX (and, later, into the OpenCode plugin the binary installs).
+> the VSIX. The OpenCode adapter is used from a clone of this repository.
 
 ## 4. Homebrew (`eddacraft/tap`)
 
 The shared tap at [github.com/eddacraft/homebrew-tap](https://github.com/eddacraft/homebrew-tap)
 already ships **anvil** (`brew install eddacraft/tap/anvil`). kindling joins the
-same tap: publish [`packaging/homebrew/kindling.rb`](./homebrew/kindling.rb) as
-`Formula/kindling.rb`.
+same tap. [`packaging/homebrew/kindling.rb`](./homebrew/kindling.rb) is a
+template (placeholder version and checksums); `release.yml` generates the live
+`Formula/kindling.rb` at tag time.
 
 **Per-release (automated):** `release.yml` opens a PR in `eddacraft/homebrew-tap`
 after assets upload. Requires the `HOMEBREW_TAP_TOKEN` secret on this repo (see

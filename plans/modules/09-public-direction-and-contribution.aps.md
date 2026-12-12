@@ -4,8 +4,8 @@
 | ------ | ------ | ----------- |
 | PUBDIR | @aneki | In Progress |
 
-**Last reviewed:** 2026-11-13. PUBDIR-001/002 are Complete: PR #151 is
-included in v0.4.0 and the public files are live on main. Their detail is in the
+**Last reviewed:** 2026-12-12. PUBDIR-001/002 are Complete: PR #151 is
+included in v0.4.0 through v0.5.0 and the public files are live on main. Their detail is in the
 [archive](../archive/modules/09-public-direction-and-contribution.aps.md) and
 [completed index](../completed.aps.md). PUBDIR-003..007 remain Draft: no
 ROADMAP.md, contributor issue forms or reviewed projection implementation exist.
@@ -91,7 +91,7 @@ invited.
 - [08-conversion-surface](./08-conversion-surface.aps.md) (CONV) — owns install
   and adoption conversion; PUBDIR owns direction and contribution legibility.
   C9's why-kindling material must not tell a competing story.
-- Anvil KFIT — downstream governance integration remains distinct from
+- Anvil — downstream governance integration remains distinct from
   standalone kindling's public contribution contract.
 
 **Exposes:**

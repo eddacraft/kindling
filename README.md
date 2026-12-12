@@ -16,7 +16,7 @@ No Node.js or Rust required:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eddacraft/kindling/main/install.sh | sh
 kindling demo
-kindling search "JWT" --all-repos --db ~/.kindling/demo/kindling.db
+kindling search "JWT" --db ~/.kindling/demo/kindling.db
 kindling browse --db ~/.kindling/demo/kindling.db
 ```
 
