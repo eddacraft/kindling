@@ -57,7 +57,7 @@ Dependency flow: `types ← store ← provider`; `service → types,store,provid
 
 ### TypeScript packages (`packages/`)
 
-All four are `"private": true` and **not published to npm** (D-010). They live on as source: the thin client is bundled into the editor extension VSIX (and later into the OpenCode plugin the binary installs).
+All four are `"private": true` and **not published to npm** (D-010). They live on as source: the thin client is bundled into the editor extension VSIX. The OpenCode adapter is used from a clone of this repository.
 
 ```
 @eddacraft/kindling                    → thin HTTP-over-UDS client for the Rust daemon (no native deps)

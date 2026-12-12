@@ -256,12 +256,16 @@ Invariants:
 
 ```jsonc
 // GET /v1/health additions (serde(default), no deny_unknown_fields); quota omitted when unset
-{ "schemaVersion": 6, "schemaRevision": 7, "features": [{ "name": "generic-event", "version": 1,
+{ "schemaVersion": 6, "schemaRevision": 9, "features": [{ "name": "generic-event", "version": 1,
   "limits": { "maxPayloadBytes": 262144, "maxKeyBytes": 256, "maxSchemaNameBytes": 128,
               "projectQuotaBytes": 1073741824, "secretDetectorVersion": 1 } }] }
 // before 015d merges (and in 0.4.x): no generic-event entry
-{ "schemaVersion": 6, "schemaRevision": 7, "features": [] }
+{ "schemaVersion": 6, "schemaRevision": 9, "features": [] }
 ```
+
+015a introduced revision 7. The published 0.5.0 stamp is 9 (`observation_meta`
+in 8, FTS trigger repair in 9). Tests and health responses read
+`schema/version.json`, not a literal 7.
 
 An unknown feature entry or `limits` shape never fails a health parse; the
 client types `limits` only for `generic-event` v1 (golden test pins the shape).

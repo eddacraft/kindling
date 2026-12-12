@@ -31,7 +31,7 @@ The client talks to the Rust `kindling` daemon, which is installed separately:
 cargo install eddacraft-kindling
 
 # or via the install script
-curl -fsSL https://docs.eddacraft.ai/kindling/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/eddacraft/kindling/main/install.sh | sh
 ```
 
 ### Installation Documentation
@@ -64,7 +64,9 @@ await kindling.appendObservation(
   { capsuleId: capsule.id },
 );
 
-// Retrieve relevant context
+// Retrieve relevant context. Queries are plain text by default; pass
+// queryMode: 'advanced' for FTS5 syntax. excludeSessionIds (repeatable)
+// leaves those sessions out of ranked hits; pins and the current summary stay.
 const results = await kindling.retrieve({
   query: 'authentication token',
   scopeIds: { sessionId: 'session-1' },
@@ -152,7 +154,7 @@ detect format changes.
 
 ## Documentation
 
-Full documentation at [docs.eddacraft.ai/docs/kindling](https://docs.eddacraft.ai/docs/kindling/overview).
+Full documentation at [docs.eddacraft.ai/kindling](https://docs.eddacraft.ai/kindling/overview).
 
 ## Requirements
 

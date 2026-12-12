@@ -61,6 +61,7 @@ behaviour.
   execution and review records, reconciliation history, superseded specs,
   brainstorms and Node-era implementation plans.
 - [archive/research/](archive/research/): early external pattern research.
-- [releases/](releases/): per-release notes. [CHANGELOG.md](../CHANGELOG.md) is
-  the canonical record.
+- [releases/](releases/): per-release notes, including
+  [v0.5.0](releases/v0.5.0.md). [CHANGELOG.md](../CHANGELOG.md) is the
+  canonical record.
 - [third-party/](third-party/): notes on vendored code.

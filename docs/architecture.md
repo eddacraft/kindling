@@ -65,7 +65,7 @@ The architecture is deliberately layered to separate concerns:
      │          - Observations     - FTS5 BM25 ranking           │
      │          - Capsules         - Recency scoring             │
      │          - Summaries        - Deterministic combine       │
-     │          - Pins                                           │
+     │          - Pins, generic events                           │
      │          - FTS5 + WAL                                     │
      │                    └───────┬───────┘                      │
      │                            ▼                              │
@@ -103,7 +103,7 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 
 **Responsibilities:**
 
-- Define `Observation`, `ObservationKind`, `Capsule`, `CapsuleType`, `CapsuleStatus`, `ScopeIds`, summaries, and pins.
+- Define `Observation`, `ObservationKind`, `Capsule`, `CapsuleType`, `CapsuleStatus`, `ScopeIds`, summaries, pins, and generic-event envelopes.
 - Define the retrieval and list request/response shapes, the capability handshake (`Capability`, kind registry), and redaction evidence.
 - Optional `ts-rs` feature generates checked-in TypeScript bindings under `crates/kindling-types/bindings/`. CI fails on drift.
 
@@ -116,10 +116,11 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 **Responsibilities:**
 
 - FTS5 indexing with WAL mode for concurrent reads.
-- Schema v6, governed by the cross-language contract (`schema/schema.sql` + `schema/version.json`).
+- Schema revision 9 (`MAX(schema_migrations.version)`), governed by the cross-language contract (`schema/schema.sql` + `schema/version.json`). `PRAGMA user_version` stays at `minReader` (6) so 0.4 binaries can still open the database.
 - Per-project database at `~/.kindling/projects/<hash>/kindling.db` (`KINDLING_DB_PATH` overrides).
 - Embeds a vendored copy of the schema contract (`crates/kindling-store/schema/`), kept in sync by `scripts/sync-vendored-schema.sh` and a CI drift gate.
 - Opens pre-existing databases at or above `minCompatible` and applies forward migrations in Rust.
+- Stores keyed generic events (`generic_events`, `generic_event_usage`) with no FTS coupling to observations.
 
 **Dependencies:** `kindling-types`.
 

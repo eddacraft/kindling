@@ -1,6 +1,6 @@
 # Project Context
 
-User-owned APS context, reconciled 2026-12-07.
+User-owned APS context, reconciled 2026-12-12.
 
 ## Overview
 
@@ -19,7 +19,7 @@ Follow AGENTS.md and the repository branching/worktree guides for execution.
 
 - [index.aps.md](./index.aps.md) lists active modules and next decisions.
 - [completed.aps.md](./completed.aps.md) indexes completed task detail under
-  `plans/archive/modules/`, following the sibling anvil-001 layout.
+  `plans/archive/modules/`.
 - [archive/README.md](./archive/README.md) maps execution plans, post-merge
   reviews, reconciliation reports, superseded specs, brainstorms, Node-era plans
   and the historical maintenance log.
@@ -42,9 +42,9 @@ Follow AGENTS.md and the repository branching/worktree guides for execution.
 
 ## Current delivery and validation
 
-Latest published release: v0.4.1 (2026-11-10); `main` carries unreleased 0.5.0
-work. See the [archived reconciliation report](./archive/reconciliation/2026-11-13-aps-cleanup.md)
-for ancestry, registry and archive evidence, and the
+Latest published release: v0.5.0 (2026-12-12). See the
+[archived reconciliation report](./archive/reconciliation/2026-11-13-aps-cleanup.md)
+for earlier ancestry, registry and archive evidence, and the
 [historical maintenance log](./archive/maintenance.md) for repository hygiene.
 The deferred 1.0.0 declaration is still a decision.
 

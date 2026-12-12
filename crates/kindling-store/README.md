@@ -30,7 +30,8 @@ kindling stores local development memory as structured records:
 - **Capsules:** bounded sessions or workflow runs.
 - **Summaries:** compacted context for continuity.
 - **Pins:** user-controlled priority memory.
-- **Retrieval indexes:** local search over captured context.
+- **Generic events:** keyed opaque payloads (`generic-event@1`), stored separately from observations and not retrieved by search.
+- **Retrieval indexes:** local search over captured context. The schema revision is 9; `PRAGMA user_version` stays at 6 so 0.4 binaries can still open the database.
 
 ## Documentation
 

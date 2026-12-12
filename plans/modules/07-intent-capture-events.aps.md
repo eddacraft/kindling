@@ -4,12 +4,12 @@
 | ------- | ------ | ------- |
 | KINTENT | @aneki | Blocked |
 
-**Last reviewed:** 2026-11-13.
+**Last reviewed:** 2026-12-12.
 
 ## Availability and reconciliation
 
 **Blocked:** the old TypeScript intent implementation was removed by PR #105.
-The published v0.4.0/v0.4.1 Rust CLI and thin client do not implement this
+The published v0.4.0 through v0.5.0 Rust CLI and thin client do not implement this
 append-only intent contract. PocketFlow's intent-name inference is a different
 feature. Historical merge receipts below do not establish current availability.
 [GH-215](https://github.com/eddacraft/kindling/issues/215) owns the decision to

@@ -7,7 +7,7 @@
 | ----- | ------ | ------ | --------- |
 | KCRYP | @aneki | Draft  | high      |
 
-**Last reviewed:** 2026-12-06. All items are Draft; review and maintainer
+**Last reviewed:** 2026-12-12. All items are Draft; review and maintainer
 approval are required before promotion. This proposal neither changes the
 existing release freeze nor restores the retired intent-event contract.
 
@@ -31,7 +31,8 @@ record identity, redaction and offline operation.
   programme or use its historical tests as current acceptance.
 - [KINTEG](./06-downstream-integration-surface.aps.md), including the
   generic-event contract and spool retention, retains its scope and release
-  gates; [PERF](./10-retrieval-performance.aps.md) retains retrieval ownership.
+  gates; retrieval performance (PERF-001..004) is Complete in v0.5.0
+  ([archive](../archive/modules/10-retrieval-performance.aps.md)).
 - kindling's Rust crates ship through crates.io. A new dependency must be
   reproducibly resolvable and publishable without private credentials or a
   private Git dependency; a private reference proof is not a release.

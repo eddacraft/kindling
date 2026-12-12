@@ -1,11 +1,11 @@
 # Retrieval Performance
 
-| ID   | Owner        | Status      | Model           | Reasoning |
-| ---- | ------------ | ----------- | --------------- | --------- |
-| PERF | @chrisco-dev | In Progress | claude-opus-5-5 | high      |
+| ID   | Owner        | Status   | Model           | Reasoning |
+| ---- | ------------ | -------- | --------------- | --------- |
+| PERF | @chrisco-dev | Complete | claude-opus-5-5 | high      |
 
-**Last reviewed:** 2026-11-29. PERF-001 to PERF-003 merged on 2026-11-23 and
-PERF-004 on 2026-11-29; none is released yet. The investigation behind this module is in
+**Reconciled:** 2026-12-12. PERF-001 to PERF-004 are Complete in v0.5.0.
+This file is historical delivery detail; it does not authorise new work. The investigation behind this module is in
 [#316](https://github.com/eddacraft/kindling/issues/316). The full report is a
 comment on that issue. The order and scope were agreed with Josh on 2026-11-23,
 after the query-syntax fix ([#311](https://github.com/eddacraft/kindling/issues/311),
@@ -90,8 +90,9 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-001: Narrow metadata table for the candidate join
 
-- **Status:** Merged — [#319](https://github.com/eddacraft/kindling/pull/319)
-  (`521cdeb`, 2026-11-23); not yet released.
+- **Status:** Complete
+- **Delivery evidence (2026-12-12):** Included in published GitHub Release [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0) and crates.io 0.5.0.
+- **Historical status:** Merged — [#319](https://github.com/eddacraft/kindling/pull/319).
 - **Intent:** Make broad searches 2–4× faster without changing any result.
 - **Expected Outcome:** The provider's observation candidate join reads a narrow
   per-observation metadata table instead of the wide `observations` row. The
@@ -117,8 +118,9 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-002: Concurrent reads and writes in the daemon
 
-- **Status:** Merged — [#320](https://github.com/eddacraft/kindling/pull/320)
-  (`7488556`, 2026-11-23); not yet released.
+- **Status:** Complete
+- **Delivery evidence (2026-12-12):** Included in published GitHub Release [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0) and crates.io 0.5.0.
+- **Historical status:** Merged — [#320](https://github.com/eddacraft/kindling/pull/320).
 - **Intent:** Stop a slow search from blocking capture and other requests for
   the same project.
 - **Expected Outcome:**
@@ -146,8 +148,9 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-003: Filter by scope before scoring the full match set
 
-- **Status:** Merged — [#322](https://github.com/eddacraft/kindling/pull/322)
-  (`d70a18d`, 2026-11-23); not yet released. Session scope only; repo scope
+- **Status:** Complete
+- **Delivery evidence (2026-12-12):** Included in published GitHub Release [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0) and crates.io 0.5.0.
+- **Historical status:** Merged — [#322](https://github.com/eddacraft/kindling/pull/322). Session scope only; repo scope
   missed the 1.5× gate and was left unchanged.
 - **Intent:** Make a scoped search pay for matches in its own scope, not for
   matches across the whole store.
@@ -170,8 +173,9 @@ other request for that project waits behind it in the daemon.
 
 ### PERF-004: Search the last 30 days first, only for large match sets
 
-- **Status:** Merged — [#323](https://github.com/eddacraft/kindling/pull/323)
-  (`3a3de49`, 2026-11-29); not yet released.
+- **Status:** Complete
+- **Delivery evidence (2026-12-12):** Included in published GitHub Release [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0) and crates.io 0.5.0.
+- **Historical status:** Merged — [#323](https://github.com/eddacraft/kindling/pull/323).
 - **Intent:** Bound the cost of the most expensive queries while keeping
   today's exact results for everything else.
 - **Expected Outcome:**

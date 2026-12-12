@@ -7,52 +7,49 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-11  |
+| Updated | 2026-12-12  |
 
 ## Current state
 
-Latest published release: **v0.4.1** (2026-11-10). `main` carries unreleased
-0.5.0 work. The Rust engine, daemon, CLI, hooks, client and runtime ship as
-binaries, a VSIX and crates; the thin TypeScript packages are private source and
-npm is retired (D-010).
+Latest published release: **v0.5.0** (2026-12-12). The Rust engine, daemon,
+CLI, hooks, client and runtime ship as binaries, a VSIX and crates; the thin
+TypeScript packages are private source and npm is retired (D-010).
+`generic-event@1` ships in this release.
 
 The **Modules** table is the live plan. [completed.aps.md](./completed.aps.md)
-indexes released work. The [archive](./archive/README.md) holds historical detail.
-Merged work stays active until release inclusion and acceptance evidence are
-recorded. Planning discoveries live in [issues.md](./issues.md).
+indexes released work. The [archive](./archive/README.md) holds historical
+detail. Merged work stays active until release inclusion and acceptance
+evidence are recorded. Planning discoveries live in [issues.md](./issues.md).
 
 ## Modules
 
 | Module                                                                                        | Focus                                            | Status      | Items |
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------- | ----- |
 | [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and lifecycle closeout  | In Progress | 4     |
-| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Adapter fixtures and `generic-event@1`           | In Progress | 8     |
+| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Post-publish acceptance for `generic-event@1`    | In Progress | 1     |
 | [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Restore or retire intent events (GH-215)         | Blocked     | 6     |
-| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, CLI depth and docs           | In Progress | 12    |
+| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, remaining CLI and docs       | In Progress | 8     |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Public roadmap and contributor projection        | In Progress | 5     |
-| [10-retrieval-performance](./modules/10-retrieval-performance.aps.md)                         | Scope-bounded retrieval performance              | In Progress | 4     |
 | [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Qualified checkpoints and scoped confidentiality | Draft       | 8     |
 
-Counts include blocked work and merged work awaiting release. Modules own item
-status and acceptance detail.
+Counts include blocked work and merged work awaiting acceptance. Modules own
+item status and acceptance detail. Retrieval performance (PERF-001..004) is
+Complete in v0.5.0 and lives in the [completed index](./completed.aps.md).
 
 ## What's next
 
-- **KINTEG-015e is Ready; release prep is in PR #496.** The `keyed-durable`
-  bench group (#474), docs sweep (#475) and report-only APFS evidence (#503)
-  are on `main`. PR #496 carries the 0.5.0 version bump and ext4 gate evidence.
-  Merge, the release-commit failpoint matrix, notes promotion, crates.io
-  publication, the `v0.5.0` tag, GitHub Release and post-publish install remain.
-  `main` advertises `generic-event@1`, labels every response with its
-  daemon instance, and carries the unreleased 0.5.0 contract. Any 0.4.x patch
-  still comes from `release/0.4`. 0.4.x never supports `generic-event@1`.
+- **KINTEG-015e is In Progress.** v0.5.0 is tagged and published (GitHub
+  Release and crates.io). Remaining: a recorded clean install from crates.io
+  that repeats the keyed commit, restart and lookup round-trip. Any 0.4.x
+  patch still comes from `release/0.4`. 0.4.x never supports
+  `generic-event@1`.
 - **Native and release acceptance:** PORT-010/014/015 and C0/C2/C12 still need
-  native install, plugin and editor receipts, the demo embed and external-docs
+  native install, plugin and editor receipts, the demo embed and hosted-docs
   evidence. Release assets alone do not prove those journeys.
-- **Merged but unreleased:** KINTEG-007, KINTEG-015a..d, KINTEG-016 and
-  PERF-001..004 wait for 0.5.0. KINTENT-001..006 remain blocked on GH-215;
-  PORT-020 keeps the deferred 1.0.0 decision and anvil bridge follow-up.
-- **Not authorised by prerequisites:** PUBDIR-003..007 and conversion C5..C11/
+- **Blocked and deferred:** KINTENT-001..006 remain blocked on GH-215;
+  PORT-020 keeps the deferred 1.0.0 decision and anvil TypeScript-bridge
+  follow-up.
+- **Not authorised by prerequisites:** PUBDIR-003..007 and conversion C9..C11/
   C13/C14 remain Draft. KCRYP-001..008 remain Draft behind external versioned
   capability and public-safe distribution gates.
 
