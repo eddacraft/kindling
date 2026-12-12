@@ -20,6 +20,8 @@ an unrelated project; the command you run is still `kindling`.)
 kindling demo
 kindling search "JWT"
 kindling browse
+kindling tui
+kindling wrap -- echo "hello"
 kindling log "JWT tokens expire after 15 minutes, not 1 hour"
 kindling status
 kindling stats

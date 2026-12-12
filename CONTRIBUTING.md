@@ -19,7 +19,7 @@ kindling/
 │   ├── kindling-client/    #   daemon-backed Rust SDK (default for integrations)
 │   ├── kindling-service/   #   in-process orchestration (embedded, zero-IPC)
 │   ├── kindling-runtime/   #   embeddable facade: attach-or-start daemon + spool
-│   ├── kindling-server/    #   daemon runtime (HTTP/1 over UDS)
+│   ├── kindling-server/    #   daemon runtime (HTTP/1 over UDS; TLS loopback TCP on Windows)
 │   ├── kindling-store/     #   SQLite persistence (FTS5 + WAL)
 │   ├── kindling-provider/  #   deterministic local retrieval (FTS5 BM25 + recency)
 │   ├── kindling-bench/     #   latency, throughput, and resource benchmark harness

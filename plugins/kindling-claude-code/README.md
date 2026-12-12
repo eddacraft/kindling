@@ -18,7 +18,8 @@ cargo install eddacraft-kindling
 ```
 
 Verify with `kindling --version`. (Hooks fail open — if the binary is missing
-they no-op and never block your session.)
+they no-op and never block your session.) Install the marketplace plugin
+**0.1.4** together with binary **0.5.0**.
 
 **Add the marketplace, then install the plugin:**
 

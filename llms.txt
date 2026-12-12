@@ -24,6 +24,8 @@ kindling is infrastructure — it captures context but does not assert truth. Go
 - [Use Cases](docs/use-cases.md): When kindling fits, and getting started
 - [Development Guide](docs/development.md): Repo map, drift gates, invariants, change recipes
 - [Schema Contract](schema/README.md): SQLite schema contract and migrations
+- [Integrations](docs/integrations.md): adapter matrix and keyed generic events (Rust)
+- [Security](SECURITY.md): supported versions and generic-event handling
 
 ## Plan
 

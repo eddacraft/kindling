@@ -33,6 +33,8 @@ Avoid this crate for multi-tool concurrent access unless you know exactly how st
 - Mask secrets at the service boundary.
 - Export and import kindling bundles.
 
+Keyed generic events (`generic-event@1`) are not part of this crate's public API. Use [`kindling-client`](https://crates.io/crates/kindling-client) or [`kindling-runtime`](https://crates.io/crates/kindling-runtime).
+
 ## Documentation
 
 Full docs: **[docs.eddacraft.ai/kindling](https://docs.eddacraft.ai/kindling/overview)**

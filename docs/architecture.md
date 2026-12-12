@@ -4,11 +4,11 @@
 
 kindling is a local-first memory and continuity engine for AI-assisted development. It captures observations from development sessions, organizes them into capsules (bounded units of meaning), and provides deterministic, explainable retrieval.
 
-kindling is Rust-canonical: the engine is a workspace of eight published Rust crates (plus a private benchmark crate), fronted by a local daemon (`kindling serve`) that speaks HTTP/1 over a Unix domain socket. The daemon makes concurrent multi-tool access safe — many adapters, hooks, and CLI invocations can talk to one engine without fighting over the database.
+kindling is Rust-canonical: the engine is a workspace of eight published Rust crates (plus a private benchmark crate), fronted by a local daemon (`kindling serve`) that speaks HTTP/1 over a Unix domain socket, or TLS over loopback TCP on Windows. The daemon makes concurrent multi-tool access safe — many adapters, hooks, and CLI invocations can talk to one engine without fighting over the database.
 
 > The canonical published docs live at **docs.eddacraft.ai/kindling**.
 >
-> The TypeScript package `@eddacraft/kindling` (in `packages/kindling`) is a **thin HTTP-over-UDS client** for the Rust `kindling` binary. It is not published to npm: it is bundled into the editor extension VSIX and used from source by the in-repo adapters. It does not ship a binary; it resolves `$KINDLING_BIN` or a `kindling` on `PATH` (from the install script, `cargo install eddacraft-kindling` or Homebrew) and auto-spawns it on first use. The `@eddacraft/*` versions on npm are the retired 0.1.x TypeScript engine and are deprecated.
+> The TypeScript package `@eddacraft/kindling` (in `packages/kindling`) is a **thin HTTP client** for the Rust `kindling` binary (UDS on Unix; TLS over loopback TCP on Windows). It is not published to npm: it is bundled into the editor extension VSIX and used from source by the in-repo adapters. It does not ship a binary; it resolves `$KINDLING_BIN` or a `kindling` on `PATH` (from the install script, `cargo install eddacraft-kindling` or Homebrew) and auto-spawns it on first use. The `@eddacraft/*` versions on npm are the retired 0.1.x TypeScript engine and are deprecated.
 
 The architecture is deliberately layered to separate concerns:
 
@@ -272,7 +272,9 @@ unrelated project); the installed command and library are still `kindling`.
 ```
 kindling init
 kindling log
-kindling search <query> [--advanced]
+kindling wrap -- <command>
+kindling search <query> [--advanced] [--kind] [--after] [--before]
+                [--exclude-session] [--repo]
 kindling capsule open | close
 kindling status
 kindling stats [--json]

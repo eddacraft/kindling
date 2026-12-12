@@ -40,10 +40,11 @@ adapter with a bundler such as esbuild.
 ## Step 1: Create the client
 
 ```typescript
-import { Kindling } from '@eddacraft/kindling';
+import { Kindling, resolveProjectRoot } from '@eddacraft/kindling';
 
+const projectRoot = resolveProjectRoot(process.cwd());
 const kindling = new Kindling({
-  projectRoot: process.cwd(),
+  projectRoot,
 });
 ```
 
@@ -61,7 +62,7 @@ const capsule = await kindling.openCapsule({
   intent: 'debug authentication issue',
   scopeIds: {
     sessionId: 'session-1',
-    repoId: process.cwd(),
+    repoId: projectRoot,
   },
 });
 ```
@@ -80,7 +81,7 @@ await kindling.appendObservation(
     kind: 'error',
     content: 'JWT validation failed: token expired',
     provenance: { source: 'my-adapter', stack: 'Error at validate.ts:42' },
-    scopeIds: { sessionId: 'session-1', repoId: process.cwd() },
+    scopeIds: { sessionId: 'session-1', repoId: projectRoot },
   },
   { capsuleId: capsule.id },
 );
@@ -96,7 +97,7 @@ Before your agent acts, pull relevant prior context:
 ```typescript
 const result = await kindling.retrieve({
   query: 'JWT token expiration',
-  scopeIds: { sessionId: 'session-1', repoId: process.cwd() },
+  scopeIds: { sessionId: 'session-1', repoId: projectRoot },
 });
 
 for (const candidate of result.candidates) {
