@@ -1323,7 +1323,7 @@ dependencies = [
 name = "kindling-client"
 version = "0.5.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1372,7 +1372,7 @@ name = "kindling-server"
 version = "0.5.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "getrandom 0.4.3",
  "http-body-util",
