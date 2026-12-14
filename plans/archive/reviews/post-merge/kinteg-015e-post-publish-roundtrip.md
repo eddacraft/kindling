@@ -15,9 +15,13 @@ checks belong to PORT-010/014/015 and C0/C2/C12 and are not recorded here.
 ## Environment
 
 - Host: herdr (Linux 6.17 x86_64). The kindling home and project database were
-  on a local ext4 disk. The release binaries were built by `release.yml` and
-  the crates published with `scripts/publish.sh` elsewhere: herdr holds no
-  crates.io credentials and no packaged release output.
+  on a local ext4 disk. The release binaries were built by `release.yml`, and
+  herdr did not publish the crates: it holds no crates.io credentials. herdr did
+  run the earlier pre-publish packaged check (`cargo package` and a
+  `[patch.crates-io]` round-trip, 2026-12-07, at an earlier candidate commit,
+  under `/srv/media01/kindling/pkg-050` and `roundtrip-050`). Nothing from that
+  run was used here: every crate came from crates.io through a clean
+  `CARGO_HOME`, and every downloaded crate names the release commit.
 - Clean `CARGO_HOME` created for this check, so every crate was downloaded from
   crates.io. No workspace paths, `[patch]`, local registry or shared compiler
   cache (`RUSTC_WRAPPER` empty). Toolchain 1.100.1, the repository pin.
@@ -47,7 +51,7 @@ pre-release.
 | [kindling-types](https://crates.io/crates/kindling-types/0.5.0)         | 0.5.0   | `d0567a3c3c366003a9a2448d3c6ab91bc46345b4988200ad20ae640eea4db305` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:24Z | match  |
 
 `cargo install --locked` warned that the packaged 0.5.0 `Cargo.lock` pins
-versions yanked since publication (`serde`, `serde_core` and `serde_derive`
+versions that are yanked on crates.io (`serde`, `serde_core` and `serde_derive`
 1.0.229, `pin-project-lite` 0.2.17). The install still succeeds; the next
 release should refresh the lockfile.
 
