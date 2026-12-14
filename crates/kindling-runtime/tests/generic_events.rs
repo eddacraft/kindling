@@ -537,9 +537,31 @@ async fn a_failed_runtime_write_never_reaches_the_spool() {
 // ---------------------------------------------------------------------------
 // Shutdown
 
+/// Read one HTTP/1 response head (status line and headers) from `stream`,
+/// within `budget`.
+async fn read_head(stream: &mut tokio::net::UnixStream, budget: Duration, what: &str) -> String {
+    use tokio::io::AsyncReadExt;
+    let read = async {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut byte).await.unwrap();
+            assert_ne!(n, 0, "{what}: the daemon closed the connection");
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
+    };
+    tokio::time::timeout(budget, read)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: no response head within {budget:?}"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_waits_for_in_flight_keyed_work() {
+    use tokio::io::AsyncWriteExt;
+
     let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("kindling.sock");
     let runtime = Runtime::start(config(home.path(), PROJECT, SpawnStrategy::Embedded))
         .await
         .unwrap();
@@ -555,15 +577,35 @@ async fn shutdown_waits_for_in_flight_keyed_work() {
         .execute_batch("BEGIN IMMEDIATE")
         .unwrap();
 
-    // The append waits on the lock in its blocking task; its caller gives up.
-    let client = runtime.client().clone();
-    let append = tokio::spawn(async move {
-        client
-            .append_generic_event(&event("k1", b"{}"), &opts())
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    append.abort();
+    // Send the append by hand with `Expect: 100-continue`. The daemon answers
+    // `100 Continue` only once it has admitted the request and its handler is
+    // reading the body, so shutdown below is asked for admitted work. The
+    // append then waits on the lock in its blocking task. (Keyed work whose
+    // client goes away is the daemon's concern, covered in kindling-server.)
+    let body = json!({
+        "envelopeVersion": 1,
+        "schemaName": "example.audit",
+        "schemaVersion": 1,
+        "key": "k1",
+        "scopeIds": {},
+        "payload": "e30="
+    })
+    .to_string();
+    let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST /v1/generic-events HTTP/1.1\r\nHost: kindling\r\nX-Kindling-Project: {PROJECT}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let interim = read_head(&mut stream, Duration::from_secs(10), "admission").await;
+    assert!(interim.starts_with("HTTP/1.1 100 "), "{interim}");
+    stream.write_all(body.as_bytes()).await.unwrap();
 
     let shutdown = tokio::spawn(runtime.shutdown());
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -577,6 +619,8 @@ async fn shutdown_waits_for_in_flight_keyed_work() {
         .expect("shutdown finishes once the keyed work does")
         .unwrap()
         .expect("a drained shutdown is Ok");
+    let response = read_head(&mut stream, Duration::from_secs(5), "append response").await;
+    assert!(response.starts_with("HTTP/1.1 201 "), "{response}");
 
     let rows: i64 = external
         .connection()
