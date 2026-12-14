@@ -113,3 +113,28 @@ fn metric_operation_count(report: &serde_json::Value, group_name: &str, metric_n
         .as_u64()
         .unwrap_or_else(|| panic!("metric '{group_name}/{metric_name}' has no operationCount"))
 }
+
+/// The child entrypoint accepts a custom profile with no spool operations
+/// (#510): the outage group reports empty windows instead of panicking.
+#[test]
+fn outage_group_accepts_a_zero_spool_profile() {
+    let mut profile = Profile::from_name("smoke").expect("smoke profile");
+    profile.spool_operations = 0;
+    let json = serde_json::to_string(&profile).expect("serialize profile");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kindling-bench"))
+        .args(["--profile-json", &json, "--only-group", "outage-recovery"])
+        .output()
+        .expect("run outage group");
+
+    assert!(
+        output.status.success(),
+        "outage group failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let group: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("outage group JSON");
+    for metric in group["metrics"].as_array().expect("metrics") {
+        assert_eq!(metric["operationCount"], 0, "{metric}");
+    }
+}

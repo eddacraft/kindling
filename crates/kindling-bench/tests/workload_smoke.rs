@@ -102,3 +102,50 @@ async fn keyed_rate_steps_send_rate_times_window_writes() {
         assert_eq!(metric.operation_count, expected, "{name}");
     }
 }
+
+/// A profile of zero counts everywhere (#510). Each group reports empty
+/// metrics instead of panicking; before the fix the outage group sliced one
+/// sample from an empty vector.
+#[tokio::test]
+async fn zero_count_profile_reports_empty_metrics_without_panicking() {
+    let profile = Profile {
+        name: "zero".to_string(),
+        cold_starts: 0,
+        warmup_operations: 0,
+        write_operations: 0,
+        seed_observations: 0,
+        read_repetitions: 0,
+        page_limit: 0,
+        concurrent_writers: 0,
+        writes_per_task: 0,
+        spool_operations: 0,
+        keyed_window_ms: 0,
+        keyed_replays: 0,
+        keyed_saturated_operations: 0,
+    };
+    let report = kindling_bench::workloads::run(profile)
+        .await
+        .expect("zero-count workload completes");
+
+    let outage = report
+        .groups
+        .iter()
+        .find(|group| group.name == "outage-recovery")
+        .expect("outage group");
+    for name in [
+        "spool-append",
+        "spool-append-early",
+        "spool-append-late",
+        "spool-replay",
+    ] {
+        let metric = outage
+            .metrics
+            .iter()
+            .find(|metric| metric.name == name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(metric.operation_count, 0, "{name}");
+        if name != "spool-replay" {
+            assert_eq!(metric.latency.samples, 0, "{name}");
+        }
+    }
+}

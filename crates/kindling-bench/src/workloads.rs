@@ -469,9 +469,8 @@ async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGro
         spool_samples.push(started.elapsed());
     }
     let spool_elapsed = spool_start.elapsed();
-    let window_size = (spool_samples.len() / 10).max(1);
-    let early_samples = spool_samples[..window_size].to_vec();
-    let late_samples = spool_samples[spool_samples.len() - window_size..].to_vec();
+    let (early, late) = outage_windows(&spool_samples);
+    let (early_samples, late_samples) = (early.to_vec(), late.to_vec());
     let early_elapsed: Duration = early_samples.iter().copied().sum();
     let late_elapsed: Duration = late_samples.iter().copied().sum();
     let spool_bytes = file_size(&spool_path);
@@ -512,6 +511,15 @@ async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGro
         spool_bytes,
         durability: None,
     })
+}
+
+/// The first and last tenth of the spool appends, at least one sample each,
+/// so the report shows whether appends slow as the spool grows. With no
+/// samples (a profile of zero spool operations) both windows are empty, and
+/// their metrics report zero operations like any other empty workload.
+fn outage_windows(samples: &[Duration]) -> (&[Duration], &[Duration]) {
+    let window = (samples.len() / 10).max(1).min(samples.len());
+    (&samples[..window], &samples[samples.len() - window..])
 }
 
 /// Keyed durable appends (each commit fsyncs) beside ordinary appends, on one
@@ -952,6 +960,20 @@ fn file_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outage_windows_take_a_tenth_and_never_exceed_the_samples() {
+        let samples: Vec<Duration> = (0..25).map(Duration::from_micros).collect();
+        let (early, late) = outage_windows(&samples);
+        assert_eq!(early, &samples[..2]);
+        assert_eq!(late, &samples[23..]);
+
+        let one = [Duration::from_micros(7)];
+        assert_eq!(outage_windows(&one), (&one[..], &one[..]));
+
+        let (early, late) = outage_windows(&[]);
+        assert!(early.is_empty() && late.is_empty());
+    }
 
     #[tokio::test]
     async fn smoke_report_exposes_early_and_late_outage_windows() {
