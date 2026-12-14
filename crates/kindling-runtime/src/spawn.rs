@@ -24,7 +24,13 @@ use kindling_server::{
     serve_control, serve_with_options, ServeHandle, ServeOptions, ServerConfig, ServerError,
 };
 #[cfg(feature = "embedded-daemon")]
+use std::future::Future;
+#[cfg(feature = "embedded-daemon")]
+use std::pin::Pin;
+#[cfg(feature = "embedded-daemon")]
 use std::sync::Mutex;
+#[cfg(feature = "embedded-daemon")]
+use std::task::Poll;
 #[cfg(feature = "embedded-daemon")]
 use std::time::Duration;
 #[cfg(feature = "embedded-daemon")]
@@ -114,24 +120,63 @@ impl ServerHandleSlot {
     /// Close the slot, ask the stored daemon to stop, and wait up to
     /// `timeout` for it to drain. On expiry the task is aborted and joined,
     /// and [`Aborted`] is returned: keyed work may still be running.
+    ///
+    /// Cancellation-safe (GH-519): the task stays in the slot while this
+    /// waits and leaves it only once it has finished. A caller that drops
+    /// this future (an outer timeout or `select!`) leaves the slot closed and
+    /// still owning the daemon, which keeps draining; a later shutdown or
+    /// [`abort_and_join`](Self::abort_and_join) can still stop it.
+    ///
+    /// Expects one shutdown at a time: a [`JoinHandle`] wakes only the last
+    /// waiter that polled it.
     pub(crate) async fn shutdown(&self, timeout: Duration) -> Result<(), Aborted> {
-        let daemon = match self.0.lock() {
+        let signalled = match self.0.lock() {
             Ok(mut guard) => {
                 guard.closed = true;
-                guard.daemon.take()
+                guard.daemon.as_ref().map(|d| d.handle.shutdown()).is_some()
             }
-            Err(_) => None,
+            Err(_) => false,
         };
-        let Some(EmbeddedDaemon { mut task, handle }) = daemon else {
-            return Ok(());
-        };
-        handle.shutdown();
-        if tokio::time::timeout(timeout, &mut task).await.is_ok() {
+        if !signalled {
             return Ok(());
         }
-        task.abort();
-        let _ = task.await;
+        if tokio::time::timeout(timeout, self.join_in_place())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if let Ok(guard) = self.0.lock() {
+            if let Some(daemon) = guard.daemon.as_ref() {
+                daemon.task.abort();
+            }
+        }
+        self.join_in_place().await;
         Err(Aborted)
+    }
+
+    /// Wait for the stored task to finish, polling its [`JoinHandle`] where
+    /// it sits in the slot, and clear the slot once it has. Dropping this
+    /// future drops nothing the slot owns. Resolves at once when the slot is
+    /// empty (or poisoned).
+    fn join_in_place(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            let Ok(mut guard) = self.0.lock() else {
+                return Poll::Ready(());
+            };
+            let Some(daemon) = guard.daemon.as_mut() else {
+                return Poll::Ready(());
+            };
+            match Pin::new(&mut daemon.task).poll(cx) {
+                // A completed JoinHandle must not be polled again: drop it
+                // in the same critical section.
+                Poll::Ready(_) => {
+                    guard.daemon = None;
+                    Poll::Ready(())
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        })
     }
 
     /// Abort the stored task, if any, and wait for it to finish. Used when
@@ -165,6 +210,16 @@ impl ServerHandleSlot {
             handle.shutdown();
             let _ = task.await;
         }
+    }
+
+    /// Whether the slot is closed, and whether it holds a still-running task.
+    #[cfg(test)]
+    pub(crate) fn closed_and_owns_live_daemon(&self) -> (bool, bool) {
+        let guard = self.0.lock().unwrap();
+        (
+            guard.closed,
+            guard.daemon.as_ref().is_some_and(|d| !d.task.is_finished()),
+        )
     }
 
     pub(crate) fn take(&self) -> Option<EmbeddedDaemon> {
@@ -416,6 +471,52 @@ mod tests {
             "a successful start must not abort the task it just spawned"
         );
         slot.abort_and_join().await;
+    }
+
+    /// GH-519: a caller that drops the shutdown future (an outer timeout or
+    /// `select!`) while the daemon drains must not detach the daemon. The
+    /// slot keeps its task, stays closed, and a later shutdown stops it.
+    #[tokio::test]
+    async fn cancelled_shutdown_keeps_the_daemon_owned() {
+        let slot = ServerHandleSlot::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task = pending_server_task(Arc::clone(&dropped));
+        tokio::task::yield_now().await;
+        assert!(slot.record(task).is_none());
+
+        // The task ignores the stop request, so shutdown is still waiting
+        // for it to drain when the outer bound drops the future.
+        let outer = tokio::time::timeout(
+            Duration::from_millis(50),
+            slot.shutdown(Duration::from_secs(3600)),
+        )
+        .await;
+        assert!(outer.is_err(), "the outer bound cancels the shutdown");
+        tokio::task::yield_now().await;
+
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "a cancelled shutdown must not abort the daemon"
+        );
+        assert_eq!(
+            slot.closed_and_owns_live_daemon(),
+            (true, true),
+            "the slot stays closed and still owns the live daemon"
+        );
+        let refused = slot.start_serve(
+            temp_server_config(std::path::Path::new("/nonexistent/kindling-gh-519")),
+            ServeOptions::default(),
+        );
+        assert!(refused.is_err(), "a closed slot starts nothing");
+
+        // A later shutdown still owns the task: past its bound it aborts
+        // and joins it.
+        assert!(slot.shutdown(Duration::from_millis(50)).await.is_err());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the later shutdown must abort and join the daemon it still owns"
+        );
+        assert!(slot.take().is_none(), "a stopped daemon leaves the slot");
     }
 
     /// The spawner fired, but its daemon lost the PID lock to another owner:
