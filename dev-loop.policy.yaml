@@ -1,11 +1,15 @@
 # dev-loop repository policy for kindling.
-# Semantics: .opencode/skills/dev-loop/references/policy-contract.md
+# Semantics: the dev-loop skill's references/policy-contract.md
+# (eddacraft/skills, skills/eddacraft/dev-loop/references/policy-contract.md).
 #
 # Standing grant from the operator (@chrisco-dev), 2026-12-14: merge on green
 # for any issue or PR that makes no architectural change, until the end of
 # 2026-12-14 (UTC). Architectural or other large changes wait for the operator.
 # It is bounded by the exception list below.
-# scripts/dev-loop-authority.sh reads this file.
+# The dev-loop skill's authority check reads this file. The script ships with
+# the skill, not this repo (eddacraft/skills,
+# skills/eddacraft/dev-loop/scripts/dev-loop-authority.sh):
+#   bash <dev-loop skill>/scripts/dev-loop-authority.sh check --action merge --target <item>
 
 devLoop:
   integrationBranch: main
