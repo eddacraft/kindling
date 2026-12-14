@@ -87,8 +87,8 @@ pub fn median(values: &[f64]) -> f64 {
 ///
 /// # Errors
 /// When there are no runs, a run has no durability record, lacks a gated
-/// metric or has no samples for one, or the runs were made on different
-/// filesystems.
+/// metric, has no samples for one or spooled any of its writes (an
+/// incomplete run), or the runs were made on different filesystems.
 pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
     let first = runs.first().ok_or("the gate needs at least one run")?;
     let durability = first
@@ -121,6 +121,17 @@ pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
                     .iter()
                     .find(|m| m.name == metric)
                     .ok_or_else(|| format!("run {} has no '{metric}' metric", index + 1))?;
+                // A spooled write never reached the daemon, and the next
+                // delivered call replays it, so the samples are not daemon
+                // appends alone.
+                if found.spooled > 0 {
+                    return Err(format!(
+                        "run {} is incomplete: {} '{metric}' writes were spooled, not \
+                         delivered to the daemon",
+                        index + 1,
+                        found.spooled
+                    ));
+                }
                 // An empty metric reports a p95 of 0, which would pass.
                 if found.latency.samples == 0 {
                     return Err(format!("run {} has no samples for '{metric}'", index + 1));

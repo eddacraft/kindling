@@ -158,6 +158,13 @@ median across runs of each run's p95 for `ordinary-append-mixed` and
 | `not-applicable` | Another disk filesystem, such as APFS: reported only  |    0 |
 | `not-measured`   | tmpfs, ramfs or an unrecognised filesystem            |    2 |
 
+`ordinary-append-mixed` writes through the runtime's spooled client but times
+only the writes that reached the daemon. A write the client buffered to the
+spool is left out of the samples and counted in the metric's `spooled` field
+(warmup writes included, since the next delivered write replays them). The
+gate refuses a run with any spooled gated write as incomplete: the command
+exits non-zero with an error and no verdict, like a run with no samples.
+
 A `fail` blocks the release and returns the decision to the maintainer. The
 same command on macOS gives the APFS report; there, keyed writes at 5/s can
 push ordinary p95 past the budget, because `F_FULLFSYNC` takes about 10–30 ms.
