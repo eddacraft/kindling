@@ -3,7 +3,9 @@
 //!
 //! The crate forbids `unsafe`, so this reads the mount table instead of
 //! calling `statfs`: `/proc/self/mountinfo` on Linux and `mount` output on
-//! macOS. The deepest mount point that contains the directory wins.
+//! macOS. On Linux the directory's filesystem is the mount visible at its
+//! path, found by walking the mount tree from the root; on macOS the deepest
+//! mount point that contains the directory wins.
 
 use std::path::{Component, Path};
 
@@ -82,15 +84,93 @@ pub fn filesystem_of(dir: &Path) -> String {
 /// Each line is `id parent major:minor root mount-point options [optional
 /// fields] - fstype source super-options`, with a space in the mount point
 /// written as `\040`.
+///
+/// The answer is the mount visible at `path`, not the deepest mount point
+/// that contains it: a mount is hidden once another is mounted over it or
+/// over one of its ancestors. Starting from the root, each prefix of `path`
+/// moves to the mount attached there to the mount currently visible (its
+/// `parent` field), then to any mount stacked on that one at the same point.
+/// A mount whose parent is no longer visible is skipped. `path` must be
+/// absolute; a relative path, or a table with no root mount, gives `None`.
 #[must_use]
 pub fn fs_from_mountinfo(table: &str, path: &Path) -> Option<String> {
-    let mounts = table.lines().filter_map(|line| {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mounts: Vec<MountInfoEntry> = table.lines().filter_map(MountInfoEntry::parse).collect();
+    let root = Path::new("/");
+    let mut visible = visible_root(&mounts)?;
+    visible = top_of_stack(&mounts, visible, root);
+    let prefixes: Vec<&Path> = path.ancestors().collect();
+    for prefix in prefixes.into_iter().rev().skip(1) {
+        if let Some(child) = mount_on(&mounts, mounts[visible].id, prefix) {
+            visible = top_of_stack(&mounts, child, prefix);
+        }
+    }
+    Some(mounts[visible].fstype.clone())
+}
+
+/// One parsed line of `/proc/self/mountinfo`.
+struct MountInfoEntry {
+    id: u64,
+    parent: u64,
+    mount_point: String,
+    fstype: String,
+}
+
+impl MountInfoEntry {
+    fn parse(line: &str) -> Option<Self> {
         let mut fields = line.split(' ');
-        let mount_point = unescape_octal(fields.nth(4)?);
+        let id = fields.next()?.parse().ok()?;
+        let parent = fields.next()?.parse().ok()?;
+        // Skip major:minor and root.
+        let mount_point = unescape_octal(fields.nth(2)?);
         let fstype = fields.skip_while(|field| *field != "-").nth(1)?;
-        Some((mount_point, fstype.to_string()))
-    });
-    deepest_containing(mounts, path)
+        Some(Self {
+            id,
+            parent,
+            mount_point,
+            fstype: fstype.to_string(),
+        })
+    }
+
+    fn is_at(&self, point: &Path) -> bool {
+        Path::new(&self.mount_point) == point
+    }
+}
+
+/// The index of the bottom mount at `/`: one whose parent is not in the
+/// table (the kernel omits mounts outside the process's root). The last
+/// such line wins if there are several.
+fn visible_root(mounts: &[MountInfoEntry]) -> Option<usize> {
+    let root = Path::new("/");
+    mounts.iter().rposition(|mount| {
+        mount.is_at(root)
+            && !mounts
+                .iter()
+                .any(|other| other.id == mount.parent && other.id != mount.id)
+    })
+}
+
+/// The index of a mount at `point` whose parent is `parent`. When more than
+/// one matches, the later line, the more recent mount, wins.
+fn mount_on(mounts: &[MountInfoEntry], parent: u64, point: &Path) -> Option<usize> {
+    mounts
+        .iter()
+        .rposition(|mount| mount.parent == parent && mount.id != parent && mount.is_at(point))
+}
+
+/// The topmost mount stacked on `bottom` at `point`. The walk is bounded by
+/// the table length, so a malformed table with a parent cycle still ends.
+fn top_of_stack(mounts: &[MountInfoEntry], bottom: usize, point: &Path) -> usize {
+    let mut top = bottom;
+    for _ in 0..mounts.len() {
+        match mount_on(mounts, mounts[top].id, point) {
+            Some(next) => top = next,
+            None => break,
+        }
+    }
+    top
 }
 
 /// The filesystem type for `path` from BSD `mount` output, whose lines read
@@ -106,8 +186,9 @@ pub fn fs_from_bsd_mount(output: &str, path: &Path) -> Option<String> {
     deepest_containing(mounts, path)
 }
 
-/// The type of the deepest mount point that contains `path`. `starts_with`
-/// compares whole components, so `/tmpfoo` is not under `/tmp`.
+/// The type of the deepest mount point that contains `path`, for BSD `mount`
+/// output, which has no parent links. `starts_with` compares whole
+/// components, so `/tmpfoo` is not under `/tmp`.
 fn deepest_containing(
     mounts: impl Iterator<Item = (String, String)>,
     path: &Path,

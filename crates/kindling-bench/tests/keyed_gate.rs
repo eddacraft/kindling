@@ -43,6 +43,98 @@ fn mountinfo_without_a_matching_line_is_unknown() {
     assert_eq!(fs_from_mountinfo("garbage\n", Path::new("/x")), None);
 }
 
+#[test]
+fn mountinfo_skips_a_mount_covered_by_a_later_mount_on_its_parent_dir() {
+    // ext4 on /a/b, then tmpfs mounted over /a: /a/b's ext4 is hidden and
+    // the directory is on the tmpfs, although "/a/b" is the deeper match.
+    let table = "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+30 22 8:17 / /a/b rw - ext4 /dev/sdb1 rw
+40 22 0:50 / /a rw - tmpfs tmpfs rw
+";
+    let fs = |p: &str| fs_from_mountinfo(table, Path::new(p));
+    assert_eq!(fs("/a/b/bench").as_deref(), Some("tmpfs"));
+    assert_eq!(fs("/a/b").as_deref(), Some("tmpfs"));
+    assert_eq!(fs("/a/x").as_deref(), Some("tmpfs"));
+    assert_eq!(fs("/elsewhere").as_deref(), Some("ext4"));
+}
+
+#[test]
+fn mountinfo_keeps_a_mount_made_on_top_of_the_covering_mount() {
+    // ext4 mounted on /a/b after the tmpfs on /a sits on the tmpfs (its
+    // parent is the tmpfs), so it is visible.
+    let table = "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+40 22 0:50 / /a rw - tmpfs tmpfs rw
+41 40 8:17 / /a/b rw - xfs /dev/sdb1 rw
+";
+    let fs = |p: &str| fs_from_mountinfo(table, Path::new(p));
+    assert_eq!(fs("/a/b/bench").as_deref(), Some("xfs"));
+    assert_eq!(fs("/a/c").as_deref(), Some("tmpfs"));
+}
+
+#[test]
+fn mountinfo_takes_the_top_of_a_stack_on_one_mount_point() {
+    // tmpfs stacked on top of ext4 at /data hides the ext4.
+    let tmpfs_on_top = "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+40 22 8:17 / /data rw - ext4 /dev/sdb1 rw
+41 40 0:50 / /data rw - tmpfs tmpfs rw
+";
+    assert_eq!(
+        fs_from_mountinfo(tmpfs_on_top, Path::new("/data/bench")).as_deref(),
+        Some("tmpfs")
+    );
+
+    // A mount propagated under an existing one is listed later but is its
+    // parent ("tucked"): the parent links, not the line order, decide.
+    let tucked = "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+40 41 8:17 / /data rw - ext4 /dev/sdb1 rw
+41 22 0:50 / /data rw - tmpfs tmpfs rw
+";
+    assert_eq!(
+        fs_from_mountinfo(tucked, Path::new("/data/bench")).as_deref(),
+        Some("ext4")
+    );
+}
+
+#[test]
+fn mountinfo_follows_a_mount_stacked_on_the_root() {
+    let table = "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+30 22 8:17 / /srv rw - ext4 /dev/sdb1 rw
+50 22 0:50 / / rw - tmpfs tmpfs rw
+51 50 0:51 / /home rw - xfs /dev/sdc1 rw
+";
+    let fs = |p: &str| fs_from_mountinfo(table, Path::new(p));
+    // /srv hung off the covered root, so it is gone with it.
+    assert_eq!(fs("/srv/bench").as_deref(), Some("tmpfs"));
+    assert_eq!(fs("/home/me").as_deref(), Some("xfs"));
+}
+
+#[test]
+fn mountinfo_matches_escaped_mount_points_through_the_tree() {
+    // Space (\040), tab (\011) and backslash (\134) are octal-escaped.
+    let table = "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+30 22 0:50 / /a\\040b rw - tmpfs tmpfs rw
+31 30 8:17 / /a\\040b/c\\011d\\134e rw - xfs /dev/sdb1 rw
+32 22 8:18 / /a rw - ext4 /dev/sdc1 rw
+";
+    let fs = |p: &str| fs_from_mountinfo(table, Path::new(p));
+    assert_eq!(fs("/a b/c\td\\e/bench").as_deref(), Some("xfs"));
+    assert_eq!(fs("/a b/other").as_deref(), Some("tmpfs"));
+    assert_eq!(fs("/a/b").as_deref(), Some("ext4"));
+}
+
+#[test]
+fn mountinfo_without_a_root_or_for_a_relative_path_is_unknown() {
+    let no_root = "25 22 0:21 / /tmp rw - tmpfs tmpfs rw\n";
+    assert_eq!(fs_from_mountinfo(no_root, Path::new("/tmp/x")), None);
+    assert_eq!(fs_from_mountinfo(MOUNTINFO, Path::new("tmp/x")), None);
+}
+
 const BSD_MOUNT: &str = "\
 /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
 devfs on /dev (devfs, local, nobrowse)
