@@ -767,7 +767,10 @@ impl Runtime {
     /// in-flight requests and keyed database work and release its socket and
     /// lock. If the bound expires, the daemon task is aborted and
     /// [`RuntimeError::ShutdownTimedOut`] is returned: keyed work may still be
-    /// running.
+    /// running. The bound covers the whole call: past it, `shutdown` does not
+    /// wait for the aborted task to unwind. A task busy in synchronous work
+    /// stops at its next `.await`, and the daemon releases its socket and
+    /// lock once the work it had accepted finishes.
     ///
     /// Dropping this future before it completes (for example under an outer
     /// timeout) does not cut the embedded daemon short: it has already been
