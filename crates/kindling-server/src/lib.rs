@@ -1247,6 +1247,7 @@ mod tests {
     }
 
     /// Wait up to five seconds for `acquire_pid_lock` to succeed.
+    #[cfg(unix)]
     async fn acquire_within_budget(pid_path: &std::path::Path) -> PidGuard {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {

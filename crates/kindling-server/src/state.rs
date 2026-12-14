@@ -1090,6 +1090,14 @@ impl Activity {
     /// run yet.
     pub(crate) fn release_when_drained(&self, release: Box<dyn FnOnce() + Send>) {
         self.close();
+        // Already drained (serve's normal path): release on this thread before
+        // returning, so serve returning still means ownership is released.
+        // Once admission is closed at zero, nothing can raise the count again:
+        // only already-admitted work starts more.
+        if self.count() == 0 {
+            release();
+            return;
+        }
         self.on_drained.set(release);
         // A leave that hit zero before the release was parked found nothing to
         // run; run it here. The slot hands it out once, so a leave racing this
