@@ -291,6 +291,9 @@ pub struct StoreOptions {
 /// or SQLite is opened. The store still accepts any local filesystem location
 /// (CLI `--db`, `KINDLING_DB_PATH`, tests) — it does not confine opens to a
 /// single root — but it rejects traversal segments, NUL, and SQLite URI names.
+/// After the parent exists it is canonicalised so a directory symlink in the
+/// path is followed before `SQLITE_OPEN_NOFOLLOW` is applied; a symlink as the
+/// database file itself is still refused.
 pub fn open_database(path: &Path, options: &StoreOptions) -> StoreResult<Connection> {
     open_database_with_busy_timeout(path, options, None)
 }
@@ -314,6 +317,7 @@ pub(crate) fn open_database_with_busy_timeout(
         }
     }
 
+    let path = resolve_parent_for_open(path)?;
     let conn = Connection::open_with_flags(&path, open_flags(options.readonly))?;
     configure(&conn, options.readonly, budget)?;
     ensure_schema(&conn, options.readonly, budget)?;
@@ -327,7 +331,11 @@ pub(crate) fn open_database_with_busy_timeout(
 ///
 /// Explicitly omits `SQLITE_OPEN_URI` (present on [`OpenFlags::default`]) so a
 /// path cannot be reinterpreted as a SQLite URI (`file:…?mode=…`). `NOFOLLOW`
-/// refuses to open when the final path component is a symlink.
+/// refuses to open when the final path component is a symlink. SQLite's unix
+/// VFS applies that check to every component, not only the last, so
+/// [`open_database`] canonicalises the parent first (see
+/// [`resolve_parent_for_open`]). A symlink as the database file itself stays
+/// refused: that is the path-injection hardening from 1da9204.
 fn open_flags(readonly: bool) -> OpenFlags {
     let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if readonly {
@@ -388,6 +396,31 @@ pub fn validate_db_path(path: &Path) -> StoreResult<PathBuf> {
         });
     }
     Ok(PathBuf::from(raw))
+}
+
+/// Canonicalise the parent directory of `path` so `SQLITE_OPEN_NOFOLLOW` only
+/// sees the filename.
+///
+/// SQLite's unix VFS with that flag rejects a symlink in any path component,
+/// including a directory such as macOS `/var` → `/private/var` or a linked
+/// `KINDLING_HOME`. Resolving the parent keeps that protection for the
+/// database file itself (the filename is joined back and is not followed)
+/// while allowing a path that merely goes through a directory symlink.
+///
+/// If the parent does not exist (a read-only open of a missing tree), the
+/// validated path is returned unchanged and SQLite reports the open failure.
+fn resolve_parent_for_open(path: PathBuf) -> StoreResult<PathBuf> {
+    let Some(file_name) = path.file_name() else {
+        return Ok(path);
+    };
+    let file_name = file_name.to_os_string();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent_to_resolve = parent.unwrap_or_else(|| Path::new("."));
+    match std::fs::canonicalize(parent_to_resolve) {
+        Ok(canonical) => Ok(canonical.join(file_name)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// True when `raw` has a parent-directory segment: `..` as a whole component
@@ -641,6 +674,48 @@ mod tests {
     }
 
     #[test]
+    fn resolve_parent_for_open_canonicalises_an_existing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kindling.db");
+        let resolved = resolve_parent_for_open(path.clone()).unwrap();
+        let expected = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("kindling.db");
+        assert_eq!(resolved, expected);
+        assert_eq!(resolved.file_name(), path.file_name());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_parent_for_open_follows_a_directory_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let resolved = resolve_parent_for_open(link.join("kindling.db")).unwrap();
+        let expected = std::fs::canonicalize(&real).unwrap().join("kindling.db");
+        assert_eq!(resolved, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_parent_for_open_does_not_follow_a_symlink_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("kindling.db");
+        std::fs::write(&real, []).unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let resolved = resolve_parent_for_open(link.clone()).unwrap();
+        let expected = std::fs::canonicalize(dir.path()).unwrap().join("link.db");
+        assert_eq!(resolved, expected);
+        assert!(std::fs::symlink_metadata(&resolved)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
     fn ensure_wal_mode_bounds_retries_by_single_deadline_and_restores_busy_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("locked.db");
@@ -751,7 +826,7 @@ mod tests {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("peer-bootstrap.db");
+        let path = resolve_parent_for_open(dir.path().join("peer-bootstrap.db")).unwrap();
         let mut conn = Connection::open_with_flags(&path, open_flags(false)).unwrap();
         configure(&conn, false, None).unwrap();
 
