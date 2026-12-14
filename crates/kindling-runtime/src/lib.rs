@@ -342,6 +342,28 @@ pub enum RuntimeError {
         /// The bound that expired ([`RuntimeConfig::shutdown_timeout`]).
         timeout: Duration,
     },
+
+    /// The embedded daemon task ended with this error (its
+    /// [`source`](std::error::Error::source)), reported by
+    /// [`Runtime::shutdown`]. The daemon could not start (socket bind, PID
+    /// file, store) or its serve loop failed; it may have stopped before
+    /// `shutdown` was called. A daemon that lost the startup race to another
+    /// daemon (`AlreadyRunning`) is not reported: the runtime attached to the
+    /// other daemon instead.
+    #[cfg(feature = "embedded-daemon")]
+    #[error("the embedded daemon failed")]
+    DaemonFailed(#[source] kindling_server::ServerError),
+
+    /// The embedded daemon task panicked, reported by [`Runtime::shutdown`].
+    /// The panic itself has already gone to the panic hook; it is not resumed
+    /// in the caller.
+    #[cfg(feature = "embedded-daemon")]
+    #[error("the embedded daemon panicked: {message}")]
+    DaemonPanicked {
+        /// The panic message, or a placeholder when the payload is not a
+        /// string.
+        message: String,
+    },
 }
 
 /// Whether the daemon supports keyed generic events, from
@@ -772,6 +794,13 @@ impl Runtime {
     /// stops at its next `.await`, and the daemon releases its socket and
     /// lock once the work it had accepted finishes.
     ///
+    /// When the embedded daemon task has ended, `shutdown` reports how: a
+    /// task that returned an error gives [`RuntimeError::DaemonFailed`], and
+    /// one that panicked gives [`RuntimeError::DaemonPanicked`]. Either way the
+    /// daemon has stopped. A daemon that lost the startup race to another
+    /// daemon is not an error, because the runtime attached to that daemon
+    /// instead.
+    ///
     /// Dropping this future before it completes (for example under an outer
     /// timeout) does not cut the embedded daemon short: it has already been
     /// asked to stop and keeps draining until it exits on its own, and the
@@ -779,15 +808,18 @@ impl Runtime {
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
         #[cfg(feature = "embedded-daemon")]
         {
-            if self
-                .server_handle
-                .shutdown(self.shutdown_timeout)
-                .await
-                .is_err()
-            {
-                return Err(RuntimeError::ShutdownTimedOut {
-                    timeout: self.shutdown_timeout,
-                });
+            use spawn::ShutdownError;
+            match self.server_handle.shutdown(self.shutdown_timeout).await {
+                Ok(()) => {}
+                Err(ShutdownError::Aborted) => {
+                    return Err(RuntimeError::ShutdownTimedOut {
+                        timeout: self.shutdown_timeout,
+                    })
+                }
+                Err(ShutdownError::Failed(error)) => return Err(RuntimeError::DaemonFailed(error)),
+                Err(ShutdownError::Panicked(message)) => {
+                    return Err(RuntimeError::DaemonPanicked { message })
+                }
             }
         }
         Ok(())
@@ -1026,6 +1058,72 @@ mod tests {
             );
         }
         runtime.shutdown().await.unwrap();
+    }
+
+    /// GH-513: `Runtime::shutdown` reports how its embedded daemon task
+    /// ended. The real daemon is stopped and a task with a known outcome
+    /// takes its place in the slot.
+    #[cfg(all(unix, feature = "embedded-daemon"))]
+    #[tokio::test]
+    async fn shutdown_reports_how_the_embedded_daemon_task_ended() {
+        async fn shutdown_with(
+            name: &str,
+            task: spawn::ServerJoinHandle,
+        ) -> Result<(), RuntimeError> {
+            let home = tempfile::tempdir().unwrap();
+            let project = format!("/tmp/kindling-runtime-test/gh-513-{name}");
+            let runtime = Runtime::start(RuntimeConfig::with_home(
+                home.path(),
+                project,
+                SpawnStrategy::Embedded,
+            ))
+            .await
+            .unwrap();
+            runtime.server_handle.stop_for_restart().await;
+            assert!(runtime.server_handle.record(task).is_none());
+            runtime.shutdown().await
+        }
+        fn panicking_serve() -> Result<(), kindling_server::ServerError> {
+            panic!("serve task panicked")
+        }
+
+        let failed = shutdown_with(
+            "failed",
+            tokio::spawn(async { Err(kindling_server::ServerError::Pid("lock lost".into())) }),
+        )
+        .await;
+        let failed = failed.expect_err("a failed daemon is reported");
+        // The daemon's error is the source, not repeated in the message, so
+        // an error-chain reporter prints it once.
+        assert_eq!(failed.to_string(), "the embedded daemon failed");
+        assert_eq!(
+            std::error::Error::source(&failed).map(ToString::to_string),
+            Some("pid file error: lock lost".to_owned())
+        );
+        match failed {
+            RuntimeError::DaemonFailed(kindling_server::ServerError::Pid(message)) => {
+                assert_eq!(message, "lock lost");
+            }
+            other => panic!("expected DaemonFailed, got {other:?}"),
+        }
+
+        let panicked = shutdown_with("panicked", tokio::spawn(async { panicking_serve() })).await;
+        match panicked {
+            Err(RuntimeError::DaemonPanicked { message }) => {
+                assert_eq!(message, "serve task panicked");
+            }
+            other => panic!("expected DaemonPanicked, got {other:?}"),
+        }
+
+        let lost_race = shutdown_with(
+            "lost-race",
+            tokio::spawn(async { Err(kindling_server::ServerError::AlreadyRunning(None)) }),
+        )
+        .await;
+        assert!(
+            lost_race.is_ok(),
+            "a lost lock race is not a failure: {lost_race:?}"
+        );
     }
 
     /// GH-519: a caller that drops `Runtime::shutdown` while the embedded

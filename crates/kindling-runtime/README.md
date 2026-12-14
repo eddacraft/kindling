@@ -195,6 +195,13 @@ wait for the aborted daemon task to unwind. A task busy in synchronous work
 stops at its next `.await`, and the daemon releases its socket and lock once
 the work it had accepted finishes.
 
+If the embedded daemon task ended with an error, `shutdown` returns
+`RuntimeError::DaemonFailed` with the daemon's `kindling_server::ServerError`;
+if it panicked, `RuntimeError::DaemonPanicked` with the panic message. The task
+may have ended before `shutdown` was called, for example when the daemon could
+not bind its socket. A daemon that lost the startup race to another daemon is
+not an error: the runtime attached to that daemon instead.
+
 ## Feature flags
 
 | Feature           | Default | Pulls                   | Purpose                         |
