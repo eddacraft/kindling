@@ -87,20 +87,27 @@ pub fn filesystem_of(dir: &Path) -> String {
 ///
 /// The answer is the mount visible at `path`, not the deepest mount point
 /// that contains it: a mount is hidden once another is mounted over it or
-/// over one of its ancestors. Starting from the root, each prefix of `path`
-/// moves to the mount attached there to the mount currently visible (its
-/// `parent` field), then to any mount stacked on that one at the same point.
-/// A mount whose parent is no longer visible is skipped. `path` must be
-/// absolute; a relative path, or a table with no root mount, gives `None`.
+/// over one of its ancestors. The walk starts at the process root, the
+/// bottom mount at `/`; like the kernel's own lookup, it does not climb a
+/// mount stacked on the root (that is reached only after a `chroot`). Each
+/// further prefix of `path` moves to the mount attached there to the mount
+/// currently visible (its `parent` field), then to the top of any stack on
+/// that point. A mount whose parent is no longer visible is skipped.
+///
+/// `path` must be absolute. A relative path, a table with no root mount, or
+/// a table with any line that does not parse gives `None`, so an unreadable
+/// table never qualifies a result.
 #[must_use]
 pub fn fs_from_mountinfo(table: &str, path: &Path) -> Option<String> {
     if !path.is_absolute() {
         return None;
     }
-    let mounts: Vec<MountInfoEntry> = table.lines().filter_map(MountInfoEntry::parse).collect();
-    let root = Path::new("/");
+    let mounts = table
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(MountInfoEntry::parse)
+        .collect::<Option<Vec<_>>>()?;
     let mut visible = visible_root(&mounts)?;
-    visible = top_of_stack(&mounts, visible, root);
     let prefixes: Vec<&Path> = path.ancestors().collect();
     for prefix in prefixes.into_iter().rev().skip(1) {
         if let Some(child) = mount_on(&mounts, mounts[visible].id, prefix) {
@@ -139,9 +146,9 @@ impl MountInfoEntry {
     }
 }
 
-/// The index of the bottom mount at `/`: one whose parent is not in the
-/// table (the kernel omits mounts outside the process's root). The last
-/// such line wins if there are several.
+/// The index of the process root, the bottom mount at `/`: one whose parent
+/// is not in the table (the kernel omits mounts outside the process's root).
+/// The last such line wins if there are several.
 fn visible_root(mounts: &[MountInfoEntry]) -> Option<usize> {
     let root = Path::new("/");
     mounts.iter().rposition(|mount| {
