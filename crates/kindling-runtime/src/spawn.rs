@@ -34,7 +34,7 @@ use std::task::Poll;
 #[cfg(feature = "embedded-daemon")]
 use std::time::Duration;
 #[cfg(feature = "embedded-daemon")]
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 /// Join handle for an in-process `serve` task.
 #[cfg(feature = "embedded-daemon")]
@@ -68,10 +68,65 @@ struct SlotState {
 #[derive(Clone, Debug)]
 pub(crate) struct ServerHandleSlot(Arc<Mutex<SlotState>>);
 
-/// The embedded daemon did not stop within the shutdown bound and was aborted.
+/// How an embedded daemon task ended: the result `serve_with_options`
+/// returned, or why it returned nothing (a panic, or an abort).
+#[cfg(feature = "embedded-daemon")]
+type DaemonExit = Result<Result<(), ServerError>, JoinError>;
+
+/// Map how the daemon task ended to the outcome of a shutdown (GH-513).
+///
+/// - A clean return is a clean shutdown, whether the daemon stopped on
+///   request or had already idled out.
+/// - [`ServerError::AlreadyRunning`] means the daemon lost the PID-lock race
+///   to another daemon at startup and never served: the client attached to
+///   the winner instead. This runtime owned no daemon, so there was nothing
+///   to stop and nothing failed.
+/// - Any other [`ServerError`] is a real failure: the daemon could not start
+///   (bind, PID file, store) or its serve loop failed. A requested stop
+///   returns `Ok`, so an error never comes from the stop itself.
+/// - A panic is a failure, reported with its message. The panic has already
+///   gone to the panic hook; it is not resumed in the caller.
+/// - A cancelled task was aborted by this slot, by an earlier shutdown past
+///   its bound that already returned [`ShutdownError::Aborted`]. (A failed
+///   start aborts its task too, but takes it out of the slot first, so no
+///   shutdown sees it.) Reporting it again would report the same abort
+///   twice, so it reads as stopped.
+#[cfg(feature = "embedded-daemon")]
+fn classify_exit(exit: DaemonExit) -> Result<(), ShutdownError> {
+    match exit {
+        Ok(Ok(())) | Ok(Err(ServerError::AlreadyRunning(_))) => Ok(()),
+        Ok(Err(error)) => Err(ShutdownError::Failed(error)),
+        Err(join) if join.is_panic() => {
+            Err(ShutdownError::Panicked(panic_message(join.into_panic())))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// The message of a panic payload: the `&str` or `String` that `panic!`
+/// carries, or a placeholder for any other payload.
+#[cfg(feature = "embedded-daemon")]
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => payload.downcast_ref::<&str>().map_or_else(
+            || "non-string panic payload".to_owned(),
+            |message| (*message).to_owned(),
+        ),
+    }
+}
+
+/// Why [`ServerHandleSlot::shutdown`] did not stop the daemon cleanly.
 #[cfg(feature = "embedded-daemon")]
 #[derive(Debug)]
-pub(crate) struct Aborted;
+pub(crate) enum ShutdownError {
+    /// The daemon did not stop within the shutdown bound and was aborted.
+    Aborted,
+    /// The daemon task returned this error.
+    Failed(ServerError),
+    /// The daemon task panicked with this message.
+    Panicked(String),
+}
 
 #[cfg(feature = "embedded-daemon")]
 impl ServerHandleSlot {
@@ -121,7 +176,8 @@ impl ServerHandleSlot {
 
     /// Close the slot, ask the stored daemon to stop, and wait up to
     /// `timeout` for it to drain. `timeout` bounds the whole call (GH-507):
-    /// on expiry the task is aborted and [`Aborted`] is returned at once,
+    /// on expiry the task is aborted and [`ShutdownError::Aborted`] is
+    /// returned at once,
     /// without waiting for the task to unwind. A task in synchronous work
     /// stops at its next `.await`, and keyed work may still be running; the
     /// aborted task stays in the slot until it finishes.
@@ -134,7 +190,7 @@ impl ServerHandleSlot {
     ///
     /// Expects one shutdown at a time: a [`JoinHandle`] wakes only the last
     /// waiter that polled it.
-    pub(crate) async fn shutdown(&self, timeout: Duration) -> Result<(), Aborted> {
+    pub(crate) async fn shutdown(&self, timeout: Duration) -> Result<(), ShutdownError> {
         let signalled = match self.0.lock() {
             Ok(mut guard) => {
                 guard.closed = true;
@@ -145,14 +201,13 @@ impl ServerHandleSlot {
         if !signalled {
             return Ok(());
         }
-        if tokio::time::timeout(timeout, self.join_in_place())
-            .await
-            .is_ok()
-        {
-            return Ok(());
+        match tokio::time::timeout(timeout, self.join_in_place()).await {
+            Ok(exit) => exit.map_or(Ok(()), classify_exit),
+            Err(_) => {
+                self.abort_in_place();
+                Err(ShutdownError::Aborted)
+            }
         }
-        self.abort_in_place();
-        Err(Aborted)
     }
 
     /// Abort the stored task without waiting for it to finish, and clear it
@@ -171,23 +226,23 @@ impl ServerHandleSlot {
     }
 
     /// Wait for the stored task to finish, polling its [`JoinHandle`] where
-    /// it sits in the slot, and clear the slot once it has. Dropping this
-    /// future drops nothing the slot owns. Resolves at once when the slot is
-    /// empty (or poisoned).
-    fn join_in_place(&self) -> impl Future<Output = ()> + '_ {
+    /// it sits in the slot, clear the slot once it has, and return how the
+    /// task ended. Dropping this future drops nothing the slot owns. Resolves
+    /// at once to `None` when the slot is empty (or poisoned).
+    fn join_in_place(&self) -> impl Future<Output = Option<DaemonExit>> + '_ {
         std::future::poll_fn(move |cx| {
             let Ok(mut guard) = self.0.lock() else {
-                return Poll::Ready(());
+                return Poll::Ready(None);
             };
             let Some(daemon) = guard.daemon.as_mut() else {
-                return Poll::Ready(());
+                return Poll::Ready(None);
             };
             match Pin::new(&mut daemon.task).poll(cx) {
                 // A completed JoinHandle must not be polled again: drop it
                 // in the same critical section.
-                Poll::Ready(_) => {
+                Poll::Ready(exit) => {
                     guard.daemon = None;
-                    Poll::Ready(())
+                    Poll::Ready(Some(exit))
                 }
                 Poll::Pending => Poll::Pending,
             }
@@ -246,7 +301,7 @@ impl ServerHandleSlot {
     /// Returns the incoming handle when it was rejected (already aborted) so
     /// the caller can await it; `None` when it was stored.
     #[cfg(test)]
-    fn record(&self, task: ServerJoinHandle) -> Option<ServerJoinHandle> {
+    pub(crate) fn record(&self, task: ServerJoinHandle) -> Option<ServerJoinHandle> {
         let Ok(mut guard) = self.0.lock() else {
             task.abort();
             return Some(task);
@@ -486,6 +541,84 @@ mod tests {
             "a successful start must not abort the task it just spawned"
         );
         slot.abort_and_join().await;
+    }
+
+    /// Store `task` in a fresh slot and shut the slot down with a generous
+    /// bound, so the result is the task's own outcome, not a timeout.
+    async fn shutdown_after(task: ServerJoinHandle) -> Result<(), ShutdownError> {
+        let slot = ServerHandleSlot::new();
+        assert!(slot.record(task).is_none());
+        let result = slot.shutdown(Duration::from_secs(30)).await;
+        assert!(slot.take().is_none(), "a finished task leaves the slot");
+        result
+    }
+
+    fn panicking_serve() -> Result<(), ServerError> {
+        panic!("the embedded daemon blew up")
+    }
+
+    /// GH-513: a daemon task that ends with a `ServerError` is a failed
+    /// shutdown, not a clean one.
+    #[tokio::test]
+    async fn shutdown_reports_the_daemon_error() {
+        let task: ServerJoinHandle =
+            tokio::spawn(async { Err(ServerError::Pid("pid file vanished".into())) });
+        match shutdown_after(task).await {
+            Err(ShutdownError::Failed(ServerError::Pid(message))) => {
+                assert_eq!(message, "pid file vanished");
+            }
+            other => panic!("expected the daemon's own error, got {other:?}"),
+        }
+    }
+
+    /// GH-513: a daemon task that panicked is a failed shutdown, and the
+    /// error carries the panic message.
+    #[tokio::test]
+    async fn shutdown_reports_a_daemon_panic() {
+        let task: ServerJoinHandle = tokio::spawn(async { panicking_serve() });
+        match shutdown_after(task).await {
+            Err(ShutdownError::Panicked(message)) => {
+                assert_eq!(message, "the embedded daemon blew up");
+            }
+            other => panic!("expected a panic report, got {other:?}"),
+        }
+    }
+
+    /// A daemon that lost the PID-lock race to another daemon never owned
+    /// anything: the runtime attached to the winner. That is not a failure.
+    #[tokio::test]
+    async fn shutdown_after_a_lost_lock_race_is_ok() {
+        let task: ServerJoinHandle =
+            tokio::spawn(async { Err(ServerError::AlreadyRunning(Some(4242))) });
+        assert!(shutdown_after(task).await.is_ok());
+    }
+
+    /// A daemon that stopped cleanly on its own (an idle-out) is a clean
+    /// shutdown.
+    #[tokio::test]
+    async fn shutdown_after_a_clean_exit_is_ok() {
+        let task: ServerJoinHandle = tokio::spawn(async { Ok(()) });
+        assert!(shutdown_after(task).await.is_ok());
+    }
+
+    /// A task the slot itself aborted (an earlier shutdown past its bound,
+    /// which already reported [`ShutdownError::Aborted`]) is not reported a
+    /// second time when a later shutdown reaps it.
+    #[tokio::test]
+    async fn shutdown_of_a_task_already_aborted_is_ok() {
+        let slot = ServerHandleSlot::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task = pending_server_task(Arc::clone(&dropped));
+        tokio::task::yield_now().await;
+        assert!(slot.record(task).is_none());
+
+        assert!(matches!(
+            slot.shutdown(Duration::from_millis(20)).await,
+            Err(ShutdownError::Aborted)
+        ));
+        assert!(slot.shutdown(Duration::from_secs(30)).await.is_ok());
+        assert!(dropped.load(Ordering::SeqCst), "the abort took effect");
+        assert!(slot.take().is_none());
     }
 
     /// GH-519: a caller that drops the shutdown future (an outer timeout or
