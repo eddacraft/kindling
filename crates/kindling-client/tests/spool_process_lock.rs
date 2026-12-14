@@ -161,7 +161,7 @@ fn child_command(role: &str, spool: &Path) -> Command {
 ///
 /// A thread reads the child's stdout and hands each line over a channel, so
 /// the parent can wait for output with a deadline. The thread keeps reading
-/// until the child closes stdout, which also keeps the pipe open and drained.
+/// until every holder of the pipe closes it, which keeps the pipe drained.
 struct ChildProc {
     child: Child,
     lines: Receiver<String>,
@@ -228,22 +228,36 @@ impl ChildProc {
         self.result_within(CHILD_DEADLINE)
     }
 
-    /// Wait up to `within` for the child to close stdout and exit, then
-    /// return its `RESULT` json. Panics (and the drop kills the child) if it
-    /// times out first.
+    /// Wait up to `within` for the child to print its `RESULT` line and
+    /// exit, then return the `RESULT` json. Panics (and the drop kills the
+    /// child) if it times out first.
+    ///
+    /// Reading stops at the `RESULT` line (or when stdout closes), not at
+    /// end of file: a process the child spawned may still hold the pipe. On
+    /// Windows a spawned process inherits every inheritable handle of its
+    /// parent, which includes the child's own stdout pipe even when its own
+    /// stdout is null, so end of file waits for that process to exit (#616).
+    /// The child's exit does not depend on it, so the exit wait is what
+    /// proves the child finished.
     fn result_within(mut self, within: Duration) -> Value {
         let deadline = Instant::now() + within;
         let mut stdout = String::new();
-        loop {
+        let result = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
-                Ok(line) => stdout.push_str(&line),
-                Err(RecvTimeoutError::Disconnected) => break,
+                Ok(line) => {
+                    stdout.push_str(&line);
+                    // libtest prints "test child_role ... " on the same line first.
+                    if let Some((_, json)) = line.split_once("RESULT ") {
+                        break Some(json.trim_end().to_string());
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break None,
                 Err(RecvTimeoutError::Timeout) => {
                     panic!("child did not finish within {within:?}: {stdout}")
                 }
             }
-        }
+        };
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
@@ -255,11 +269,8 @@ impl ChildProc {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "child failed ({status}): {stdout}");
-        let line = stdout
-            .lines()
-            .find_map(|l| l.split_once("RESULT ").map(|(_, json)| json))
-            .unwrap_or_else(|| panic!("child printed no RESULT: {stdout}"));
-        serde_json::from_str(line).unwrap()
+        let json = result.unwrap_or_else(|| panic!("child printed no RESULT: {stdout}"));
+        serde_json::from_str(&json).unwrap()
     }
 
     /// Kill the child (SIGKILL on unix) and reap it.
@@ -276,6 +287,30 @@ impl Drop for ChildProc {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Force-kill a process by pid: a grandchild the test does not own as a
+/// [`Child`].
+fn kill_pid(pid: &str) {
+    if cfg!(unix) {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    } else {
+        let _ = Command::new("taskkill").args(["/F", "/PID", pid]).status();
+    }
+}
+
+/// Spawn a `sleeper` grandchild with the given stdout and record its pid in
+/// the `SPOOL_LOCK_PIDFILE` file.
+fn spawn_sleeper(exe: &Path, spool: &Path, pidfile: &Path, stdout: Stdio) -> std::io::Result<()> {
+    let sleeper = Command::new(exe)
+        .args(["child_role", "--exact", "--nocapture", "--test-threads=1"])
+        .env(ROLE_ENV, "sleeper")
+        .env(PATH_ENV, spool)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::fs::write(pidfile, sleeper.id().to_string())
 }
 
 fn run_child(role: &str, spool: &Path, envs: &[(&str, String)]) -> Value {
@@ -364,16 +399,7 @@ async fn play(role: &str, spool: &Path) -> Value {
                 connect_timeout: Duration::from_millis(200),
                 poll_interval: Duration::from_millis(10),
                 spawn: Spawner::custom(move || {
-                    let sleeper = Command::new(&exe)
-                        .args(["child_role", "--exact", "--nocapture", "--test-threads=1"])
-                        .env(ROLE_ENV, "sleeper")
-                        .env(PATH_ENV, &spool_for_sleeper)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()?;
-                    std::fs::write(&pidfile, sleeper.id().to_string())?;
-                    Ok(())
+                    spawn_sleeper(&exe, &spool_for_sleeper, &pidfile, Stdio::null())
                 }),
                 transport: Default::default(),
                 spawn_log_path: None,
@@ -389,6 +415,24 @@ async fn play(role: &str, spool: &Path) -> Value {
             println!("READY");
             std::io::stdout().flush().unwrap();
             tokio::time::sleep(Duration::from_secs(60)).await;
+            json!({})
+        }
+        "spawn_stdout_holder" => {
+            // Leave a process holding this child's stdout pipe after the
+            // child exits, as an inherited handle does on Windows (#616).
+            let pidfile = PathBuf::from(std::env::var(PIDFILE_ENV).unwrap());
+            let exe = std::env::current_exe().unwrap();
+            spawn_sleeper(&exe, spool, &pidfile, Stdio::inherit()).expect("spawn sleeper");
+            json!({ "spawned": true })
+        }
+        "linger" => {
+            // Print the RESULT, signal that it is out, then keep running
+            // well past any deadline the parent sets (#615).
+            println!("RESULT {}", json!({ "lingering": true }));
+            std::io::stdout().flush().unwrap();
+            let pidfile = PathBuf::from(std::env::var(PIDFILE_ENV).unwrap());
+            std::fs::write(pidfile, std::process::id().to_string()).unwrap();
+            tokio::time::sleep(Duration::from_secs(20)).await;
             json!({})
         }
         "sleeper" => {
@@ -433,6 +477,17 @@ fn concurrent_appends_without_a_daemon_keep_every_line() {
     assert_eq!(tallies.len(), PROCS * EACH, "no id repeated");
 }
 
+/// Whether process `pid` is still running.
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
 /// A wedged child fails the parent by the deadline instead of hanging it, and
 /// is killed rather than left running (#517). `sleeper` prints nothing and
 /// exits only after 20 s, so it neither prints `READY` nor exits in time.
@@ -444,14 +499,6 @@ fn wedged_child_fails_by_its_deadline_and_is_killed() {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool.ndjson");
     let within = Duration::from_millis(200);
-    let alive = |pid: u32| {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    };
 
     let mut child = ChildProc::spawn(&mut child_command("sleeper", &spool));
     let pid = child.id();
@@ -474,6 +521,73 @@ fn wedged_child_fails_by_its_deadline_and_is_killed() {
         "exit wait hung"
     );
     assert!(!alive(pid), "child {pid} still running after exit timeout");
+}
+
+/// A child that prints its `RESULT` but keeps running fails the parent by the
+/// deadline in the exit wait, and is killed (#615). `linger` writes its
+/// pidfile only after its `RESULT` is out, so by the time the parent starts
+/// waiting the read can end at once and the exit wait is what runs out.
+#[cfg(unix)]
+#[test]
+fn child_running_past_its_result_fails_by_its_deadline_and_is_killed() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let pidfile = dir.path().join("linger.pid");
+
+    let child = ChildProc::spawn(child_command("linger", &spool).env(PIDFILE_ENV, &pidfile));
+    let pid = child.id();
+    let spawned = Instant::now();
+    while !pidfile.exists() {
+        assert!(
+            spawned.elapsed() < CHILD_DEADLINE,
+            "linger printed no RESULT"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = Instant::now();
+    let waited = catch_unwind(AssertUnwindSafe(move || {
+        child.result_within(Duration::from_millis(200))
+    }));
+    let elapsed = started.elapsed();
+    let panic = waited.expect_err("result returned before the child exited");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("did not exit"),
+        "expected the exit wait to time out: {message}"
+    );
+    assert!(elapsed < Duration::from_secs(10), "exit wait hung");
+    assert!(!alive(pid), "child {pid} still running after exit timeout");
+}
+
+/// The parent takes a child's `RESULT` once the child exits, even while a
+/// process the child spawned still holds the child's stdout pipe open, as an
+/// inherited handle does on Windows (#616). The holder lives 20 s, so a wait
+/// for end of file would run out the 10 s deadline.
+#[test]
+fn result_does_not_wait_for_a_process_holding_the_child_stdout() {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let pidfile = dir.path().join("holder.pid");
+
+    let child =
+        ChildProc::spawn(child_command("spawn_stdout_holder", &spool).env(PIDFILE_ENV, &pidfile));
+    let waited = catch_unwind(AssertUnwindSafe(move || {
+        child.result_within(Duration::from_secs(10))
+    }));
+    if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+        kill_pid(pid.trim());
+    }
+    let result = waited.unwrap_or_else(|panic| resume_unwind(panic));
+    assert_eq!(result["spawned"], json!(true), "{result}");
 }
 
 /// A `.lock` held by another process bounds the append at about 500 ms, and
@@ -554,12 +668,7 @@ fn spawned_process_does_not_inherit_the_drain_lock() {
         .expect("the drainer created the drain lock");
     let free = drain_lock.try_lock();
 
-    let pid = pid.trim();
-    if cfg!(unix) {
-        let _ = Command::new("kill").args(["-9", pid]).status();
-    } else {
-        let _ = Command::new("taskkill").args(["/F", "/PID", pid]).status();
-    }
+    kill_pid(pid.trim());
     assert!(
         free.is_ok(),
         "spawned process holds the drain lock: {free:?}"
