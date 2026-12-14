@@ -29,7 +29,7 @@ record identity, redaction and offline operation.
   TypeScript hash-chained intent-event implementation is absent from the
   current Rust product. Do not claim it is present, revive it through this
   programme or use its historical tests as current acceptance.
-- [KINTEG](./06-downstream-integration-surface.aps.md), including the
+- [KINTEG](../archive/modules/06-downstream-integration-surface.aps.md), including the
   generic-event contract and spool retention, retains its scope and release
   gates; retrieval performance (PERF-001..004) is Complete in v0.5.0
   ([archive](../archive/modules/10-retrieval-performance.aps.md)).

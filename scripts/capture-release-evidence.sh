@@ -41,7 +41,7 @@ shopt -u nullglob
 
 step1_aps_format() {
   grep -E 'Purpose|Work Items|Last reviewed|ID.*Status' \
-    plans/modules/06-downstream-integration-surface.aps.md \
+    plans/archive/modules/06-downstream-integration-surface.aps.md \
     plans/modules/08-conversion-surface.aps.md \
     >"$SCRATCH/aps-format.txt"
 }
