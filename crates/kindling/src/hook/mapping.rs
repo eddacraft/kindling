@@ -51,8 +51,9 @@ fn tool_to_kind(tool_name: &str) -> ObservationKind {
 
 /// Whether capture reads this tool's result (`tool_result` / `tool_response`).
 /// Only Bash does (see the contract on [`format_tool_content`]). The hook
-/// parser decodes a result only for such a tool and skips every other tool's
-/// result unread, so an undecodable result there cannot cost the event (#511).
+/// stdin parse reports a result it cannot decode only for such a tool; for
+/// any other tool the result is quietly left out, since capture would not use
+/// it (#511).
 pub(crate) fn tool_reads_result(tool_name: &str) -> bool {
     tool_name == "Bash"
 }
@@ -724,8 +725,9 @@ mod tests {
         ]
     }
 
-    /// The parser decodes a result only for a tool this says reads it, so it
-    /// must agree with the capture contract: Bash and no other tool.
+    /// The stdin parse reports an undecodable result only for a tool this says
+    /// reads it, so it must agree with the capture contract: Bash and no other
+    /// tool.
     #[test]
     fn only_bash_reads_its_result() {
         assert!(tool_reads_result("Bash"));

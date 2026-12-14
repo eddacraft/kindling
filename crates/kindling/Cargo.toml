@@ -33,8 +33,8 @@ kindling-server = { path = "../kindling-server", version = "0.5.0" }
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-# `raw_value`: a hook payload's tool result is held as raw JSON text until the
-# tool name says whether it is read (#511).
+# `raw_value`: the hook's stdin parse holds a tool result as raw JSON text, so
+# a result `Value` cannot decode costs only that field, not the event (#511).
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-std", "io-util"] }
 thiserror = "2"
