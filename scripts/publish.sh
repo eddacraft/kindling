@@ -67,6 +67,9 @@ eddacraft-kindling
 "
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+# Run from the workspace root, so the yanked-crate check and cargo read the
+# same Cargo.lock whatever directory the script is started from.
+cd "$ROOT"
 DRY_RUN="${DRY_RUN:-0}"
 # Seconds to wait after a successful publish for crates.io to index it.
 INDEX_WAIT="${INDEX_WAIT:-20}"

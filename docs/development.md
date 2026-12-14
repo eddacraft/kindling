@@ -225,6 +225,15 @@ synthetic fixture suite runs with `node:test`:
 node --test scripts/test_release.mjs
 ```
 
+`scripts/publish.sh` first runs `scripts/check-yanked.mjs` (GH-584), which
+fails if `Cargo.lock` pins a yanked crates.io version. It is dependency-free
+Node with the same Node >=24 requirement and needs network access to
+`index.crates.io`. Its tests use a local fixture index and no network:
+
+```sh
+node --test scripts/test_check_yanked.mjs
+```
+
 The unrelated release-document and APFS benchmark checks remain Python and run
 separately:
 

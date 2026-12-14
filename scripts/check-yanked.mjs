@@ -29,6 +29,8 @@ const CRATES_IO_SOURCES = new Set([
   'sparse+https://index.crates.io/',
 ]);
 const CONCURRENCY = 8;
+const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_ATTEMPTS = 2;
 
 /** Path of a crate's file in the crates.io index, relative to its root. */
 export function indexPath(name) {
@@ -38,25 +40,47 @@ export function indexPath(name) {
   return `${n.slice(0, 2)}/${n.slice(2, 4)}/${n}`;
 }
 
+/**
+ * The crates.io packages pinned in a Cargo.lock, as {name, version}.
+ * Registry sources it does not recognise are returned in `unknownSources`, so
+ * the caller can fail closed instead of skipping them.
+ */
+export function lockPackages(text) {
+  const packages = [];
+  const unknownSources = [];
+  for (const block of text.split(/^\[\[package\]\]\r?$/m).slice(1)) {
+    const field = (key) => block.match(new RegExp(`^${key} = "([^"]*)"\\r?$`, 'm'))?.[1];
+    const [name, version, source] = [field('name'), field('version'), field('source')];
+    if (!name || !version || !source) continue;
+    if (CRATES_IO_SOURCES.has(source)) packages.push({ name, version });
+    else if (/^(registry|sparse)\+/.test(source)) unknownSources.push({ name, version, source });
+  }
+  return { packages, unknownSources };
+}
+
 /** The crates.io packages pinned in a Cargo.lock, as {name, version}. */
 export function registryPackages(text) {
-  const packages = [];
-  for (const block of text.split(/^\[\[package\]\]$/m).slice(1)) {
-    const field = (key) => block.match(new RegExp(`^${key} = "([^"]*)"$`, 'm'))?.[1];
-    const [name, version, source] = [field('name'), field('version'), field('source')];
-    if (name && version && CRATES_IO_SOURCES.has(source)) packages.push({ name, version });
-  }
-  return packages;
+  return lockPackages(text).packages;
 }
 
 async function readIndexEntry(name, indexDir) {
   const rel = indexPath(name);
   if (indexDir) return fs.readFile(path.join(indexDir, rel), 'utf8');
-  const res = await fetch(new URL(rel, INDEX_URL), {
-    headers: { 'User-Agent': 'kindling-release-check-yanked' },
-  });
-  if (!res.ok) throw new Error(`index returned HTTP ${res.status}`);
-  return res.text();
+  let lastError;
+  for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
+    try {
+      const res = await fetch(new URL(rel, INDEX_URL), {
+        headers: { 'User-Agent': 'kindling-release-check-yanked' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (res.ok) return res.text();
+      lastError = new Error(`index returned HTTP ${res.status}`);
+      if (res.status < 500) break;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError;
 }
 
 /** 'yanked', 'ok', or an Error explaining why the version can't be confirmed. */
@@ -94,7 +118,20 @@ async function main(argv) {
     return 2;
   }
 
-  const packages = registryPackages(text);
+  const { packages, unknownSources } = lockPackages(text);
+  if (unknownSources.length > 0) {
+    for (const p of unknownSources) {
+      process.stderr.write(
+        `check-yanked: ${p.name} ${p.version}: unrecognised registry ${p.source}\n`,
+      );
+    }
+    process.stderr.write('check-yanked: cannot check packages from an unrecognised registry.\n');
+    return 2;
+  }
+  if (packages.length === 0) {
+    process.stderr.write(`check-yanked: no crates.io packages found in ${lockfile}\n`);
+    return 2;
+  }
   const results = Array.from({ length: packages.length });
   let next = 0;
   const worker = async () => {

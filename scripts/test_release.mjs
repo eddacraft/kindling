@@ -32,10 +32,7 @@ import {
 } from './release.mjs';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'release.mjs');
-const PUBLISH_SCRIPT = path.join(
-  path.dirname(fileURLToPath(import.meta.url)),
-  'publish.sh',
-);
+const PUBLISH_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'publish.sh');
 const EXPECTED_PUBLISH_CRATES = [
   'kindling-types',
   'kindling-store',
@@ -379,8 +376,7 @@ export class ReleaseFixture {
           version,
           accepted_at: fresh,
           accepted_by: 'Synthetic Security Reviewer',
-          reference:
-            'https://example.invalid/protected-ledger/security-acceptance',
+          reference: 'https://example.invalid/protected-ledger/security-acceptance',
           decision: 'accepted',
           dispositions: this.securityDispositions(),
         },
@@ -537,37 +533,23 @@ fixtureTest('abbreviated candidate sha is rejected', (fixture) => {
 fixtureTest('candidate must be current head', (fixture) => {
   fixture.candidate.candidate_sha = '0'.repeat(40);
   fixture.evidence.candidate_sha = '0'.repeat(40);
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'HEAD is',
-    'expected the full candidate SHA',
-  );
+  fixture.assertFails(fixture.runPreflight(), 'HEAD is', 'expected the full candidate SHA');
 });
 
 fixtureTest('dirty tracked tree is rejected', (fixture) => {
-  fixture.write(
-    'Cargo.toml',
-    '[workspace]\n\n[workspace.package]\nversion = "0.5.1"\n',
-  );
+  fixture.write('Cargo.toml', '[workspace]\n\n[workspace.package]\nversion = "0.5.1"\n');
   fixture.assertFails(fixture.runPreflight(), 'tracked working tree is dirty');
 });
 
 fixtureTest('candidate version must match every manifest', (fixture) => {
   fixture.candidate.version = '0.5.1';
   fixture.evidence.version = '0.5.1';
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'Cargo.toml workspace version',
-    'package.json',
-  );
+  fixture.assertFails(fixture.runPreflight(), 'Cargo.toml workspace version', 'package.json');
 });
 
 fixtureTest('every record is bound to the candidate', (fixture) => {
   fixture.evidence.records.ext4_gate.candidate_sha = 'f'.repeat(40);
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'ext4_gate: candidate_sha must be',
-  );
+  fixture.assertFails(fixture.runPreflight(), 'ext4_gate: candidate_sha must be');
 });
 
 fixtureTest('missing required record fails closed', (fixture) => {
@@ -594,10 +576,7 @@ fixtureTest('stale external observation fails', (fixture) => {
   fixture.evidence.records.failpoint_matrix.observed_at = fixture.timestamp(
     -8 * 24 * 60 * 60 * 1000,
   );
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'failpoint_matrix: observed_at is stale',
-  );
+  fixture.assertFails(fixture.runPreflight(), 'failpoint_matrix: observed_at is stale');
 });
 
 fixtureTest('freshness window is explicit and configurable', (fixture) => {
@@ -616,13 +595,8 @@ fixtureTest('immutable test evidence has no wall clock expiry', (fixture) => {
 });
 
 fixtureTest('future observation fails', (fixture) => {
-  fixture.evidence.records.security_acceptance.accepted_at = fixture.timestamp(
-    2 * 60 * 60 * 1000,
-  );
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'security_acceptance: accepted_at is in the future',
-  );
+  fixture.evidence.records.security_acceptance.accepted_at = fixture.timestamp(2 * 60 * 60 * 1000);
+  fixture.assertFails(fixture.runPreflight(), 'security_acceptance: accepted_at is in the future');
 });
 
 fixtureTest('ext4 gate requires ext4 durability and budget', async (fixture, t) => {
@@ -640,81 +614,68 @@ fixtureTest('ext4 gate requires ext4 durability and budget', async (fixture, t) 
   }
   await subFixtureTest(t, 'median budget', (caseFixture) => {
     caseFixture.evidence.records.ext4_gate.median_p95_us['ordinary-append-mixed'] = 1000;
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      'below 1000 microseconds',
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), 'below 1000 microseconds');
   });
   void fixture;
 });
 
-fixtureTest(
-  'apfs report is report-only and not power loss proof',
-  async (fixture, t) => {
-    const mutations = [
-      ['outcome', 'pass', "must be 'not-applicable'"],
-      ['power_loss_proof', true, 'power_loss_proof must be false'],
-      ['run_count', 4, 'run_count must be 5'],
-      [
-        'candidate_checkout_clean',
-        false,
-        'candidate_checkout_clean must be true',
-      ],
-    ];
-    for (const [key, value, message] of mutations) {
-      await subFixtureTest(t, key, (caseFixture) => {
-        caseFixture.evidence.records.apfs_report[key] = value;
-        caseFixture.assertFails(caseFixture.runPreflight(), message);
-      });
-    }
-    void fixture;
-  },
-);
+fixtureTest('apfs report is report-only and not power loss proof', async (fixture, t) => {
+  const mutations = [
+    ['outcome', 'pass', "must be 'not-applicable'"],
+    ['power_loss_proof', true, 'power_loss_proof must be false'],
+    ['run_count', 4, 'run_count must be 5'],
+    ['candidate_checkout_clean', false, 'candidate_checkout_clean must be true'],
+  ];
+  for (const [key, value, message] of mutations) {
+    await subFixtureTest(t, key, (caseFixture) => {
+      caseFixture.evidence.records.apfs_report[key] = value;
+      caseFixture.assertFails(caseFixture.runPreflight(), message);
+    });
+  }
+  void fixture;
+});
 
-fixtureTest(
-  'failpoint matrix requires manual full final commit matrix',
-  async (fixture, t) => {
-    const cases = [
-      [
-        'missing windows',
-        (evidence) => {
-          delete evidence.records.failpoint_matrix.jobs['windows-tcp'];
-        },
-        "missing job 'windows-tcp'",
-      ],
-      [
-        'skipped macos',
-        (evidence) => {
-          evidence.records.failpoint_matrix.jobs.macos.skipped = true;
-        },
-        'skipped=false',
-      ],
-      [
-        'push event',
-        (evidence) => {
-          evidence.records.failpoint_matrix.event = 'push';
-        },
-        'workflow_dispatch',
-      ],
-      [
-        'wrong head',
-        (evidence) => {
-          evidence.records.failpoint_matrix.head_sha = 'b'.repeat(40);
-        },
-        'is not the candidate',
-      ],
-    ];
-    for (const [name, mutate, message] of cases) {
-      await subFixtureTest(t, name, (caseFixture) => {
-        const evidence = clone(caseFixture.evidence);
-        mutate(evidence);
-        caseFixture.evidence = evidence;
-        caseFixture.assertFails(caseFixture.runPreflight(), message);
-      });
-    }
-    void fixture;
-  },
-);
+fixtureTest('failpoint matrix requires manual full final commit matrix', async (fixture, t) => {
+  const cases = [
+    [
+      'missing windows',
+      (evidence) => {
+        delete evidence.records.failpoint_matrix.jobs['windows-tcp'];
+      },
+      "missing job 'windows-tcp'",
+    ],
+    [
+      'skipped macos',
+      (evidence) => {
+        evidence.records.failpoint_matrix.jobs.macos.skipped = true;
+      },
+      'skipped=false',
+    ],
+    [
+      'push event',
+      (evidence) => {
+        evidence.records.failpoint_matrix.event = 'push';
+      },
+      'workflow_dispatch',
+    ],
+    [
+      'wrong head',
+      (evidence) => {
+        evidence.records.failpoint_matrix.head_sha = 'b'.repeat(40);
+      },
+      'is not the candidate',
+    ],
+  ];
+  for (const [name, mutate, message] of cases) {
+    await subFixtureTest(t, name, (caseFixture) => {
+      const evidence = clone(caseFixture.evidence);
+      mutate(evidence);
+      caseFixture.evidence = evidence;
+      caseFixture.assertFails(caseFixture.runPreflight(), message);
+    });
+  }
+  void fixture;
+});
 
 fixtureTest('failpoint matrix accepts actions job names', (fixture) => {
   fixture.evidence.records.failpoint_matrix.jobs = {
@@ -725,45 +686,42 @@ fixtureTest('failpoint matrix accepts actions job names', (fixture) => {
   assertQualified(fixture.runPreflight());
 });
 
-fixtureTest(
-  'packaged roundtrip requires all crates and steps',
-  async (fixture, t) => {
-    const cases = [
-      [
-        'missing crate',
-        (evidence) => {
-          evidence.records.packaged_crates_roundtrip.crates = CRATES.filter(
-            (crate) => crate !== 'kindling-runtime',
-          );
-        },
-        'kindling-runtime',
-      ],
-      [
-        'failed lookup',
-        (evidence) => {
-          evidence.records.packaged_crates_roundtrip.checks.lookup = 'fail';
-        },
-        "checks.lookup must be 'pass'",
-      ],
-      [
-        'workspace source',
-        (evidence) => {
-          evidence.records.packaged_crates_roundtrip.crate_source = 'workspace';
-        },
-        "crate_source must be 'packaged'",
-      ],
-    ];
-    for (const [name, mutate, message] of cases) {
-      await subFixtureTest(t, name, (caseFixture) => {
-        const evidence = clone(caseFixture.evidence);
-        mutate(evidence);
-        caseFixture.evidence = evidence;
-        caseFixture.assertFails(caseFixture.runPreflight(), message);
-      });
-    }
-    void fixture;
-  },
-);
+fixtureTest('packaged roundtrip requires all crates and steps', async (fixture, t) => {
+  const cases = [
+    [
+      'missing crate',
+      (evidence) => {
+        evidence.records.packaged_crates_roundtrip.crates = CRATES.filter(
+          (crate) => crate !== 'kindling-runtime',
+        );
+      },
+      'kindling-runtime',
+    ],
+    [
+      'failed lookup',
+      (evidence) => {
+        evidence.records.packaged_crates_roundtrip.checks.lookup = 'fail';
+      },
+      "checks.lookup must be 'pass'",
+    ],
+    [
+      'workspace source',
+      (evidence) => {
+        evidence.records.packaged_crates_roundtrip.crate_source = 'workspace';
+      },
+      "crate_source must be 'packaged'",
+    ],
+  ];
+  for (const [name, mutate, message] of cases) {
+    await subFixtureTest(t, name, (caseFixture) => {
+      const evidence = clone(caseFixture.evidence);
+      mutate(evidence);
+      caseFixture.evidence = evidence;
+      caseFixture.assertFails(caseFixture.runPreflight(), message);
+    });
+  }
+  void fixture;
+});
 
 fixtureTest('plugin versions and upgrade checks are required', async (fixture, t) => {
   const cases = [
@@ -795,10 +753,7 @@ fixtureTest('plugin versions and upgrade checks are required', async (fixture, t
 
 fixtureTest('docs qualification requires upgrade and hosted docs', (fixture) => {
   delete fixture.evidence.records.docs_qualification.checks.macos_durability_caveat;
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'checks.macos_durability_caveat',
-  );
+  fixture.assertFails(fixture.runPreflight(), 'checks.macos_durability_caveat');
 });
 
 fixtureTest('security acceptance requires a human reference', async (fixture, t) => {
@@ -807,10 +762,7 @@ fixtureTest('security acceptance requires a human reference', async (fixture, t)
       const evidence = clone(caseFixture.evidence);
       evidence.records.security_acceptance[key] = '';
       caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        `security_acceptance: ${key}`,
-      );
+      caseFixture.assertFails(caseFixture.runPreflight(), `security_acceptance: ${key}`);
     });
   }
   void fixture;
@@ -852,67 +804,50 @@ fixtureTest('invalid json fails actionably', (fixture) => {
   assert.match(payload.error, /not readable JSON/);
 });
 
-fixtureTest(
-  'duplicate json keys are rejected for candidate and evidence',
-  async (fixture, t) => {
-    await subFixtureTest(t, 'candidate', (caseFixture) => {
+fixtureTest('duplicate json keys are rejected for candidate and evidence', async (fixture, t) => {
+  await subFixtureTest(t, 'candidate', (caseFixture) => {
+    fs.writeFileSync(
+      caseFixture.candidatePath,
+      `{"schema_version": 1, "schema_version": 1, ` +
+        `"candidate_sha": "${caseFixture.sha}", "version": "0.5.0"}`,
+      'utf8',
+    );
+    const result = caseFixture.runPreflight([], {
+      candidate: false,
+      evidence: false,
+    });
+    assert.equal(result.status, 1);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.status, 'error');
+    assert.match(payload.error, /duplicate JSON key 'schema_version'/);
+  });
+  for (const [label, mutate] of [
+    [
+      'top-level',
+      (text) => text.replace('"schema_version":1,', '"schema_version":1,"schema_version":1,'),
+    ],
+    ['nested', (text) => text.replace('"outcome":"pass",', '"outcome":"pass","outcome":"pass",')],
+  ]) {
+    await subFixtureTest(t, label, (caseFixture) => {
       fs.writeFileSync(
-        caseFixture.candidatePath,
-        `{"schema_version": 1, "schema_version": 1, ` +
-          `"candidate_sha": "${caseFixture.sha}", "version": "0.5.0"}`,
+        caseFixture.evidencePath,
+        mutate(JSON.stringify(caseFixture.evidence)),
         'utf8',
       );
-      const result = caseFixture.runPreflight([], {
-        candidate: false,
-        evidence: false,
-      });
+      const result = caseFixture.runPreflight([], { evidence: false });
       assert.equal(result.status, 1);
       const payload = JSON.parse(result.stdout);
       assert.equal(payload.status, 'error');
-      assert.match(payload.error, /duplicate JSON key 'schema_version'/);
+      assert.match(payload.error, /duplicate JSON key/);
     });
-    for (const [label, mutate] of [
-      [
-        'top-level',
-        (text) =>
-          text.replace(
-            '"schema_version":1,',
-            '"schema_version":1,"schema_version":1,',
-          ),
-      ],
-      [
-        'nested',
-        (text) =>
-          text.replace(
-            '"outcome":"pass",',
-            '"outcome":"pass","outcome":"pass",',
-          ),
-      ],
-    ]) {
-      await subFixtureTest(t, label, (caseFixture) => {
-        fs.writeFileSync(
-          caseFixture.evidencePath,
-          mutate(JSON.stringify(caseFixture.evidence)),
-          'utf8',
-        );
-        const result = caseFixture.runPreflight([], { evidence: false });
-        assert.equal(result.status, 1);
-        const payload = JSON.parse(result.stdout);
-        assert.equal(payload.status, 'error');
-        assert.match(payload.error, /duplicate JSON key/);
-      });
-    }
-    void fixture;
-  },
-);
+  }
+  void fixture;
+});
 
 fixtureTest('duplicate json keys are rejected in manifests', async (fixture, t) => {
   await subFixtureTest(t, 'package.json', (caseFixture) => {
     caseFixture.write('package.json', '{"version": "0.5.0", "version": "0.5.0"}\n');
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      "duplicate JSON key 'version'",
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), "duplicate JSON key 'version'");
   });
   await subFixtureTest(t, 'marketplace.json', (caseFixture) => {
     caseFixture.write(
@@ -920,20 +855,11 @@ fixtureTest('duplicate json keys are rejected in manifests', async (fixture, t) 
       '{"metadata": {"version": "0.1.4", "version": "0.1.4"}, ' +
         '"plugins": [{"name": "kindling", "version": "0.1.4"}]}',
     );
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      "duplicate JSON key 'version'",
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), "duplicate JSON key 'version'");
   });
   await subFixtureTest(t, 'escaped package key', (caseFixture) => {
-    caseFixture.write(
-      'package.json',
-      '{"version":"0.5.0","\\u0076ersion":"0.5.0"}\n',
-    );
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      "duplicate JSON key 'version'",
-    );
+    caseFixture.write('package.json', '{"version":"0.5.0","\\u0076ersion":"0.5.0"}\n');
+    caseFixture.assertFails(caseFixture.runPreflight(), "duplicate JSON key 'version'");
   });
   await subFixtureTest(t, 'escaped marketplace key', (caseFixture) => {
     caseFixture.write(
@@ -941,20 +867,14 @@ fixtureTest('duplicate json keys are rejected in manifests', async (fixture, t) 
       '{"metadata":{"version":"0.1.4","\\u0076ersion":"0.1.4"},' +
         '"plugins":[{"name":"kindling","version":"0.1.4"}]}',
     );
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      "duplicate JSON key 'version'",
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), "duplicate JSON key 'version'");
   });
   await subFixtureTest(t, 'escaped plugin key', (caseFixture) => {
     caseFixture.write(
       'plugins/kindling-claude-code/.claude-plugin/plugin.json',
       '{"name":"kindling","version":"0.1.4","\\u0076ersion":"0.1.4"}',
     );
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      "duplicate JSON key 'version'",
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), "duplicate JSON key 'version'");
   });
   void fixture;
 });
@@ -976,10 +896,7 @@ fixtureTest('schema version must be integer exactly one', async (fixture, t) => 
       );
       fs.writeFileSync(caseFixture.candidatePath, text, 'utf8');
       const result = caseFixture.runPreflight([], { candidate: false });
-      caseFixture.assertFails(
-        result,
-        'candidate: schema_version must be the integer 1',
-      );
+      caseFixture.assertFails(result, 'candidate: schema_version must be the integer 1');
     });
   }
   const evidenceCases = [
@@ -998,10 +915,7 @@ fixtureTest('schema version must be integer exactly one', async (fixture, t) => 
       );
       fs.writeFileSync(caseFixture.evidencePath, text, 'utf8');
       const result = caseFixture.runPreflight([], { evidence: false });
-      caseFixture.assertFails(
-        result,
-        'evidence: schema_version must be the integer 1',
-      );
+      caseFixture.assertFails(result, 'evidence: schema_version must be the integer 1');
     });
   }
   void fixture;
@@ -1022,62 +936,48 @@ fixtureTest('security acceptance requires accepted decision', async (fixture, t)
   void fixture;
 });
 
-fixtureTest(
-  'security requires disposition for every advisory and topic',
-  async (fixture, t) => {
-    for (const key of [...SECURITY_ADVISORIES, ...SECURITY_REVIEW_TOPICS]) {
-      await subFixtureTest(t, key, (caseFixture) => {
-        const evidence = clone(caseFixture.evidence);
-        delete evidence.records.security_acceptance.dispositions[key];
-        caseFixture.evidence = evidence;
-        caseFixture.assertFails(
-          caseFixture.runPreflight(),
-          `security_acceptance: dispositions.${key} is missing`,
-          'explicit human disposition',
-        );
-      });
-    }
-    void fixture;
-  },
-);
-
-fixtureTest(
-  'security disposition must be qualifying and human',
-  async (fixture, t) => {
-    for (const disposition of ['hold', 'reject', 'rejected']) {
-      await subFixtureTest(t, disposition, (caseFixture) => {
-        const evidence = clone(caseFixture.evidence);
-        evidence.records.security_acceptance.dispositions[
-          SECURITY_ADVISORIES[0]
-        ].disposition = disposition;
-        caseFixture.evidence = evidence;
-        caseFixture.assertFails(caseFixture.runPreflight(), 'hold/reject blocks');
-      });
-    }
-    await subFixtureTest(t, 'missing disposition', (caseFixture) => {
+fixtureTest('security requires disposition for every advisory and topic', async (fixture, t) => {
+  for (const key of [...SECURITY_ADVISORIES, ...SECURITY_REVIEW_TOPICS]) {
+    await subFixtureTest(t, key, (caseFixture) => {
       const evidence = clone(caseFixture.evidence);
-      delete evidence.records.security_acceptance.dispositions[
-        SECURITY_ADVISORIES[0]
-      ].disposition;
+      delete evidence.records.security_acceptance.dispositions[key];
       caseFixture.evidence = evidence;
       caseFixture.assertFails(
         caseFixture.runPreflight(),
-        'hold, reject or missing blocks',
+        `security_acceptance: dispositions.${key} is missing`,
+        'explicit human disposition',
       );
     });
-    for (const key of ['decided_by', 'rationale', 'reference']) {
-      await subFixtureTest(t, `placeholder ${key}`, (caseFixture) => {
-        const evidence = clone(caseFixture.evidence);
-        evidence.records.security_acceptance.dispositions[
-          SECURITY_REVIEW_TOPICS[0]
-        ][key] = 'TBD';
-        caseFixture.evidence = evidence;
-        caseFixture.assertFails(caseFixture.runPreflight(), 'not a placeholder');
-      });
-    }
-    void fixture;
-  },
-);
+  }
+  void fixture;
+});
+
+fixtureTest('security disposition must be qualifying and human', async (fixture, t) => {
+  for (const disposition of ['hold', 'reject', 'rejected']) {
+    await subFixtureTest(t, disposition, (caseFixture) => {
+      const evidence = clone(caseFixture.evidence);
+      evidence.records.security_acceptance.dispositions[SECURITY_ADVISORIES[0]].disposition =
+        disposition;
+      caseFixture.evidence = evidence;
+      caseFixture.assertFails(caseFixture.runPreflight(), 'hold/reject blocks');
+    });
+  }
+  await subFixtureTest(t, 'missing disposition', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    delete evidence.records.security_acceptance.dispositions[SECURITY_ADVISORIES[0]].disposition;
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(caseFixture.runPreflight(), 'hold, reject or missing blocks');
+  });
+  for (const key of ['decided_by', 'rationale', 'reference']) {
+    await subFixtureTest(t, `placeholder ${key}`, (caseFixture) => {
+      const evidence = clone(caseFixture.evidence);
+      evidence.records.security_acceptance.dispositions[SECURITY_REVIEW_TOPICS[0]][key] = 'TBD';
+      caseFixture.evidence = evidence;
+      caseFixture.assertFails(caseFixture.runPreflight(), 'not a placeholder');
+    });
+  }
+  void fixture;
+});
 
 fixtureTest('security dispositions inherit candidate binding', (fixture) => {
   for (const disposition of Object.values(
@@ -1088,10 +988,7 @@ fixtureTest('security dispositions inherit candidate binding', (fixture) => {
   }
   assertQualified(fixture.runPreflight());
   fixture.evidence.records.security_acceptance.candidate_sha = 'f'.repeat(40);
-  fixture.assertFails(
-    fixture.runPreflight(),
-    'security_acceptance: candidate_sha must be',
-  );
+  fixture.assertFails(fixture.runPreflight(), 'security_acceptance: candidate_sha must be');
 });
 
 fixtureTest('local checks are required and must pass', async (fixture, t) => {
@@ -1118,55 +1015,49 @@ fixtureTest('local checks are required and must pass', async (fixture, t) => {
   void fixture;
 });
 
-fixtureTest(
-  'publish preflight blocks missing package prerequisites',
-  async (fixture, t) => {
-    await subFixtureTest(t, 'missing record', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      delete evidence.records.publish_preflight;
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        'publish_preflight: required evidence record is missing',
-      );
-    });
-    await subFixtureTest(t, 'blocked', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      evidence.records.publish_preflight.crates['kindling-store'] = {
-        outcome: 'blocked',
-        reason: 'missing-package',
-      };
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        'dry-run is blocked/not passed (missing-package)',
-        'prerequisite resolution is manual',
-        'preflight never runs publish.sh',
-      );
-    });
-    await subFixtureTest(t, 'failed crate', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      evidence.records.publish_preflight.crates['kindling-store'] = {
-        outcome: 'fail',
-      };
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        'dry-run failed; it is not passed',
-      );
-    });
-    await subFixtureTest(t, 'top-level blocked', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      evidence.records.publish_preflight.outcome = 'blocked';
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        "publish_preflight: outcome must be 'pass'",
-      );
-    });
-    void fixture;
-  },
-);
+fixtureTest('publish preflight blocks missing package prerequisites', async (fixture, t) => {
+  await subFixtureTest(t, 'missing record', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    delete evidence.records.publish_preflight;
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(
+      caseFixture.runPreflight(),
+      'publish_preflight: required evidence record is missing',
+    );
+  });
+  await subFixtureTest(t, 'blocked', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    evidence.records.publish_preflight.crates['kindling-store'] = {
+      outcome: 'blocked',
+      reason: 'missing-package',
+    };
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(
+      caseFixture.runPreflight(),
+      'dry-run is blocked/not passed (missing-package)',
+      'prerequisite resolution is manual',
+      'preflight never runs publish.sh',
+    );
+  });
+  await subFixtureTest(t, 'failed crate', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    evidence.records.publish_preflight.crates['kindling-store'] = {
+      outcome: 'fail',
+    };
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(caseFixture.runPreflight(), 'dry-run failed; it is not passed');
+  });
+  await subFixtureTest(t, 'top-level blocked', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    evidence.records.publish_preflight.outcome = 'blocked';
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(
+      caseFixture.runPreflight(),
+      "publish_preflight: outcome must be 'pass'",
+    );
+  });
+  void fixture;
+});
 
 fixtureTest('publish preflight command is never executed', (fixture) => {
   const marker = path.join(fixture.tmp, 'publish-executed');
@@ -1186,86 +1077,74 @@ fixtureTest('package list alone is not a roundtrip', async (fixture, t) => {
     const evidence = clone(caseFixture.evidence);
     delete evidence.records.packaged_crates_roundtrip.roundtrip_ref;
     caseFixture.evidence = evidence;
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      'packaged_crates_roundtrip: roundtrip_ref',
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), 'packaged_crates_roundtrip: roundtrip_ref');
   });
   await subFixtureTest(t, 'same as evidence_ref', (caseFixture) => {
     const evidence = clone(caseFixture.evidence);
     evidence.records.packaged_crates_roundtrip.roundtrip_ref =
       evidence.records.packaged_crates_roundtrip.evidence_ref;
     caseFixture.evidence = evidence;
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      'package list alone is not a round-trip',
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), 'package list alone is not a round-trip');
   });
   void fixture;
 });
 
-fixtureTest(
-  'apfs controller ref is main or human-approved immutable',
-  async (fixture, t) => {
-    await subFixtureTest(t, 'feature ref without evidence', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      evidence.records.apfs_report.workflow_ref = 'refs/heads/feature';
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        "apfs_report: workflow_ref must be 'refs/heads/main'",
-      );
+fixtureTest('apfs controller ref is main or human-approved immutable', async (fixture, t) => {
+  await subFixtureTest(t, 'feature ref without evidence', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    evidence.records.apfs_report.workflow_ref = 'refs/heads/feature';
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(
+      caseFixture.runPreflight(),
+      "apfs_report: workflow_ref must be 'refs/heads/main'",
+    );
+  });
+  await subFixtureTest(t, 'full GitHub workflow_ref for main', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    evidence.records.apfs_report.workflow_ref =
+      'eddacraft/kindling/.github/workflows/apfs-benchmark.yml@refs/heads/main';
+    caseFixture.evidence = evidence;
+    assertQualified(caseFixture.runPreflight());
+  });
+  await subFixtureTest(t, 'mutable controller evidence', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    Object.assign(evidence.records.apfs_report, {
+      workflow_ref: 'refs/heads/feature',
+      controller_evidence: {
+        ref: 'refs/heads/feature',
+        approved_by: 'Synthetic Maintainer',
+        reference: 'https://example.invalid/protected-ledger/controller',
+      },
     });
-    await subFixtureTest(t, 'full GitHub workflow_ref for main', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      evidence.records.apfs_report.workflow_ref =
-        'eddacraft/kindling/.github/workflows/apfs-benchmark.yml@refs/heads/main';
-      caseFixture.evidence = evidence;
-      assertQualified(caseFixture.runPreflight());
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(caseFixture.runPreflight(), 'must be an immutable 40-hex commit');
+  });
+  await subFixtureTest(t, 'tag controller evidence', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    Object.assign(evidence.records.apfs_report, {
+      workflow_ref: 'refs/tags/controller-1',
+      controller_evidence: {
+        ref: 'refs/tags/controller-1',
+        approved_by: 'Synthetic Maintainer',
+        reference: 'https://example.invalid/protected-ledger/controller',
+      },
     });
-    await subFixtureTest(t, 'mutable controller evidence', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      Object.assign(evidence.records.apfs_report, {
-        workflow_ref: 'refs/heads/feature',
-        controller_evidence: {
-          ref: 'refs/heads/feature',
-          approved_by: 'Synthetic Maintainer',
-          reference: 'https://example.invalid/protected-ledger/controller',
-        },
-      });
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        'must be an immutable 40-hex commit',
-      );
-    });
-    await subFixtureTest(t, 'tag controller evidence', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      Object.assign(evidence.records.apfs_report, {
-        workflow_ref: 'refs/tags/controller-1',
-        controller_evidence: {
-          ref: 'refs/tags/controller-1',
-          approved_by: 'Synthetic Maintainer',
-          reference: 'https://example.invalid/protected-ledger/controller',
-        },
-      });
-      caseFixture.evidence = evidence;
-      assertQualified(caseFixture.runPreflight());
-    });
-    await subFixtureTest(t, 'candidate_ref equals controller', (caseFixture) => {
-      const evidence = clone(caseFixture.evidence);
-      evidence.records.apfs_report.workflow_ref =
-        'eddacraft/kindling/.github/workflows/apfs-benchmark.yml@refs/heads/main';
-      evidence.records.apfs_report.candidate_ref = 'refs/heads/main';
-      caseFixture.evidence = evidence;
-      caseFixture.assertFails(
-        caseFixture.runPreflight(),
-        'candidate_ref must be distinct from the controller',
-      );
-    });
-    void fixture;
-  },
-);
+    caseFixture.evidence = evidence;
+    assertQualified(caseFixture.runPreflight());
+  });
+  await subFixtureTest(t, 'candidate_ref equals controller', (caseFixture) => {
+    const evidence = clone(caseFixture.evidence);
+    evidence.records.apfs_report.workflow_ref =
+      'eddacraft/kindling/.github/workflows/apfs-benchmark.yml@refs/heads/main';
+    evidence.records.apfs_report.candidate_ref = 'refs/heads/main';
+    caseFixture.evidence = evidence;
+    caseFixture.assertFails(
+      caseFixture.runPreflight(),
+      'candidate_ref must be distinct from the controller',
+    );
+  });
+  void fixture;
+});
 
 fixtureTest('josh reference rejects placeholders', async (fixture, t) => {
   for (const value of ['TBD', 'CI', 'none']) {
@@ -1355,12 +1234,7 @@ test('git reads disable optional locks', () => {
     });
     assert.deepEqual(result, { returncode: 0, stdout: '', stderr: '' });
     assert.equal(captured.command, 'git');
-    assert.deepEqual(captured.args, [
-      '-C',
-      '/must/not/be/used',
-      'status',
-      '--porcelain',
-    ]);
+    assert.deepEqual(captured.args, ['-C', '/must/not/be/used', 'status', '--porcelain']);
     assert.equal(captured.options.shell, false);
     const env = captured.options.env;
     assert.equal(env.GIT_OPTIONAL_LOCKS, '0');
@@ -1417,10 +1291,7 @@ test('strict parser preserves integer lexical form and finite numbers', () => {
 fixtureTest('record checks separate booleans and non-finite numbers', async (fixture, t) => {
   await subFixtureTest(t, 'boolean run_id', (caseFixture) => {
     caseFixture.evidence.records.failpoint_matrix.run_id = true;
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      'run_id must be a positive integer',
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), 'run_id must be a positive integer');
   });
   await subFixtureTest(t, 'boolean runs', (caseFixture) => {
     caseFixture.evidence.records.ext4_gate.runs = true;
@@ -1428,10 +1299,7 @@ fixtureTest('record checks separate booleans and non-finite numbers', async (fix
   });
   await subFixtureTest(t, 'boolean median', (caseFixture) => {
     caseFixture.evidence.records.ext4_gate.median_p95_us['keyed-append-replay'] = true;
-    caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      'must be a number below 1000 microseconds',
-    );
+    caseFixture.assertFails(caseFixture.runPreflight(), 'must be a number below 1000 microseconds');
   });
   await subFixtureTest(t, 'NaN median', (caseFixture) => {
     const text = JSON.stringify(caseFixture.evidence).replace(
@@ -1455,9 +1323,7 @@ fixtureTest('record checks separate booleans and non-finite numbers', async (fix
 });
 
 test('parsed objects are own-key and prototype safe', () => {
-  const parsed = parseJson(
-    '{"__proto__":{"polluted":true},"constructor":1,"toString":"own"}',
-  );
+  const parsed = parseJson('{"__proto__":{"polluted":true},"constructor":1,"toString":"own"}');
   assert.equal(isJsonObject(parsed), true);
   assert.equal(Object.getPrototypeOf(parsed), null);
   assert.equal(Object.prototype.hasOwnProperty.call(parsed, '__proto__'), true);
@@ -1468,39 +1334,37 @@ test('parsed objects are own-key and prototype safe', () => {
   assert.deepEqual(Object.keys(parsed).sort(), ['__proto__', 'constructor', 'toString']);
 });
 
-fixtureTest('strict parser rejects malformed UTF-8 in candidate and manifests', async (fixture, t) => {
-  await subFixtureTest(t, 'candidate', (caseFixture) => {
-    const valid = Buffer.from(
-      `{"schema_version":1,"candidate_sha":"${caseFixture.sha}",` +
-        '"version":"0.5.0","bad":"',
-      'utf8',
-    );
-    const invalid = Buffer.concat([
-      valid,
-      Buffer.from([0xff, 0xfe]),
-      Buffer.from('"}', 'utf8'),
-    ]);
-    fs.writeFileSync(caseFixture.candidatePath, invalid);
-    const result = caseFixture.runPreflight([], { candidate: false });
-    assert.equal(result.status, 1);
-    const payload = JSON.parse(result.stdout);
-    assert.equal(payload.status, 'error');
-    assert.match(payload.error, /not readable JSON/);
-  });
-  await subFixtureTest(t, 'package manifest', (caseFixture) => {
-    const valid = Buffer.from('{"version":"0.5.0","bad":"', 'utf8');
-    fs.writeFileSync(
-      path.join(caseFixture.root, 'package.json'),
-      Buffer.concat([valid, Buffer.from([0xc3, 0x28]), Buffer.from('"}', 'utf8')]),
-    );
-    const payload = caseFixture.assertFails(
-      caseFixture.runPreflight(),
-      'version: cannot read package.json',
-    );
-    assert.equal(payload.status, 'not_qualified');
-  });
-  void fixture;
-});
+fixtureTest(
+  'strict parser rejects malformed UTF-8 in candidate and manifests',
+  async (fixture, t) => {
+    await subFixtureTest(t, 'candidate', (caseFixture) => {
+      const valid = Buffer.from(
+        `{"schema_version":1,"candidate_sha":"${caseFixture.sha}",` + '"version":"0.5.0","bad":"',
+        'utf8',
+      );
+      const invalid = Buffer.concat([valid, Buffer.from([0xff, 0xfe]), Buffer.from('"}', 'utf8')]);
+      fs.writeFileSync(caseFixture.candidatePath, invalid);
+      const result = caseFixture.runPreflight([], { candidate: false });
+      assert.equal(result.status, 1);
+      const payload = JSON.parse(result.stdout);
+      assert.equal(payload.status, 'error');
+      assert.match(payload.error, /not readable JSON/);
+    });
+    await subFixtureTest(t, 'package manifest', (caseFixture) => {
+      const valid = Buffer.from('{"version":"0.5.0","bad":"', 'utf8');
+      fs.writeFileSync(
+        path.join(caseFixture.root, 'package.json'),
+        Buffer.concat([valid, Buffer.from([0xc3, 0x28]), Buffer.from('"}', 'utf8')]),
+      );
+      const payload = caseFixture.assertFails(
+        caseFixture.runPreflight(),
+        'version: cannot read package.json',
+      );
+      assert.equal(payload.status, 'not_qualified');
+    });
+    void fixture;
+  },
+);
 
 test('timestamp parsing rejects rollover and requires a real timezone', () => {
   for (const value of [
@@ -1528,14 +1392,8 @@ test('timestamp parsing handles offsets, fractions, and zone rollover', () => {
   assert.equal(Number(parseTimestamp('2024-01-01T00:00:00+00:00')), utc);
   assert.equal(Number(parseTimestamp('2023-12-31T19:00:00-05:00')), utc);
   assert.equal(Number(parseTimestamp('2024-01-01T01:00:00+01:00')), utc);
-  assert.equal(
-    Number(parseTimestamp('2024-01-01T00:00:00.123456+00:00')),
-    utc + 123456,
-  );
-  assert.equal(
-    Number(parseTimestamp('2024-01-01T00:00:00,123456+00:00')),
-    utc + 123456,
-  );
+  assert.equal(Number(parseTimestamp('2024-01-01T00:00:00.123456+00:00')), utc + 123456);
+  assert.equal(Number(parseTimestamp('2024-01-01T00:00:00,123456+00:00')), utc + 123456);
   // Match Python's offset normalization of out-of-range minute/second fields.
   assert.equal(
     Number(parseTimestamp('2024-01-01T00:00:00+01:60')),
@@ -1561,16 +1419,9 @@ test('timestamp parsing handles offsets, fractions, and zone rollover', () => {
     '+00.5',
     '+0000.5',
   ]) {
-    assert.equal(
-      Number(parseTimestamp(`2024-01-01T00:00:00${zone}`)),
-      utc,
-      zone,
-    );
+    assert.equal(Number(parseTimestamp(`2024-01-01T00:00:00${zone}`)), utc, zone);
   }
-  assert.equal(
-    Number(parseTimestamp('2024-01-01T00:00:00+00:00:01.5')),
-    utc - 1500000,
-  );
+  assert.equal(Number(parseTimestamp('2024-01-01T00:00:00+00:00:01.5')), utc - 1500000);
   // Basic ISO forms accepted by datetime.fromisoformat.
   assert.equal(Number(parseTimestamp('20240101T000000Z')), utc);
   assert.equal(Number(parseTimestamp('2020-W53-7T00:00:00Z')), Date.UTC(2021, 0, 3) * 1000);
@@ -1578,19 +1429,7 @@ test('timestamp parsing handles offsets, fractions, and zone rollover', () => {
 
 test('timestamp parsing matches CPython 3.11-3.13 fraction and whitespace forms', () => {
   const base = Date.UTC(2026, 11, 11, 13, 42, 25) * 1000;
-  const whitespaceForms = [
-    '',
-    ' ',
-    '\t',
-    '\n',
-    '\v',
-    '\f',
-    '\r',
-    '\x1c',
-    '\x1d',
-    '\x1e',
-    '\x1f',
-  ];
+  const whitespaceForms = ['', ' ', '\t', '\n', '\v', '\f', '\r', '\x1c', '\x1d', '\x1e', '\x1f'];
   const zoneForms = [
     ['Z', 0],
     ['+00:00', 0],
@@ -1615,8 +1454,7 @@ test('timestamp parsing matches CPython 3.11-3.13 fraction and whitespace forms'
         const fraction = style(digits);
         // In the implicit basic form CPython treats one trailing digit as a
         // separator, not a fractional second.
-        const ignoredBasicDigit =
-          implicitBasic && styleIndex === 2 && digits === 1;
+        const ignoredBasicDigit = implicitBasic && styleIndex === 2 && digits === 1;
         const fractionMicros =
           digits === 0 || ignoredBasicDigit
             ? 0
@@ -1626,8 +1464,7 @@ test('timestamp parsing matches CPython 3.11-3.13 fraction and whitespace forms'
             const value = `${prefix}${fraction}${whitespace}${zone}`;
             // CPython 3.11-3.13 reject a 1-5 digit fraction followed by a
             // character before the zone; no fraction or 6+ digits accept it.
-            const rejects =
-              whitespace !== '' && digits >= 1 && digits <= 5;
+            const rejects = whitespace !== '' && digits >= 1 && digits <= 5;
             if (rejects) {
               assert.throws(() => parseTimestamp(value), Error, value);
             } else {
@@ -1701,11 +1538,10 @@ test('cli rejects invalid ranges, unknown options, and commands', () => {
 });
 
 test('cli accepts negative numeric option values and reports range error', () => {
-  const result = spawnSync(
-    process.execPath,
-    [SCRIPT, '--max-observation-age-days', '-1'],
-    { encoding: 'utf8', shell: false },
-  );
+  const result = spawnSync(process.execPath, [SCRIPT, '--max-observation-age-days', '-1'], {
+    encoding: 'utf8',
+    shell: false,
+  });
   assert.equal(result.status, 2);
   assert.match(result.stderr, /must be between 1 and 365/);
   assert.doesNotMatch(result.stderr, /expected one argument/);
@@ -1714,7 +1550,14 @@ test('cli accepts negative numeric option values and reports range error', () =>
 test('cli accepts unique long-option abbreviations like argparse', () => {
   const result = spawnSync(
     process.execPath,
-    [SCRIPT, '--repo-root', '/definitely/missing', '--cand', '/definitely/missing/c.json', '--json'],
+    [
+      SCRIPT,
+      '--repo-root',
+      '/definitely/missing',
+      '--cand',
+      '/definitely/missing/c.json',
+      '--json',
+    ],
     { encoding: 'utf8', shell: false },
   );
   assert.equal(result.status, 1);
@@ -1759,18 +1602,9 @@ test('parse args keeps defaults and candidate/evidence overrides', () => {
   assert.equal(args.maxObservationAgeDays, 7);
   assert.equal(args.json, true);
   assert.equal(args.command, 'preflight');
-  assert.throws(
-    () => parseArgs(['--max-observation-age-days', '\ufeff7']),
-    /invalid int value/,
-  );
-  assert.equal(
-    parseArgs(['--max-observation-age-days', '١٢']).maxObservationAgeDays,
-    12,
-  );
-  assert.equal(
-    parseArgs(['--max-observation-age-days', '１２']).maxObservationAgeDays,
-    12,
-  );
+  assert.throws(() => parseArgs(['--max-observation-age-days', '\ufeff7']), /invalid int value/);
+  assert.equal(parseArgs(['--max-observation-age-days', '١٢']).maxObservationAgeDays, 12);
+  assert.equal(parseArgs(['--max-observation-age-days', '１２']).maxObservationAgeDays, 12);
 });
 
 test('plugin versions helper returns parse and duplicate errors', (t) => {
@@ -1788,19 +1622,15 @@ test('plugin versions helper returns parse and duplicate errors', (t) => {
 });
 
 test('json output matches Python ensure_ascii and sorted-key shape', () => {
-  const output = stringifyJson(
-    { z: 'é', a: [true, null, 'x'] },
-    { indent: 2, sortKeys: true },
-  );
-  assert.equal(
-    output,
-    '{\n  "a": [\n    true,\n    null,\n    "x"\n  ],\n  "z": "\\u00e9"\n}',
-  );
+  const output = stringifyJson({ z: 'é', a: [true, null, 'x'] }, { indent: 2, sortKeys: true });
+  assert.equal(output, '{\n  "a": [\n    true,\n    null,\n    "x"\n  ],\n  "z": "\\u00e9"\n}');
   assert.equal(pythonRepr("a'b"), '"a\'b"');
 });
 // ---------------------------------------------------------------------------
 // Publish-script process mocks. These never invoke real cargo, a network, or
-// a real sleep; the script is exercised with a stub PATH.
+// a real sleep; the script is exercised with a stub PATH. `node` is stubbed too,
+// so publish.sh's yanked-crate check (scripts/check-yanked.mjs, GH-584) does
+// not reach index.crates.io; test_check_yanked.mjs covers the check itself.
 // ---------------------------------------------------------------------------
 
 function publishProcessTest(name, fn) {
@@ -1813,6 +1643,7 @@ function publishProcessTest(name, fn) {
     const sleepLog = path.join(tmp, 'sleep.log');
     const cargo = path.join(stubDir, 'cargo');
     const sleep = path.join(stubDir, 'sleep');
+    const node = path.join(stubDir, 'node');
     fs.writeFileSync(
       cargo,
       '#!/bin/sh\n' +
@@ -1827,13 +1658,11 @@ function publishProcessTest(name, fn) {
         'exit 0\n',
       'utf8',
     );
-    fs.writeFileSync(
-      sleep,
-      '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SLEEP_LOG"\nexit 0\n',
-      'utf8',
-    );
+    fs.writeFileSync(sleep, '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SLEEP_LOG"\nexit 0\n', 'utf8');
+    fs.writeFileSync(node, "#!/bin/sh\nprintf 'check-yanked: stubbed\\n'\nexit 0\n", 'utf8');
     fs.chmodSync(cargo, 0o755);
     fs.chmodSync(sleep, 0o755);
+    fs.chmodSync(node, 0o755);
 
     function run({
       dryRun = '1',
@@ -1860,14 +1689,8 @@ function publishProcessTest(name, fn) {
         encoding: 'utf8',
         shell: false,
       });
-      const cargoCalls = fs
-        .readFileSync(cargoLog, 'utf8')
-        .split('\n')
-        .filter(Boolean);
-      const sleepCalls = fs
-        .readFileSync(sleepLog, 'utf8')
-        .split('\n')
-        .filter(Boolean);
+      const cargoCalls = fs.readFileSync(cargoLog, 'utf8').split('\n').filter(Boolean);
+      const sleepCalls = fs.readFileSync(sleepLog, 'utf8').split('\n').filter(Boolean);
       return { result, cargoCalls, sleepCalls };
     }
 
@@ -1875,44 +1698,37 @@ function publishProcessTest(name, fn) {
   });
 }
 
-publishProcessTest('publish dry-run is one workspace invocation covering all eight crates', ({ run }) => {
-  const script = fs.readFileSync(PUBLISH_SCRIPT, 'utf8');
-  const block = /CRATES="\n([\s\S]*?)\n"/.exec(script);
-  assert.ok(block, 'CRATES list must be present');
-  assert.deepEqual(block[1].split(/\s+/), EXPECTED_PUBLISH_CRATES);
-  assert.match(
-    script,
-    /cargo publish --dry-run --workspace --exclude kindling-bench/,
-  );
-  assert.doesNotMatch(script, /cargo publish --dry-run -p/);
+publishProcessTest(
+  'publish dry-run is one workspace invocation covering all eight crates',
+  ({ run }) => {
+    const script = fs.readFileSync(PUBLISH_SCRIPT, 'utf8');
+    const block = /CRATES="\n([\s\S]*?)\n"/.exec(script);
+    assert.ok(block, 'CRATES list must be present');
+    assert.deepEqual(block[1].split(/\s+/), EXPECTED_PUBLISH_CRATES);
+    assert.match(script, /cargo publish --dry-run --workspace --exclude kindling-bench/);
+    assert.doesNotMatch(script, /cargo publish --dry-run -p/);
 
-  const { result, cargoCalls, sleepCalls } = run();
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.deepEqual(cargoCalls, [
-    'publish --dry-run --workspace --exclude kindling-bench',
-  ]);
-  assert.deepEqual(sleepCalls, []);
-  assert.match(result.stdout, /^==> cargo publish --dry-run --workspace --exclude kindling-bench$/m);
-  assert.match(result.stdout, /done\./);
-  assert.doesNotMatch(result.stdout, /cargo publish -p/);
-});
+    const { result, cargoCalls, sleepCalls } = run();
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(cargoCalls, ['publish --dry-run --workspace --exclude kindling-bench']);
+    assert.deepEqual(sleepCalls, []);
+    assert.match(
+      result.stdout,
+      /^==> cargo publish --dry-run --workspace --exclude kindling-bench$/m,
+    );
+    assert.match(result.stdout, /done\./);
+    assert.doesNotMatch(result.stdout, /cargo publish -p/);
+  },
+);
 
 for (const [name, message, status] of [
   [
     'failed-to-select-version',
-    "error: failed to select a version for the requirement `kindling-types = \"^0.5.0\"`",
+    'error: failed to select a version for the requirement `kindling-types = "^0.5.0"`',
     '101',
   ],
-  [
-    'missing-package',
-    'error: no matching package named `kindling-types` found',
-    '1',
-  ],
-  [
-    'network-auth',
-    'error: failed to get successful HTTP response: 403 Forbidden',
-    '1',
-  ],
+  ['missing-package', 'error: no matching package named `kindling-types` found', '1'],
+  ['network-auth', 'error: failed to get successful HTTP response: 403 Forbidden', '1'],
   ['arbitrary failure', 'error: simulated cargo failure', '42'],
 ]) {
   publishProcessTest(`publish dry-run propagates ${name}`, ({ run }) => {
@@ -1928,9 +1744,7 @@ for (const [name, message, status] of [
       `stderr must contain ${JSON.stringify(message)}:\n${result.stderr}`,
     );
     assert.doesNotMatch(result.stdout, /done\./);
-    assert.deepEqual(cargoCalls, [
-      'publish --dry-run --workspace --exclude kindling-bench',
-    ]);
+    assert.deepEqual(cargoCalls, ['publish --dry-run --workspace --exclude kindling-bench']);
     assert.deepEqual(sleepCalls, []);
   });
 }

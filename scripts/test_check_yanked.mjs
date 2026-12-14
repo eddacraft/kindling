@@ -136,3 +136,37 @@ test('an unreadable lockfile fails closed', () => {
   assert.equal(out.status, 2);
   assert.match(out.stderr, /cannot read/);
 });
+
+test('a package from an unrecognised registry fails closed', () => {
+  const fx = fixture({
+    packages: [
+      { name: 'serde', version: '1.0.230', source: REGISTRY },
+      { name: 'mirror', version: '1.0.0', source: 'registry+https://index.crates.io/' },
+    ],
+    index: { serde: { '1.0.230': false } },
+  });
+  const out = run(fx);
+  assert.equal(out.status, 2, out.stdout);
+  assert.match(
+    out.stderr,
+    /mirror 1\.0\.0: unrecognised registry registry\+https:\/\/index\.crates\.io\//,
+  );
+});
+
+test('a lockfile with no crates.io packages fails closed', () => {
+  const fx = fixture({ packages: [{ name: 'kindling-types', version: '0.5.0' }], index: {} });
+  const out = run(fx);
+  assert.equal(out.status, 2, out.stdout);
+  assert.match(out.stderr, /no crates\.io packages found/);
+});
+
+test('a CRLF lockfile is parsed like an LF one', () => {
+  const fx = fixture({
+    packages: [{ name: 'pin-project-lite', version: '0.2.17', source: REGISTRY }],
+    index: { 'pin-project-lite': { '0.2.17': true } },
+  });
+  fs.writeFileSync(fx.lock, fs.readFileSync(fx.lock, 'utf8').replaceAll('\n', '\r\n'));
+  const out = run(fx);
+  assert.equal(out.status, 1, out.stdout);
+  assert.match(out.stderr, /yanked: pin-project-lite 0\.2\.17/);
+});
