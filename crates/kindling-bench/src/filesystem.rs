@@ -3,9 +3,9 @@
 //!
 //! The crate forbids `unsafe`, so this reads the mount table instead of
 //! calling `statfs`: `/proc/self/mountinfo` on Linux and `mount` output on
-//! macOS. On Linux the directory's filesystem is the mount visible at its
-//! path, found by walking the mount tree from the root; on macOS the deepest
-//! mount point that contains the directory wins.
+//! macOS. Either way the directory's filesystem is the mount visible at its
+//! path: on Linux found by walking the mount tree from the root, on macOS
+//! from the order the mounts were made.
 
 use std::path::{Component, Path};
 
@@ -188,22 +188,45 @@ fn top_of_stack(mounts: &[MountInfoEntry], bottom: usize, point: &Path) -> usize
 
 /// The filesystem type for `path` from BSD `mount` output, whose lines read
 /// `device on /mount point (fstype, option, ...)`.
+///
+/// The answer is the mount visible at `path`. The output has no parent
+/// links, but it lists mounts in mount order: `mount` reads `getfsstat`,
+/// which walks the kernel's mount list, and each new mount joins the end of
+/// that list. So a mount is hidden when a later line's mount point is the
+/// same as, or an ancestor of, its own: the later mount was made over it or
+/// over a directory above it. A mount made later beneath the covering mount
+/// comes after it and stays visible. A later mount on `/` covers everything
+/// before it, because XNU moves the root to the new mount. Union mounts,
+/// which let lookups fall through to the mount below, are not modelled.
+/// The answer is the deepest visible mount point that contains `path`.
+///
+/// A path under no listed mount (such as a relative path), or output with
+/// any non-blank line that does not parse, gives `None`: skipping a
+/// malformed covering line would expose the mount under it.
 #[must_use]
 pub fn fs_from_bsd_mount(output: &str, path: &Path) -> Option<String> {
-    let mounts = output.lines().filter_map(|line| {
-        let (_, rest) = line.split_once(" on ")?;
-        let (mount_point, options) = rest.rsplit_once(" (")?;
-        let fstype = options.split([',', ')']).next()?.trim();
-        Some((mount_point.to_string(), fstype.to_string()))
+    let mounts = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let (_, rest) = line.split_once(" on ")?;
+            let (mount_point, options) = rest.rsplit_once(" (")?;
+            let fstype = options.split([',', ')']).next()?.trim();
+            Some((mount_point, fstype))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let visible = mounts.iter().enumerate().filter(|(i, (mount_point, _))| {
+        !mounts[i + 1..]
+            .iter()
+            .any(|(later, _)| Path::new(mount_point).starts_with(later))
     });
-    deepest_containing(mounts, path)
+    deepest_containing(visible.map(|(_, mount)| *mount), path)
 }
 
-/// The type of the deepest mount point that contains `path`, for BSD `mount`
-/// output, which has no parent links. `starts_with` compares whole
-/// components, so `/tmpfoo` is not under `/tmp`.
-fn deepest_containing(
-    mounts: impl Iterator<Item = (String, String)>,
+/// The type of the deepest mount point that contains `path`. `starts_with`
+/// compares whole components, so `/tmpfoo` is not under `/tmp`.
+fn deepest_containing<'a>(
+    mounts: impl Iterator<Item = (&'a str, &'a str)>,
     path: &Path,
 ) -> Option<String> {
     mounts
@@ -214,7 +237,7 @@ fn deepest_containing(
                 .filter(|c| matches!(c, Component::Normal(_)))
                 .count()
         })
-        .map(|(_, fstype)| fstype)
+        .map(|(_, fstype)| fstype.to_string())
 }
 
 /// Decode the `\ooo` octal escapes the kernel writes in mountinfo paths.
