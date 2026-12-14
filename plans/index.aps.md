@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-12  |
+| Updated | 2026-12-14  |
 
 ## Current state
 
@@ -26,23 +26,20 @@ evidence are recorded. Planning discoveries live in [issues.md](./issues.md).
 | Module                                                                                        | Focus                                            | Status      | Items |
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------- | ----- |
 | [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and lifecycle closeout  | In Progress | 4     |
-| [06-downstream-integration-surface](./modules/06-downstream-integration-surface.aps.md)       | Post-publish acceptance for `generic-event@1`    | In Progress | 1     |
 | [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Restore or retire intent events (GH-215)         | Blocked     | 6     |
 | [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, remaining CLI and docs       | In Progress | 8     |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Public roadmap and contributor projection        | In Progress | 5     |
 | [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Qualified checkpoints and scoped confidentiality | Draft       | 8     |
 
 Counts include blocked work and merged work awaiting acceptance. Modules own
-item status and acceptance detail. Retrieval performance (PERF-001..004) is
-Complete in v0.5.0 and lives in the [completed index](./completed.aps.md).
+item status and acceptance detail. Retrieval performance (PERF-001..004) and
+the downstream integration surface (KINTEG, closed by KINTEG-015e's
+post-publish crates.io round-trip on 2026-12-14) are Complete in v0.5.0 and
+live in the [completed index](./completed.aps.md). Any 0.4.x patch still comes
+from `release/0.4`; 0.4.x never supports `generic-event@1`.
 
 ## What's next
 
-- **KINTEG-015e is In Progress.** v0.5.0 is tagged and published (GitHub
-  Release and crates.io). Remaining: a recorded clean install from crates.io
-  that repeats the keyed commit, restart and lookup round-trip. Any 0.4.x
-  patch still comes from `release/0.4`. 0.4.x never supports
-  `generic-event@1`.
 - **Native and release acceptance:** PORT-010/014/015 and C0/C2/C12 still need
   native install, plugin and editor receipts, the demo embed and hosted-docs
   evidence. Release assets alone do not prove those journeys.

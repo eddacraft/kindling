@@ -139,6 +139,7 @@ impl CaptureFixture {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(root.join("scripts")).unwrap();
         fs::create_dir_all(root.join("plans/modules")).unwrap();
+        fs::create_dir_all(root.join("plans/archive/modules")).unwrap();
         fs::create_dir_all(root.join("packages/kindling")).unwrap();
         fs::create_dir_all(&stub_dir).unwrap();
         fs::create_dir_all(&scratch).unwrap();
@@ -153,7 +154,7 @@ impl CaptureFixture {
             "#!/bin/sh\necho 'vendored schema copies are up to date.'\n",
         );
         fs::write(
-            root.join("plans/modules/06-downstream-integration-surface.aps.md"),
+            root.join("plans/archive/modules/06-downstream-integration-surface.aps.md"),
             APS_SNIPPET,
         )
         .unwrap();
