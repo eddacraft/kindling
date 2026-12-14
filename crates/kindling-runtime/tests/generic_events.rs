@@ -604,7 +604,10 @@ async fn shutdown_waits_for_in_flight_keyed_work() {
         .await
         .unwrap();
     let interim = read_head(&mut stream, Duration::from_secs(10), "admission").await;
-    assert!(interim.starts_with("HTTP/1.1 100 "), "{interim}");
+    assert!(
+        interim.starts_with("HTTP/1.1 100 "),
+        "the daemon must admit the append with 100 Continue before shutdown, got: {interim}"
+    );
     stream.write_all(body.as_bytes()).await.unwrap();
 
     let shutdown = tokio::spawn(runtime.shutdown());
@@ -620,7 +623,10 @@ async fn shutdown_waits_for_in_flight_keyed_work() {
         .unwrap()
         .expect("a drained shutdown is Ok");
     let response = read_head(&mut stream, Duration::from_secs(5), "append response").await;
-    assert!(response.starts_with("HTTP/1.1 201 "), "{response}");
+    assert!(
+        response.starts_with("HTTP/1.1 201 "),
+        "the admitted append must commit once the lock is released, got: {response}"
+    );
 
     let rows: i64 = external
         .connection()

@@ -112,6 +112,11 @@ async fn a_daemon_that_loses_the_pid_lock_never_reports_ready() {
     assert!(!handle.is_ready());
 }
 
+/// A connection that is still sending its request headers when the
+/// [`kindling_server::CONNECTION_DRAIN`] bound expires outlives serve: hyper
+/// keeps the connection task, with its router, after serve stops waiting.
+/// Once serve has returned and another daemon owns the lock, a request
+/// finished on that connection must be refused without touching the database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_finished_after_serve_returns_is_refused() {
     use std::io::{Read, Write};
