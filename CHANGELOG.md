@@ -16,6 +16,7 @@ ended with v0.4.0.
 
 ### Fixed
 
+- **A tool call is no longer dropped when its unused result cannot be read (#511).** The Claude Code hooks decoded every tool's result before checking whether capture uses it, so a valid result that kindling cannot hold in memory, such as JSON nested more than 128 levels deep, a number out of range or a lone surrogate escape, discarded the whole PostToolUse event. Only Bash's result is captured. The results of all other tools are now skipped without being decoded, and their inputs are captured as usual. A Bash result that cannot be read is now ignored and named in a `[kindling] <Hook> warning:` line on stderr; the command is still captured, without its output. For Rust users of the `eddacraft-kindling` crate, `HookInput`'s `tool_result` and `tool_response` are now set only when `tool_name` is `Bash`.
 - **A database path that goes through a directory symlink now opens (#468).** `KINDLING_HOME` or `KINDLING_DB_PATH` that passes through a linked directory (a linked home or dotfile directory, macOS `/var` → `/private/var`) no longer fails with "unable to open database file". A symlink as the database file itself is still refused. A capture that first opens a project is no longer queued behind the daemon closing abandoned capsules from that open.
 - **No yanked dependencies in the published lockfile.** The 0.5.0 crates
   shipped a `Cargo.lock` pinning four versions already yanked on crates.io, so
