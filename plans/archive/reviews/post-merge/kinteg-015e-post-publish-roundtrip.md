@@ -1,3 +1,5 @@
+<!-- Archived: 2026-12-14 | Reason: Post-publish verification receipt for KINTEG-015e (v0.5.0); completed delivery is indexed in completed.aps.md. -->
+
 # Post-publish: KINTEG-015e crates.io keyed round-trip
 
 - **Observed:** 2026-12-14 (UTC)
@@ -12,9 +14,10 @@ checks belong to PORT-010/014/015 and C0/C2/C12 and are not recorded here.
 
 ## Environment
 
-- Host: herdr (Linux 6.17 x86_64), not the release build host. The kindling
-  home and project database were on a local ext4 disk. The release binaries
-  and crates were built by `release.yml` and `scripts/publish.sh`.
+- Host: herdr (Linux 6.17 x86_64). The kindling home and project database were
+  on a local ext4 disk. The release binaries were built by `release.yml` and
+  the crates published with `scripts/publish.sh` elsewhere: herdr holds no
+  crates.io credentials and no packaged release output.
 - Clean `CARGO_HOME` created for this check, so every crate was downloaded from
   crates.io. No workspace paths, `[patch]`, local registry or shared compiler
   cache (`RUSTC_WRAPPER` empty). Toolchain 1.100.1, the repository pin.
@@ -24,19 +27,29 @@ checks belong to PORT-010/014/015 and C0/C2/C12 and are not recorded here.
 
 ## Crate receipts
 
-Each published checksum was read from the crates.io API and compared with the
-checksum cargo recorded or downloaded.
+Channel: crates.io. Each published checksum was read from the crates.io API and
+compared with the checksum cargo recorded in `Cargo.lock` or, for the two crates
+the round-trip does not depend on, with the sha256 of the downloaded `.crate`
+file. Every crate's `.cargo_vcs_info.json` names the release commit
+`b5e6df7999e1cf7c013973ffff02c539531740ff`. All eight are 0.5.0, not
+pre-releases and not yanked; the GitHub Release is neither a draft nor a
+pre-release.
 
-| Crate                                                                   | Version | crates.io sha256                                                   | Local check                                | Result |
-| ----------------------------------------------------------------------- | ------- | ------------------------------------------------------------------ | ------------------------------------------ | ------ |
-| [eddacraft-kindling](https://crates.io/crates/eddacraft-kindling/0.5.0) | 0.5.0   | `25c3af9027a1703bccb28bc39b1f7754437a6fb4794663694a99426022491b85` | downloaded `.crate` sha256 (cargo install) | match  |
-| [kindling-client](https://crates.io/crates/kindling-client/0.5.0)       | 0.5.0   | `d61227314ec597faedf61a5645f962022a2de562590be03528677f52e71b852d` | `Cargo.lock` checksum                      | match  |
-| [kindling-runtime](https://crates.io/crates/kindling-runtime/0.5.0)     | 0.5.0   | `dc9f1649dc4a6896903f0d79e8fa3be85625175f4cdd6d0bdebff67fd8c35506` | downloaded `.crate` sha256 (cargo fetch)   | match  |
-| [kindling-service](https://crates.io/crates/kindling-service/0.5.0)     | 0.5.0   | `0fd341169cc259b1df89dfe3d00f8850fbb163cfb1312309135d85c801ecd69e` | `Cargo.lock` checksum                      | match  |
-| [kindling-server](https://crates.io/crates/kindling-server/0.5.0)       | 0.5.0   | `d8765a15fa1e9324a7955bf53f566c1c3abd7b501760ff820924fd21ffa8c920` | `Cargo.lock` checksum                      | match  |
-| [kindling-store](https://crates.io/crates/kindling-store/0.5.0)         | 0.5.0   | `7109087250ecba5022a03fd250abb64e93219866d09b96c4a7b48a7a49fbd317` | `Cargo.lock` checksum                      | match  |
-| [kindling-provider](https://crates.io/crates/kindling-provider/0.5.0)   | 0.5.0   | `37cb339c2fea1b444c7a8e5bec02a391c8725b63411b5459c00c34899aea7b78` | `Cargo.lock` checksum                      | match  |
-| [kindling-types](https://crates.io/crates/kindling-types/0.5.0)         | 0.5.0   | `d0567a3c3c366003a9a2448d3c6ab91bc46345b4988200ad20ae640eea4db305` | `Cargo.lock` checksum                      | match  |
+| Crate                                                                   | Version | crates.io sha256                                                   | Local check                   | Packaged from (`.cargo_vcs_info.json`) | Observed (UTC)       | Result |
+| ----------------------------------------------------------------------- | ------- | ------------------------------------------------------------------ | ----------------------------- | -------------------------------------- | -------------------- | ------ |
+| [eddacraft-kindling](https://crates.io/crates/eddacraft-kindling/0.5.0) | 0.5.0   | `25c3af9027a1703bccb28bc39b1f7754437a6fb4794663694a99426022491b85` | sha256 of downloaded `.crate` | `b5e6df7`                              | 2026-12-14T01:30:18Z | match  |
+| [kindling-client](https://crates.io/crates/kindling-client/0.5.0)       | 0.5.0   | `d61227314ec597faedf61a5645f962022a2de562590be03528677f52e71b852d` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:19Z | match  |
+| [kindling-runtime](https://crates.io/crates/kindling-runtime/0.5.0)     | 0.5.0   | `dc9f1649dc4a6896903f0d79e8fa3be85625175f4cdd6d0bdebff67fd8c35506` | sha256 of downloaded `.crate` | `b5e6df7`                              | 2026-12-14T01:30:20Z | match  |
+| [kindling-service](https://crates.io/crates/kindling-service/0.5.0)     | 0.5.0   | `0fd341169cc259b1df89dfe3d00f8850fbb163cfb1312309135d85c801ecd69e` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:21Z | match  |
+| [kindling-server](https://crates.io/crates/kindling-server/0.5.0)       | 0.5.0   | `d8765a15fa1e9324a7955bf53f566c1c3abd7b501760ff820924fd21ffa8c920` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:22Z | match  |
+| [kindling-store](https://crates.io/crates/kindling-store/0.5.0)         | 0.5.0   | `7109087250ecba5022a03fd250abb64e93219866d09b96c4a7b48a7a49fbd317` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:22Z | match  |
+| [kindling-provider](https://crates.io/crates/kindling-provider/0.5.0)   | 0.5.0   | `37cb339c2fea1b444c7a8e5bec02a391c8725b63411b5459c00c34899aea7b78` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:23Z | match  |
+| [kindling-types](https://crates.io/crates/kindling-types/0.5.0)         | 0.5.0   | `d0567a3c3c366003a9a2448d3c6ab91bc46345b4988200ad20ae640eea4db305` | `Cargo.lock` checksum         | `b5e6df7`                              | 2026-12-14T01:30:24Z | match  |
+
+`cargo install --locked` warned that the packaged 0.5.0 `Cargo.lock` pins
+versions yanked since publication (`serde`, `serde_core` and `serde_derive`
+1.0.229, `pin-project-lite` 0.2.17). The install still succeeds; the next
+release should refresh the lockfile.
 
 ## Round-trip
 

@@ -20,8 +20,9 @@ KINTEG-007, KINTEG-015a..e and KINTEG-016 are Complete in v0.5.0; their detail i
 KINTEG-015e closed on 2026-12-14 with the post-publish crates.io round-trip
 [receipt](../reviews/post-merge/kinteg-015e-post-publish-roundtrip.md), and the
 module has no active items.
-KINTEG-003 ships deterministic keyset pagination, but its old completeness-under-concurrent-inserts
-claim remains disputed in [GH-186](https://github.com/eddacraft/kindling/issues/186).
+KINTEG-003 ships deterministic keyset pagination. Its old completeness-under-concurrent-inserts
+claim was corrected by [GH-186](https://github.com/eddacraft/kindling/issues/186)
+(closed by #304, in v0.5.0), which documents the cursor's snapshot semantics.
 The runtime is published: crates.io carries kindling-runtime from 0.3.0 through 0.5.0.
 Historical unpublished-runtime and next-publish notes below have been superseded.
 
@@ -41,9 +42,9 @@ Historical unpublished-runtime and next-publish notes below have been superseded
   contract. There is no `kindling-spool` crate.
 - Keep governance policy in anvil. No remote, multi-tenant, subscription or
   server-side aggregation contract is added here.
-- KINTEG-003's claim of completeness under arbitrary concurrent inserts needs
-  correction via [GH-186](https://github.com/eddacraft/kindling/issues/186).
-  Archiving its delivered API does not close that defect.
+- KINTEG-003's claim of completeness under arbitrary concurrent inserts was
+  corrected by [GH-186](https://github.com/eddacraft/kindling/issues/186): #304
+  (in v0.5.0) documents the list cursor's snapshot semantics instead.
 - Adapter fixtures for Claude Code, OpenCode and PocketFlow ship in v0.5.0
   (`fixtures/hook-payloads/`, with matching package exports).
 - PORT's separate platform and lifecycle closeout does not block work on these

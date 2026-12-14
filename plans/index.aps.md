@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-12  |
+| Updated | 2026-12-14  |
 
 ## Current state
 
