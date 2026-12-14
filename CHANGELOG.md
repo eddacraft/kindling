@@ -16,7 +16,7 @@ ended with v0.4.0.
 
 ### Fixed
 
-- **A database path that goes through a directory symlink now opens (#468).** `KINDLING_HOME` or `KINDLING_DB_PATH` that passes through a linked directory (a linked home or dotfile directory, macOS `/var` → `/private/var`) no longer fails with "unable to open database file". A symlink as the database file itself is still refused.
+- **A database path that goes through a directory symlink now opens (#468).** `KINDLING_HOME` or `KINDLING_DB_PATH` that passes through a linked directory (a linked home or dotfile directory, macOS `/var` → `/private/var`) no longer fails with "unable to open database file". A symlink as the database file itself is still refused. A capture that first opens a project is no longer queued behind the daemon closing abandoned capsules from that open.
 
 ## [0.5.0] - 2026-12-12
 
