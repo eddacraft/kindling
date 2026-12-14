@@ -450,6 +450,13 @@ Prerequisites:
   `CARGO_REGISTRY_TOKEN`.
 - A clean, committed tree on the release commit/tag.
 - `scripts/sync-vendored-schema.sh` already run (CI enforces no drift).
+- No yanked crates.io versions in `Cargo.lock`. Both modes of
+  `scripts/publish.sh` run `node scripts/check-yanked.mjs` first, which reads
+  every crates.io package in the lockfile from the sparse index and stops the
+  run if any pinned version is yanked or can't be confirmed (GH-584). It needs
+  Node.js and network access to `index.crates.io`; there is no override. Fix a
+  failure with `cargo update -p <crate>` and commit the lockfile before cutting
+  the candidate. The 0.5.0 lockfile shipped four yanked versions this way.
 - **Candidate-specific owner authorization:** the owner has authorized the
   exact full candidate SHA/version in the protected owner ledger. The manual
   dry-run may be used to gather `publish_preflight` evidence before

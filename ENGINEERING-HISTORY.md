@@ -13,6 +13,24 @@ at each release; older distribution approaches may now be superseded.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Yanked-crate publish gate (GH-584).** `cargo build` does not warn about a
+  yanked version already in `Cargo.lock`, so v0.5.0 published a lockfile
+  pinning `serde`, `serde_core` and `serde_derive` 1.0.229 and
+  `pin-project-lite` 0.2.17, all yanked before publication (the KINTEG-015e
+  post-publish install surfaced the warnings). New
+  `scripts/check-yanked.mjs` (dependency-free Node) reads every crates.io
+  package in the lockfile from the sparse index (`index.crates.io`) and exits 1
+  on a yanked version or 2 when it can't confirm one, failing closed.
+  `scripts/publish.sh` runs it before both the workspace dry-run and the real
+  publish, with no override. It stays out of the `release.mjs` preflight,
+  which is offline and read-only by contract, and out of per-PR CI, where an
+  upstream yank would turn unrelated PRs red. Tests: `test_check_yanked.mjs`
+  against a local fixture index (no network), and `release_scripts` stubs
+  `node` to prove the check runs first and stops both modes on failure. The
+  lockfile moves `pin-project-lite` to 0.2.19.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

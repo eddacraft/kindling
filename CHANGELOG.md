@@ -14,6 +14,15 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- **No yanked dependencies in the published lockfile.** The 0.5.0 crates
+  shipped a `Cargo.lock` pinning four versions already yanked on crates.io, so
+  `cargo install --locked` printed warnings. `pin-project-lite` moves from
+  0.2.17 to 0.2.19 (the serde family was already updated), and
+  `scripts/publish.sh` now refuses to publish or dry-run while the lockfile
+  pins a yanked version ([#584](https://github.com/eddacraft/kindling/issues/584)).
+
 ## [0.5.0] - 2026-12-12
 
 ### Upgrade notes
