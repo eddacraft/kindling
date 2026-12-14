@@ -1061,6 +1061,42 @@ fn open_accepts_adjacent_dots_in_path_components() {
     assert!(path.exists());
 }
 
+/// #468: SQLite's unix `SQLITE_OPEN_NOFOLLOW` rejects a symlink in any path
+/// component. The store canonicalises the parent so a linked directory still
+/// opens, while a symlink as the database file itself stays refused.
+#[cfg(unix)]
+#[test]
+fn open_accepts_a_symlinked_parent_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let path = link.join("kindling.db");
+    let store = SqliteKindlingStore::open(&path).unwrap();
+    store
+        .insert_observation(&observation("obs-1", "through a symlink", 1000, "sess-1"))
+        .unwrap();
+    assert!(real.join("kindling.db").exists());
+    drop(store);
+    let store = SqliteKindlingStore::open(&real.join("kindling.db")).unwrap();
+    assert!(store.get_observation_by_id("obs-1").unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn open_refuses_a_symlink_as_the_database_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("kindling.db");
+    SqliteKindlingStore::open(&real).unwrap();
+    let link = dir.path().join("link.db");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(
+        matches!(SqliteKindlingStore::open(&link), Err(StoreError::Sqlite(_))),
+        "a symlink as the database file must still be refused"
+    );
+}
+
 #[test]
 fn per_project_paths_isolate_databases() {
     let dir = tempfile::tempdir().unwrap();
