@@ -17,6 +17,7 @@ ended with v0.4.0.
 ### Fixed
 
 - **A database path that goes through a directory symlink now opens (#468).** `KINDLING_HOME` or `KINDLING_DB_PATH` that passes through a linked directory (a linked home or dotfile directory, macOS `/var` → `/private/var`) no longer fails with "unable to open database file". A symlink as the database file itself is still refused. A capture that first opens a project is no longer queued behind the daemon closing abandoned capsules from that open.
+- **Abandoned-capsule recovery no longer ties up the daemon's database threads while it waits (#518).** A recovery pass queued behind a capture used to hold one of the daemon's blocking threads until the capture finished, so a busy daemon could stall reads and writes behind it. It now waits without holding a thread.
 - **No yanked dependencies in the published lockfile.** The 0.5.0 crates
   shipped a `Cargo.lock` pinning four versions already yanked on crates.io, so
   `cargo install --locked` printed warnings. `pin-project-lite` moves from
