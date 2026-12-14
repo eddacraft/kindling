@@ -15,6 +15,7 @@ at each release; older distribution approaches may now be superseded.
 
 ### Fixed
 
+- **Store open canonicalises the parent directory before `SQLITE_OPEN_NOFOLLOW` (#468).** SQLite's unix VFS with that flag rejects a symlink in any path component, not only the last, so a linked `KINDLING_HOME` or macOS `$TMPDIR` under `/var` failed with "unable to open database file". `open_database` still creates the parent, then `std::fs::canonicalize`s it and opens the canonical parent plus the original filename. `NOFOLLOW` is kept so a symlink as the database file is still refused (the 1da9204 path-injection hardening). Path-injection tests (`..`, URI names, NUL) are unchanged. The `failpoints` workflow no longer sets `TMPDIR` to `${{ runner.temp }}`; that was a workaround for this bug.
 - **Yanked-crate publish gate (GH-584).** `cargo build` does not warn about a
   yanked version already in `Cargo.lock`, so v0.5.0 published a lockfile
   pinning `serde`, `serde_core` and `serde_derive` 1.0.229 and
