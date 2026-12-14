@@ -190,7 +190,10 @@ stop and waits for in-flight requests and keyed work to finish, up to
 `RuntimeConfig::with_shutdown_timeout` (default 10 seconds,
 `DEFAULT_SHUTDOWN_TIMEOUT`). If the wait runs out, the daemon is aborted and
 `shutdown` returns `RuntimeError::ShutdownTimedOut`: keyed work it had accepted
-may still be running.
+may still be running. The timeout bounds the whole call: `shutdown` does not
+wait for the aborted daemon task to unwind. A task busy in synchronous work
+stops at its next `.await`, and the daemon releases its socket and lock once
+the work it had accepted finishes.
 
 ## Feature flags
 

@@ -61,7 +61,9 @@ struct SlotState {
 /// Shared between the [`Spawner`] closure (which fills it the first time the
 /// embedded daemon is actually started) and the [`Runtime`](crate::Runtime)
 /// (which stops it on shutdown). Never drops a live [`JoinHandle`]: that
-/// would detach the task and leave a daemon with no owner.
+/// would detach the task and leave a daemon with no owner. The one handle it
+/// may outlive is a task it has already aborted, which is cancelled at its
+/// next `.await` whether or not anyone still holds the handle.
 #[cfg(feature = "embedded-daemon")]
 #[derive(Clone, Debug)]
 pub(crate) struct ServerHandleSlot(Arc<Mutex<SlotState>>);
@@ -118,8 +120,11 @@ impl ServerHandleSlot {
     }
 
     /// Close the slot, ask the stored daemon to stop, and wait up to
-    /// `timeout` for it to drain. On expiry the task is aborted and joined,
-    /// and [`Aborted`] is returned: keyed work may still be running.
+    /// `timeout` for it to drain. `timeout` bounds the whole call (GH-507):
+    /// on expiry the task is aborted and [`Aborted`] is returned at once,
+    /// without waiting for the task to unwind. A task in synchronous work
+    /// stops at its next `.await`, and keyed work may still be running; the
+    /// aborted task stays in the slot until it finishes.
     ///
     /// Cancellation-safe (GH-519): the task stays in the slot while this
     /// waits and leaves it only once it has finished. A caller that drops
@@ -146,13 +151,23 @@ impl ServerHandleSlot {
         {
             return Ok(());
         }
-        if let Ok(guard) = self.0.lock() {
-            if let Some(daemon) = guard.daemon.as_ref() {
-                daemon.task.abort();
+        self.abort_in_place();
+        Err(Aborted)
+    }
+
+    /// Abort the stored task without waiting for it to finish, and clear it
+    /// from the slot only if it already has. A task in synchronous work is
+    /// cancelled at its next `.await`; until then it stays in the slot.
+    fn abort_in_place(&self) {
+        let Ok(mut guard) = self.0.lock() else {
+            return;
+        };
+        if let Some(daemon) = guard.daemon.as_ref() {
+            daemon.task.abort();
+            if daemon.task.is_finished() {
+                guard.daemon = None;
             }
         }
-        self.join_in_place().await;
-        Err(Aborted)
     }
 
     /// Wait for the stored task to finish, polling its [`JoinHandle`] where
@@ -509,14 +524,79 @@ mod tests {
         );
         assert!(refused.is_err(), "a closed slot starts nothing");
 
-        // A later shutdown still owns the task: past its bound it aborts
-        // and joins it.
+        // A later shutdown still owns the task: past its bound it aborts it
+        // and returns. The slot keeps the aborted task until it finishes.
         assert!(slot.shutdown(Duration::from_millis(50)).await.is_err());
+        slot.join_in_place().await;
         assert!(
             dropped.load(Ordering::SeqCst),
-            "the later shutdown must abort and join the daemon it still owns"
+            "the later shutdown must abort the daemon it still owns"
         );
         assert!(slot.take().is_none(), "a stopped daemon leaves the slot");
+    }
+
+    /// GH-507: the shutdown bound covers the whole call. A daemon task stuck
+    /// in synchronous work cannot be cancelled until it next yields, so
+    /// waiting for the aborted task to finish could outlast the bound. Past
+    /// the bound, shutdown aborts the task and returns at once; the slot
+    /// keeps the aborted task until it finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_past_its_bound_returns_while_the_task_is_in_sync_work() {
+        let slot = ServerHandleSlot::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let task: ServerJoinHandle = tokio::spawn({
+            let dropped = Arc::clone(&dropped);
+            async move {
+                struct OnDrop(Arc<AtomicBool>);
+                impl Drop for OnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _on_drop = OnDrop(dropped);
+                let _ = blocked_tx.send(());
+                // Synchronous work: abort cannot interrupt it.
+                let _ = release_rx.recv();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        });
+        blocked_rx
+            .await
+            .expect("the task reached its synchronous work");
+        assert!(slot.record(task).is_none());
+
+        // The outer bound only catches a shutdown that never returns: the
+        // task stays blocked until the test releases it below.
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            slot.shutdown(Duration::from_millis(50)),
+        )
+        .await;
+        let still_blocked = !dropped.load(Ordering::SeqCst);
+        let owned = slot.closed_and_owns_live_daemon();
+        release_tx.send(()).unwrap();
+
+        let shutdown = result.expect("shutdown returned while the task was still blocked");
+        assert!(
+            shutdown.is_err(),
+            "a daemon aborted past the bound is not Ok"
+        );
+        assert!(still_blocked, "the task was still in its synchronous work");
+        assert_eq!(
+            owned,
+            (true, true),
+            "the slot stays closed and still owns the aborted task"
+        );
+
+        // Once the task yields, the abort takes effect and the slot reaps it.
+        tokio::time::timeout(Duration::from_secs(30), slot.join_in_place())
+            .await
+            .expect("the aborted task finishes once it yields");
+        assert!(dropped.load(Ordering::SeqCst), "the abort took effect");
+        assert!(slot.take().is_none(), "a finished task leaves the slot");
     }
 
     /// The spawner fired, but its daemon lost the PID lock to another owner:
