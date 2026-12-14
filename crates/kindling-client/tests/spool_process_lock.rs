@@ -17,6 +17,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use kindling_client::spool::{AppendOutcome, SpoolConfig, SpoolEntry, SpooledClient};
@@ -138,6 +139,12 @@ fn tally(ids: &[String]) -> HashMap<String, usize> {
 
 // --- child processes --------------------------------------------------------
 
+/// How long a child may take to finish what the parent waits for: print
+/// `READY`, or print its `RESULT` and exit. Every role here needs a few
+/// seconds at most, so this only turns a wedged child into a test failure
+/// instead of a hung test run (#517).
+const CHILD_DEADLINE: Duration = Duration::from_secs(60);
+
 fn child_command(role: &str, spool: &Path) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["child_role", "--exact", "--nocapture", "--test-threads=1"])
@@ -149,16 +156,126 @@ fn child_command(role: &str, spool: &Path) -> Command {
     cmd
 }
 
-/// Wait for a child and return its `RESULT` json.
-fn child_result(child: Child) -> Value {
-    let out = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "child failed: {stdout}");
-    let line = stdout
-        .lines()
-        .find_map(|l| l.split_once("RESULT ").map(|(_, json)| json))
-        .unwrap_or_else(|| panic!("child printed no RESULT: {stdout}"));
-    serde_json::from_str(line).unwrap()
+/// A child process that is killed and reaped when dropped, so a test that
+/// fails or times out never leaves one running (#517).
+///
+/// A thread reads the child's stdout and hands each line over a channel, so
+/// the parent can wait for output with a deadline. The thread keeps reading
+/// until the child closes stdout, which also keeps the pipe open and drained.
+struct ChildProc {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl ChildProc {
+    fn spawn(cmd: &mut Command) -> Self {
+        use std::io::{BufRead, BufReader};
+
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().expect("child stdout is piped");
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self { child, lines }
+    }
+
+    #[cfg(unix)]
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Wait for `READY`.
+    #[cfg(unix)]
+    fn wait_ready(&mut self) {
+        self.wait_ready_within(CHILD_DEADLINE);
+    }
+
+    /// Wait up to `within` for the child to print `READY`. Panics (and the
+    /// drop kills the child) if it exits or times out first.
+    #[cfg(unix)]
+    fn wait_ready_within(&mut self, within: Duration) {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                // libtest prints "test child_role ... " on the same line first.
+                Ok(line) if line.trim_end().ends_with("READY") => return,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => panic!("child exited before READY"),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("child printed no READY within {within:?}")
+                }
+            }
+        }
+    }
+
+    /// Wait for the child to exit and return its `RESULT` json.
+    fn result(self) -> Value {
+        self.result_within(CHILD_DEADLINE)
+    }
+
+    /// Wait up to `within` for the child to close stdout and exit, then
+    /// return its `RESULT` json. Panics (and the drop kills the child) if it
+    /// times out first.
+    fn result_within(mut self, within: Duration) -> Value {
+        let deadline = Instant::now() + within;
+        let mut stdout = String::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => stdout.push_str(&line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("child did not finish within {within:?}: {stdout}")
+                }
+            }
+        }
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child did not exit within {within:?}: {stdout}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "child failed ({status}): {stdout}");
+        let line = stdout
+            .lines()
+            .find_map(|l| l.split_once("RESULT ").map(|(_, json)| json))
+            .unwrap_or_else(|| panic!("child printed no RESULT: {stdout}"));
+        serde_json::from_str(line).unwrap()
+    }
+
+    /// Kill the child (SIGKILL on unix) and reap it.
+    #[cfg(unix)]
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for ChildProc {
+    fn drop(&mut self) {
+        // Errors mean the child already exited and was reaped.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn run_child(role: &str, spool: &Path, envs: &[(&str, String)]) -> Value {
@@ -166,26 +283,7 @@ fn run_child(role: &str, spool: &Path, envs: &[(&str, String)]) -> Value {
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    child_result(cmd.spawn().unwrap())
-}
-
-/// Read the child's stdout until it prints `READY`. Keep the returned reader
-/// alive while the child runs, so its stdout stays open.
-#[cfg(unix)]
-fn wait_ready(child: &mut Child) -> std::io::BufReader<std::process::ChildStdout> {
-    use std::io::{BufRead, BufReader};
-
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        assert!(reader.read_line(&mut line).unwrap() > 0, "child exited");
-        // libtest prints "test child_role ... " on the same line first.
-        if line.trim_end().ends_with("READY") {
-            return reader;
-        }
-    }
+    ChildProc::spawn(&mut cmd).result()
 }
 
 /// The entry point of every child process. A no-op unless `SPOOL_LOCK_ROLE`
@@ -312,17 +410,17 @@ fn concurrent_appends_without_a_daemon_keep_every_line() {
     const PROCS: usize = 4;
     const EACH: usize = 25;
 
-    let children: Vec<Child> = (0..PROCS)
+    let children: Vec<ChildProc> = (0..PROCS)
         .map(|p| {
-            child_command("append", &spool)
-                .env(COUNT_ENV, EACH.to_string())
-                .env(TAG_ENV, format!("p{p}"))
-                .spawn()
-                .unwrap()
+            ChildProc::spawn(
+                child_command("append", &spool)
+                    .env(COUNT_ENV, EACH.to_string())
+                    .env(TAG_ENV, format!("p{p}")),
+            )
         })
         .collect();
     for child in children {
-        let result = child_result(child);
+        let result = child.result();
         assert_eq!(result["spooled"], json!(EACH), "{result}");
     }
 
@@ -333,6 +431,49 @@ fn concurrent_appends_without_a_daemon_keep_every_line() {
     assert_eq!(ids.len(), PROCS * EACH, "every line parses");
     let tallies = tally(&ids);
     assert_eq!(tallies.len(), PROCS * EACH, "no id repeated");
+}
+
+/// A wedged child fails the parent by the deadline instead of hanging it, and
+/// is killed rather than left running (#517). `sleeper` prints nothing and
+/// exits only after 20 s, so it neither prints `READY` nor exits in time.
+#[cfg(unix)]
+#[test]
+fn wedged_child_fails_by_its_deadline_and_is_killed() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool.ndjson");
+    let within = Duration::from_millis(200);
+    let alive = |pid: u32| {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    let mut child = ChildProc::spawn(&mut child_command("sleeper", &spool));
+    let pid = child.id();
+    let started = Instant::now();
+    let waited = catch_unwind(AssertUnwindSafe(move || child.wait_ready_within(within)));
+    assert!(waited.is_err(), "wait_ready returned without READY");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "READY wait hung"
+    );
+    assert!(!alive(pid), "child {pid} still running after READY timeout");
+
+    let child = ChildProc::spawn(&mut child_command("sleeper", &spool));
+    let pid = child.id();
+    let started = Instant::now();
+    let waited = catch_unwind(AssertUnwindSafe(move || child.result_within(within)));
+    assert!(waited.is_err(), "result returned before the child exited");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "exit wait hung"
+    );
+    assert!(!alive(pid), "child {pid} still running after exit timeout");
 }
 
 /// A `.lock` held by another process bounds the append at about 500 ms, and
@@ -371,10 +512,9 @@ fn killed_lock_holder_releases_its_locks() {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool.ndjson");
 
-    let mut holder = child_command("hold_locks", &spool).spawn().unwrap();
-    let _stdout = wait_ready(&mut holder);
-    holder.kill().unwrap(); // SIGKILL on unix
-    holder.wait().unwrap();
+    let mut holder = ChildProc::spawn(&mut child_command("hold_locks", &spool));
+    holder.wait_ready();
+    holder.kill(); // SIGKILL on unix
 
     let result = run_child("append", &spool, &[]);
     assert_eq!(result["spooled"], json!(1), "{result}");
@@ -682,29 +822,26 @@ fn append_storm_during_a_slow_drain_stores_each_id_once() {
         ..Default::default()
     });
 
-    let drainer = child_command("flush", &spool)
-        .env(SOCKET_ENV, &daemon.socket)
-        .spawn()
-        .unwrap();
+    let drainer = ChildProc::spawn(child_command("flush", &spool).env(SOCKET_ENV, &daemon.socket));
     daemon.wait_posted(); // the drain is under way
 
     const PROCS: usize = 4;
     const EACH: usize = 5;
-    let appenders: Vec<Child> = (0..PROCS)
+    let appenders: Vec<ChildProc> = (0..PROCS)
         .map(|p| {
-            child_command("append", &spool)
-                .env(SOCKET_ENV, &daemon.socket)
-                .env(COUNT_ENV, EACH.to_string())
-                .env(TAG_ENV, format!("storm{p}"))
-                .spawn()
-                .unwrap()
+            ChildProc::spawn(
+                child_command("append", &spool)
+                    .env(SOCKET_ENV, &daemon.socket)
+                    .env(COUNT_ENV, EACH.to_string())
+                    .env(TAG_ENV, format!("storm{p}")),
+            )
         })
         .collect();
     for child in appenders {
-        let result = child_result(child);
+        let result = child.result();
         assert_eq!(result["errors"], json!(0), "{result}");
     }
-    let drained = child_result(drainer);
+    let drained = drainer.result();
     assert_eq!(drained["replayed"], json!(10), "{drained}");
 
     let received = tally(&daemon.received());
@@ -733,17 +870,14 @@ fn two_concurrent_drainers_replay_each_entry_once() {
         ..Default::default()
     });
 
-    let first = child_command("flush", &spool)
-        .env(SOCKET_ENV, &daemon.socket)
-        .spawn()
-        .unwrap();
+    let first = ChildProc::spawn(child_command("flush", &spool).env(SOCKET_ENV, &daemon.socket));
     daemon.wait_posted(); // first drainer holds its first replay at the gate
 
     let second = run_child("flush", &spool, &[socket_env(&daemon)]);
     assert_eq!(second["replayed"], json!(0), "{second}");
 
     daemon.release();
-    let first = child_result(first);
+    let first = first.result();
     assert_eq!(first["replayed"], json!(5), "{first}");
     assert_eq!(daemon.received(), old, "each entry replayed once, in order");
     assert!(file_ids(&spool).is_empty());
@@ -785,13 +919,9 @@ fn killed_drainer_releases_the_drain_lock() {
         ..Default::default()
     });
 
-    let mut drainer = child_command("flush", &spool)
-        .env(SOCKET_ENV, &daemon.socket)
-        .spawn()
-        .unwrap();
+    let drainer = ChildProc::spawn(child_command("flush", &spool).env(SOCKET_ENV, &daemon.socket));
     daemon.wait_posted();
-    drainer.kill().unwrap();
-    drainer.wait().unwrap();
+    drainer.kill();
     daemon.release();
 
     let result = run_child("flush", &spool, &[socket_env(&daemon)]);
