@@ -188,6 +188,108 @@ fn bsd_mount_output_gives_the_filesystem_type() {
     assert_eq!(fs("/dev/null").as_deref(), Some("devfs"));
 }
 
+// BSD `mount` output has no parent links but lists mounts in mount order
+// (getfsstat walks the kernel's mount list, which appends each new mount),
+// so a later line on the same point or an ancestor hides an earlier mount.
+
+#[test]
+fn bsd_mount_skips_a_mount_covered_by_a_later_mount_on_its_parent_dir() {
+    // hfs on /Volumes/a/b, then msdos mounted over /Volumes/a: the hfs is
+    // hidden although "/Volumes/a/b" is the deeper match.
+    let output = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk4s1 on /Volumes/a/b (hfs, local, journaled)
+/dev/disk5s1 on /Volumes/a (msdos, local, nodev, nosuid)
+";
+    let fs = |p: &str| fs_from_bsd_mount(output, Path::new(p));
+    assert_eq!(fs("/Volumes/a/b/bench").as_deref(), Some("msdos"));
+    assert_eq!(fs("/Volumes/a/b").as_deref(), Some("msdos"));
+    assert_eq!(fs("/Volumes/a/x").as_deref(), Some("msdos"));
+    assert_eq!(fs("/Volumes/ab").as_deref(), Some("apfs"));
+    assert_eq!(fs("/elsewhere").as_deref(), Some("apfs"));
+}
+
+#[test]
+fn bsd_mount_takes_the_last_of_a_stack_on_one_mount_point() {
+    let output = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk4s1 on /data (hfs, local, journaled)
+/dev/disk5s1 on /data (msdos, local, nodev, nosuid)
+";
+    assert_eq!(
+        fs_from_bsd_mount(output, Path::new("/data/bench")).as_deref(),
+        Some("msdos")
+    );
+}
+
+#[test]
+fn bsd_mount_keeps_a_mount_made_on_top_of_the_covering_mount() {
+    // hfs on /a/b is covered by msdos on /a; the exfat mounted on /a/b after
+    // that sits on the msdos, so it is visible.
+    let output = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk4s1 on /a/b (hfs, local, journaled)
+/dev/disk5s1 on /a (msdos, local, nodev, nosuid)
+/dev/disk6s1 on /a/b (exfat, local, nodev, nosuid)
+";
+    let fs = |p: &str| fs_from_bsd_mount(output, Path::new(p));
+    assert_eq!(fs("/a/b/bench").as_deref(), Some("exfat"));
+    assert_eq!(fs("/a/c").as_deref(), Some("msdos"));
+}
+
+#[test]
+fn bsd_mount_keeps_nested_mounts_that_nothing_covers() {
+    // A deeper mount made later, and a deeper mount followed only by
+    // unrelated mounts, are both visible.
+    let output = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk4s1 on /a/b (hfs, local, journaled)
+/dev/disk5s1 on /Volumes/x (msdos, local, nodev, nosuid)
+/dev/disk6s1 on /Volumes/x/y (exfat, local, nodev, nosuid)
+/dev/disk7s1 on /c (apfs, local, journaled)
+";
+    let fs = |p: &str| fs_from_bsd_mount(output, Path::new(p));
+    assert_eq!(fs("/a/b/bench").as_deref(), Some("hfs"));
+    assert_eq!(fs("/Volumes/x/y/bench").as_deref(), Some("exfat"));
+    assert_eq!(fs("/Volumes/x/z").as_deref(), Some("msdos"));
+    assert_eq!(fs("/c/bench").as_deref(), Some("apfs"));
+}
+
+#[test]
+fn bsd_mount_with_a_stack_on_the_root_takes_the_later_root() {
+    // A mount over `/` covers every earlier mount: XNU moves the root (and
+    // process roots on the covered vnode) to the new mount. Mounts made
+    // after it stay visible.
+    let output = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk4s1 on /Volumes/x (hfs, local, journaled)
+/dev/disk5s1 on / (msdos, local, nodev, nosuid)
+/dev/disk6s1 on /Volumes/y (exfat, local, nodev, nosuid)
+";
+    let fs = |p: &str| fs_from_bsd_mount(output, Path::new(p));
+    assert_eq!(fs("/Volumes/x/bench").as_deref(), Some("msdos"));
+    assert_eq!(fs("/usr").as_deref(), Some("msdos"));
+    assert_eq!(fs("/Volumes/y/bench").as_deref(), Some("exfat"));
+}
+
+#[test]
+fn bsd_mount_with_a_line_that_does_not_parse_is_unknown() {
+    // The msdos covering /a has lost its "(type, ...)" part. Skipping it
+    // would expose the hfs below, so the whole output is refused instead.
+    let output = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk4s1 on /a/b (hfs, local, journaled)
+/dev/disk5s1 on /a
+";
+    assert_eq!(fs_from_bsd_mount(output, Path::new("/a/b/x")), None);
+    // Blank lines are not malformed.
+    let blank = "\n/dev/disk3s1s1 on / (apfs, local)\n\n";
+    assert_eq!(
+        fs_from_bsd_mount(blank, Path::new("/x")).as_deref(),
+        Some("apfs")
+    );
+}
+
 #[test]
 fn only_disk_filesystems_measure_durability() {
     for fs in ["ext4", "xfs", "btrfs", "zfs", "apfs", "hfs"] {
