@@ -66,6 +66,9 @@ struct Project {
     /// thread because no tokio runtime was available.
     #[cfg_attr(not(test), allow(dead_code))]
     first_pass: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Set when the first recovery pass has been scheduled, so HTTP open and
+    /// `service_for` do not start it twice.
+    first_pass_started: AtomicBool,
 }
 
 impl Project {
@@ -297,7 +300,9 @@ impl AppState {
     /// hold this lock across an `.await`. The HTTP handlers use [`Self::read`]
     /// and [`Self::write`] instead, which also move the work off async threads.
     pub fn service_for(&self, project_root: &str) -> Result<Arc<Mutex<KindlingService>>, ApiError> {
-        Ok(Arc::clone(&self.open_project(project_root, None)?.writer))
+        let project = self.open_project(project_root, None)?;
+        self.kick_first_pass(&project);
+        Ok(Arc::clone(&project.writer))
     }
 
     fn opened_project(&self, key: &str) -> Option<Arc<Project>> {
@@ -392,6 +397,7 @@ impl AppState {
             preparer,
             readers: ReaderPool::new(db_path, MAX_READERS_PER_PROJECT),
             first_pass: Mutex::new(None),
+            first_pass_started: AtomicBool::new(false),
         });
         self.services
             .lock()
@@ -399,18 +405,28 @@ impl AppState {
             .insert(key, Arc::clone(&project));
         drop(opening);
 
-        // First open: close capsules abandoned while no daemon had this project
-        // open, in the background, after the registry lock is released. The
-        // request that opened the project does not wait for it.
-        self.spawn_first_pass(&project);
+        // Recovery is started by [`Self::kick_first_pass`] after the opening
+        // HTTP request holds writer admission (or immediately from
+        // [`Self::service_for`]), so a capture that opens the project is not
+        // queued behind capsule closes.
         Ok(project)
     }
 
+    /// Start the first recovery pass once. HTTP writes kick this after they
+    /// hold writer admission so the opening request is not queued behind a
+    /// capsule close; reads and `service_for` kick it as soon as the project
+    /// is open. Like the hourly pass it holds no request guard: it is not
+    /// client activity, so it neither delays nor prevents idle shutdown.
+    fn kick_first_pass(&self, project: &Arc<Project>) {
+        if project.first_pass_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.spawn_first_pass(project);
+    }
+
     /// Start the first recovery pass for a newly opened project on the
-    /// blocking pool. Like the hourly pass it holds no request guard: it is
-    /// not client activity, so it neither delays nor prevents idle shutdown.
-    /// Without a tokio runtime (a caller outside the daemon) it runs on a
-    /// plain thread instead.
+    /// blocking pool. Without a tokio runtime (a caller outside the daemon)
+    /// it runs on a plain thread instead.
     fn spawn_first_pass(&self, project: &Arc<Project>) {
         let state = self.clone();
         let target = Arc::clone(project);
@@ -524,6 +540,7 @@ impl AppState {
         crate::mark_request_decoded();
         let project = self.project_for_request(project_root, None).await?;
         let admission = Arc::clone(&project.admission).lock_owned().await;
+        self.kick_first_pass(&project);
         run_blocking(self, move || {
             let _admission = admission;
             Ok(op(&project.lock_writer())?)
@@ -630,6 +647,7 @@ impl AppState {
             .await
             .expect("project keyed semaphore is never closed");
         let admission = Arc::clone(&project.admission).lock_owned().await;
+        self.kick_first_pass(&project);
         let in_flight = RequestGuard::new(Arc::clone(&self.activity));
         tokio::task::spawn_blocking(move || {
             let _in_flight = in_flight;
@@ -654,6 +672,7 @@ impl AppState {
     {
         crate::mark_request_decoded();
         let project = self.project_for_request(project_root, None).await?;
+        self.kick_first_pass(&project);
         let state = self.clone();
         run_blocking(self, move || {
             let result = match project.readers.acquire() {
