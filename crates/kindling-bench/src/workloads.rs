@@ -197,42 +197,56 @@ fn run_groups_isolated(
     profile: &Profile,
     opts: &RunOptions,
 ) -> Result<Vec<WorkloadGroup>, BoxError> {
+    GROUP_NAMES
+        .iter()
+        .map(|group| run_group_isolated(profile, group, opts))
+        .collect()
+}
+
+/// Run one named group in a fresh child process of this binary and return
+/// the group it reports. Every call is its own process, so repeated calls
+/// (`--runs N` with isolated measurement) never share one (GH-506).
+///
+/// The child is `std::env::current_exe()`, so only the `kindling-bench`
+/// binary itself can call this: from any other executable it would re-run
+/// that executable with the benchmark's arguments.
+pub fn run_group_isolated(
+    profile: &Profile,
+    group: &str,
+    opts: &RunOptions,
+) -> Result<WorkloadGroup, BoxError> {
     let exe = std::env::current_exe()?;
     // Pass the full profile (not just its name) so a customized profile is
     // honoured by each child instead of being reconstructed as a preset.
     let profile_json = serde_json::to_string(profile)?;
-    let mut groups = Vec::with_capacity(GROUP_NAMES.len());
-    for group in GROUP_NAMES {
-        let mut command = Command::new(&exe);
-        command.args([
-            "--profile-json",
-            &profile_json,
-            "--only-group",
-            group,
-            "--measurement-scope",
-            "isolated-child",
-        ]);
-        if let Some(data_dir) = &opts.data_dir {
-            command.arg("--data-dir").arg(data_dir);
-        }
-        let output = command.output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "isolated group '{group}' failed (status {}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-        let group: WorkloadGroup = serde_json::from_slice(&output.stdout).map_err(|err| {
-            format!(
-                "failed to parse isolated group '{group}' stdout: {err}; body={}",
-                String::from_utf8_lossy(&output.stdout)
-            )
-        })?;
-        groups.push(group);
+    let mut command = Command::new(&exe);
+    command.args([
+        "--profile-json",
+        &profile_json,
+        "--only-group",
+        group,
+        "--measurement-scope",
+        "isolated-child",
+    ]);
+    if let Some(data_dir) = &opts.data_dir {
+        command.arg("--data-dir").arg(data_dir);
     }
-    Ok(groups)
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "isolated group '{group}' failed (status {}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "failed to parse isolated group '{group}' stdout: {err}; body={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+        .into()
+    })
 }
 
 /// A fresh temporary home under the run's data directory.

@@ -87,7 +87,8 @@ Resource sampling uses `/proc/self` on Linux. Default mode is **in-process**:
 groups share one process, so RSS/thread peaks can accumulate across groups
 (directional only). Prefer **`--isolated-process`** when collecting numbers for
 release resource gates: each group runs in a fresh child so deltas are
-per-workload.
+per-workload. Each group's `resources.processId` names the process that took
+its samples, so a report shows whether groups shared one.
 
 Each group reports:
 
@@ -144,7 +145,9 @@ cargo run -p kindling-bench --release -- --profile standard \
   > kindling-keyed-gate.json
 ```
 
-With `--runs N` the output holds every run and a `gate`. The gate takes the
+With `--runs N` the output holds every run and a `gate`. Add
+`--isolated-process` to run each repetition in its own fresh child process;
+by default the repetitions share the harness process. The gate takes the
 median across runs of each run's p95 for `ordinary-append-mixed` and
 `keyed-append-replay`, and each must be below 1 ms:
 
