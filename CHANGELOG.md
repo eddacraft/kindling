@@ -46,16 +46,15 @@ These apply to keyed generic events (`generic-event@1`). Other upgrade actions a
   report, the ordinary Rust/TypeScript/schema/VSIX/release-doc checks, a
   packaged-crate commit/restart/lookup round-trip, the manual publish dry-run,
   final-commit failpoint matrix, plugin/upgrade/docs qualification, explicit
-  human security dispositions, and Josh's candidate-specific owner
-  authorization. Missing, stale, skipped, blocked, or wrong-candidate
+  human security dispositions, and the maintainer's candidate-specific
+  owner authorization. Missing, stale, skipped, blocked, or wrong-candidate
   evidence fails closed. Duplicate JSON keys and non-integer
   `schema_version` values are rejected. It never builds, installs, fetches,
   publishes, or executes commands from evidence; tag, GitHub Release,
   crates.io and Homebrew publication, and post-publish clean installs remain
   manual. Output is explicitly **structurally valid/unverified**, not
-  independently observed truth or release clearance. The current v0.5.0
-  owner hold remains, and the owner must accept the process PR before
-  adoption.
+  independently observed truth or release clearance. The owner must accept
+  the process PR before adoption.
 
 - **Published OpenCode and PocketFlow adapter fixtures (KINTEG-007).** `fixtures/hook-payloads/opencode.json` and `pocketflow.json`, with matching package copies and dedicated `@eddacraft/kindling/fixtures/opencode` and `@eddacraft/kindling/fixtures/pocketflow` exports, complete the adapter-fixture set. OpenCode cases run through `mapEvent`; PocketFlow cases run through the real `KindlingNode`/`KindlingFlow` lifecycle against a fake client. The consumer suite loads all three families, validates observation kinds and scopes, and round-trips them. The existing export-bundle compatibility guarantee remains in `docs/data-model.md`.
 

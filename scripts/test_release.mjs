@@ -380,13 +380,13 @@ export class ReleaseFixture {
           decision: 'accepted',
           dispositions: this.securityDispositions(),
         },
-        josh_authorization: {
+        owner_authorization: {
           candidate_sha: sha,
           version,
           authorized_at: fresh,
-          authorized_by: 'Josh',
+          authorized_by: 'maintainer',
           decision: 'authorized',
-          reference: 'https://example.invalid/protected-ledger/josh-authorization',
+          reference: 'https://example.invalid/protected-ledger/owner-authorization',
         },
       },
     };
@@ -773,17 +773,17 @@ fixtureTest('security acceptance rejects placeholder', (fixture) => {
   fixture.assertFails(fixture.runPreflight(), 'not a placeholder');
 });
 
-fixtureTest('josh hold blocks release', (fixture) => {
-  Object.assign(fixture.evidence.records.josh_authorization, {
+fixtureTest('owner hold blocks release', (fixture) => {
+  Object.assign(fixture.evidence.records.owner_authorization, {
     decision: 'hold',
     hold_reason: 'awaiting final security review',
   });
-  fixture.assertFails(fixture.runPreflight(), 'release is on Josh hold');
+  fixture.assertFails(fixture.runPreflight(), 'release is on maintainer hold');
 });
 
-fixtureTest('josh authorization cannot be delegated to automation', (fixture) => {
-  fixture.evidence.records.josh_authorization.authorized_by = 'release-bot';
-  fixture.assertFails(fixture.runPreflight(), 'authorized_by must be Josh');
+fixtureTest('owner authorization cannot be delegated to automation', (fixture) => {
+  fixture.evidence.records.owner_authorization.authorized_by = 'release-bot';
+  fixture.assertFails(fixture.runPreflight(), 'authorized_by must be maintainer');
 });
 
 fixtureTest('evidence commands are never executed', (fixture) => {
@@ -1146,15 +1146,15 @@ fixtureTest('apfs controller ref is main or human-approved immutable', async (fi
   void fixture;
 });
 
-fixtureTest('josh reference rejects placeholders', async (fixture, t) => {
+fixtureTest('owner reference rejects placeholders', async (fixture, t) => {
   for (const value of ['TBD', 'CI', 'none']) {
     await subFixtureTest(t, value, (caseFixture) => {
       const evidence = clone(caseFixture.evidence);
-      evidence.records.josh_authorization.reference = value;
+      evidence.records.owner_authorization.reference = value;
       caseFixture.evidence = evidence;
       caseFixture.assertFails(
         caseFixture.runPreflight(),
-        'josh_authorization: reference must be',
+        'owner_authorization: reference must be',
         'not a placeholder',
       );
     });

@@ -122,7 +122,7 @@ export const REQUIRED_RECORDS = {
   plugin_upgrade: 'immutable',
   docs_qualification: 'external',
   security_acceptance: 'external',
-  josh_authorization: 'external',
+  owner_authorization: 'external',
 };
 // Optional: records the manual release.yml rehearsal build when it was used.
 export const OPTIONAL_RECORDS = {
@@ -1724,16 +1724,21 @@ function isTruthy(value) {
   return true;
 }
 
-export function checkJoshAuthorization(record, check) {
-  const name = 'josh_authorization';
+export function checkOwnerAuthorization(record, check) {
+  const name = 'owner_authorization';
   check.binding(record, name);
   check.timestamp(record, 'authorized_at', name, true);
-  const authorizedBy = check.nonPlaceholderString(record, 'authorized_by', name, 'Josh');
+  const authorizedBy = check.nonPlaceholderString(
+    record,
+    'authorized_by',
+    name,
+    'maintainer',
+  );
   check.nonPlaceholderString(
     record,
     'reference',
     name,
-    "Josh's protected owner-authorization record",
+    'a protected owner-authorization record',
   );
   const decision = get(record, 'decision');
   if (decision === 'hold') {
@@ -1745,7 +1750,7 @@ export function checkJoshAuthorization(record, check) {
         ? referenceRaw
         : 'no reason given';
     const reasonText = typeof reason === 'string' ? reason : pythonRepr(reason);
-    check.errors.push(`${name}: release is on Josh hold: ${reasonText}`);
+    check.errors.push(`${name}: release is on maintainer hold: ${reasonText}`);
   } else {
     check.require(
       decision === 'authorized',
@@ -1754,9 +1759,9 @@ export function checkJoshAuthorization(record, check) {
   }
   if (authorizedBy !== null) {
     check.require(
-      pythonStrip(authorizedBy).toLowerCase() === 'josh',
-      `${name}: authorized_by must be Josh; publication cannot be ` +
-        'authorized by automation or another maintainer',
+      pythonStrip(authorizedBy).toLowerCase() === 'maintainer',
+      `${name}: authorized_by must be maintainer; publication cannot be ` +
+        'authorized by automation or another person',
     );
   }
 }
@@ -1772,7 +1777,7 @@ export const RECORD_CHECKS = {
   plugin_upgrade: (record, check, root) => checkPluginUpgrade(record, check, root),
   docs_qualification: (record, check) => checkDocsQualification(record, check),
   security_acceptance: (record, check) => checkSecurityAcceptance(record, check),
-  josh_authorization: (record, check) => checkJoshAuthorization(record, check),
+  owner_authorization: (record, check) => checkOwnerAuthorization(record, check),
 };
 
 function defaultRepoRoot() {
@@ -2250,8 +2255,8 @@ export function printHuman(result) {
     process.stdout.write(
       'QUALIFIED (reported local evidence only): required records are ' +
         'structurally valid and candidate-bound. This is not release ' +
-        'authorization; the owner hold and candidate-specific Josh ' +
-        'approval remain required. Publication and post-publish ' +
+        'authorization; candidate-specific maintainer approval remains ' +
+        'required. Publication and post-publish ' +
         'verification remain manual/unimplemented.\n',
     );
   } else {
