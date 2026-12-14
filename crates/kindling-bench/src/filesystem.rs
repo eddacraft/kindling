@@ -60,9 +60,15 @@ pub fn durability_measured(filesystem: &str) -> bool {
 }
 
 /// The filesystem type of the mount holding `dir`, or `unknown`.
+///
+/// A `dir` that cannot be canonicalized (missing, unreadable) is `unknown`.
+/// The mount lookups compare path components as written, so looking up the
+/// raw path would treat `/mnt/ext4/../tmpfs/run` as under `/mnt/ext4`.
 #[must_use]
 pub fn filesystem_of(dir: &Path) -> String {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return "unknown".to_string();
+    };
     let found = if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/self/mountinfo")
             .ok()

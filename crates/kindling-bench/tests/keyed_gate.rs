@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use kindling_bench::filesystem::{
-    durability_measured, fs_from_bsd_mount, fs_from_mountinfo, DurabilityInfo,
+    durability_measured, filesystem_of, fs_from_bsd_mount, fs_from_mountinfo, DurabilityInfo,
 };
 use kindling_bench::gate::{evaluate, median, GateOutcome, P95_BUDGET_US};
 use kindling_bench::resources::ResourceSummary;
@@ -154,6 +154,22 @@ fn mountinfo_without_a_root_or_for_a_relative_path_is_unknown() {
     let no_root = "25 22 0:21 / /tmp rw - tmpfs tmpfs rw\n";
     assert_eq!(fs_from_mountinfo(no_root, Path::new("/tmp/x")), None);
     assert_eq!(fs_from_mountinfo(MOUNTINFO, Path::new("tmp/x")), None);
+}
+
+/// A directory that cannot be canonicalized is `unknown`, not the filesystem
+/// of the path as written: the mount lookup would compare `..` textually, so
+/// `<disk>/missing/../src` would read as under `<disk>` and could pass the
+/// gate (#614).
+#[test]
+fn a_directory_that_cannot_be_resolved_is_unknown() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [
+        crate_dir.join("no-such-dir"),
+        crate_dir.join("no-such-dir").join("..").join("src"),
+    ] {
+        assert_eq!(filesystem_of(&dir), "unknown", "{}", dir.display());
+        assert!(!DurabilityInfo::for_dir(&dir).durability_measured);
+    }
 }
 
 const BSD_MOUNT: &str = "\
