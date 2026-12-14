@@ -300,15 +300,19 @@ impl HookInput {
         };
         // An undecodable result is reported only when capture would read it.
         // A missing or wrong-typed name maps to the `unknown` tool, which
-        // does not.
-        let tool_name: Option<String> = fields.take("tool_name");
-        let reads_result = tool_name.as_deref().is_some_and(tool_reads_result);
+        // does not. The name is only peeked at here, so the ignored fields
+        // are still recorded in field order.
+        let reads_result = fields
+            .object
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(tool_reads_result);
         // No `..Default::default()` here, on purpose: a new `HookInput`
         // field that is not read from the payload is a compile error.
         let input = Self {
             session_id: fields.take("session_id"),
             cwd: fields.take("cwd").unwrap_or_default(),
-            tool_name,
+            tool_name: fields.take("tool_name"),
             tool_input: fields.take_value("tool_input"),
             tool_result: fields.take_result("tool_result", reads_result),
             tool_response: fields.take_result("tool_response", reads_result),
@@ -661,6 +665,13 @@ mod tests {
         assert_eq!(ignored, ["session_id", "prompt"]);
         assert_eq!(input.content.as_deref(), Some("hi"));
         assert_eq!(input.tool_input, Some(json!(5)));
+
+        // A wrong-typed `tool_name` is reported in its field order too, as in
+        // 0.5.0, although it is consulted first to decide on the result.
+        let (_, ignored) = parse_reporting(&json!({
+            "tool_name": 2, "session_id": 1, "prompt": ["a"],
+        }));
+        assert_eq!(ignored, ["session_id", "tool_name", "prompt"]);
 
         assert!(
             parse_reporting(&json!({"session_id": "s1", "cwd": "/repo"}))
