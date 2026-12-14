@@ -2,11 +2,12 @@
 
 use std::error::Error;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kindling_client::spool::AppendOutcome;
+use kindling_client::spool::{AppendOutcome, SpoolError, SpooledClient};
 use kindling_client::{
     Client, ClientConfig, GenericEvent, GenericEventOptions, Spawner, Transport,
     EXPECTED_SCHEMA_VERSION,
@@ -108,6 +109,36 @@ impl DeliveredAppends {
         if matches!(outcome, AppendOutcome::Spooled) {
             self.spooled += 1;
         }
+    }
+
+    /// Make an unmeasured warmup write through `spooled` for each of
+    /// `indices`.
+    async fn warm_up(
+        &mut self,
+        spooled: &SpooledClient,
+        indices: Range<usize>,
+    ) -> Result<(), SpoolError> {
+        for index in indices {
+            let outcome = spooled.append_observation(input(index), None, None).await?;
+            self.record_unmeasured(&outcome);
+        }
+        Ok(())
+    }
+
+    /// Make a timed write through `spooled` for each of `indices`, and return
+    /// how long they took in all.
+    async fn measure(
+        &mut self,
+        spooled: &SpooledClient,
+        indices: Range<usize>,
+    ) -> Result<Duration, SpoolError> {
+        let start = Instant::now();
+        for index in indices {
+            let started = Instant::now();
+            let outcome = spooled.append_observation(input(index), None, None).await?;
+            self.record(&outcome, started.elapsed());
+        }
+        Ok(start.elapsed())
     }
 
     fn into_metric(self, name: &str, elapsed: Duration) -> WorkloadMetric {
@@ -411,25 +442,21 @@ async fn daemon_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGr
         SpawnStrategy::Embedded,
     ))
     .await?;
-    for index in 0..profile.warmup_operations {
-        runtime
-            .spooled_client()
-            .append_observation(input(index), None, None)
-            .await?;
-    }
+    // Only delivered writes are samples: a spooled one never reached the
+    // daemon, so it is counted instead (warmup writes too, since the next
+    // delivered write replays them).
+    let mut writes = DeliveredAppends::default();
+    writes
+        .warm_up(runtime.spooled_client(), 0..profile.warmup_operations)
+        .await?;
 
     let sampler = resource_sampler(opts.mode);
-    let write_start = Instant::now();
-    let mut write_samples = Vec::with_capacity(profile.write_operations);
-    for index in 0..profile.write_operations {
-        let started = Instant::now();
-        runtime
-            .spooled_client()
-            .append_observation(input(profile.warmup_operations + index), None, None)
-            .await?;
-        write_samples.push(started.elapsed());
-    }
-    let write_elapsed = write_start.elapsed();
+    let write_elapsed = writes
+        .measure(
+            runtime.spooled_client(),
+            profile.warmup_operations..profile.warmup_operations + profile.write_operations,
+        )
+        .await?;
 
     let concurrent_start = Instant::now();
     let concurrent_samples = concurrent_appends(
@@ -473,7 +500,7 @@ async fn daemon_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGr
         name: "daemon".into(),
         description: "Bundled daemon round trips, exhaustive reads, and concurrent writers".into(),
         metrics: vec![
-            metric("spooled-append-warm", write_samples, write_elapsed, None),
+            writes.into_metric("spooled-append-warm", write_elapsed),
             metric(
                 "append-concurrent",
                 concurrent_samples,
@@ -501,12 +528,12 @@ async fn daemon_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGr
     })
 }
 
-async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGroup, BoxError> {
-    let temp = temp_home(opts)?;
-    let spool_path = temp.path().join("spool.ndjson");
-    let down_client = Client::with_config(ClientConfig {
-        socket_path: temp.path().join("missing.sock"),
-        port_path: temp.path().join("missing.port"),
+/// A client whose daemon under `home` is missing and cannot be spawned, so
+/// every write through a [`SpooledClient`] over it is spooled.
+fn unavailable_client(home: &Path) -> Client {
+    Client::with_config(ClientConfig {
+        socket_path: home.join("missing.sock"),
+        port_path: home.join("missing.port"),
         project_root: PROJECT_ROOT.into(),
         expected_schema_version: EXPECTED_SCHEMA_VERSION,
         connect_timeout: Duration::from_millis(5),
@@ -519,8 +546,13 @@ async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGro
         }),
         transport: Transport::default(),
         spawn_log_path: None,
-    });
-    let spooled = kindling_client::spool::SpooledClient::new(down_client, spool_path.clone());
+    })
+}
+
+async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGroup, BoxError> {
+    let temp = temp_home(opts)?;
+    let spool_path = temp.path().join("spool.ndjson");
+    let spooled = SpooledClient::new(unavailable_client(temp.path()), spool_path.clone());
     let sampler = resource_sampler(opts.mode);
     let spool_start = Instant::now();
     let mut spool_samples = Vec::with_capacity(profile.spool_operations);
@@ -1068,6 +1100,25 @@ mod tests {
         assert_eq!(metric.latency.samples, 2);
         assert_eq!(metric.spooled, 2, "one warmup and one measured write");
         assert!(metric.latency.min_us >= 300.0, "{:?}", metric.latency);
+    }
+
+    /// The daemon group's warmup and timed writes go through the spooled
+    /// client; with no daemon each one is spooled, so none is a sample.
+    #[tokio::test]
+    async fn spooled_append_warm_counts_spooled_writes_instead_of_timing_them() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let spooled = SpooledClient::new(
+            unavailable_client(temp.path()),
+            temp.path().join("spool.ndjson"),
+        );
+        let mut writes = DeliveredAppends::default();
+        writes.warm_up(&spooled, 0..2).await.expect("warmup");
+        let elapsed = writes.measure(&spooled, 2..5).await.expect("writes");
+
+        let metric = writes.into_metric("spooled-append-warm", elapsed);
+        assert_eq!(metric.operation_count, 0, "{metric:?}");
+        assert_eq!(metric.latency.samples, 0, "{metric:?}");
+        assert_eq!(metric.spooled, 5, "two warmup and three timed writes");
     }
 
     #[tokio::test]

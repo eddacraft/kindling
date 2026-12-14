@@ -83,6 +83,13 @@ operations/second. Full-scan metrics also report rows processed so pagination
 completeness is visible. Outage writes include aggregate, first-10%, and
 last-10% windows so backlog-dependent latency is not hidden by one percentile.
 
+The `daemon` group's `spooled-append-warm` writes go through the runtime's
+spooled client but time only the writes that reached the daemon. A write the
+client buffered to the spool is left out of the samples and counted in the
+metric's `spooled` field (warmup writes included, since the next delivered
+write replays them), which the report omits when it is zero. This metric is
+not part of the release gate.
+
 Resource sampling uses `/proc/self` on Linux. Default mode is **in-process**:
 groups share one process, so RSS/thread peaks can accumulate across groups
 (directional only). Prefer **`--isolated-process`** when collecting numbers for
