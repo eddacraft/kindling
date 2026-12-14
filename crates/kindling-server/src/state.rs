@@ -424,35 +424,43 @@ impl AppState {
         self.spawn_first_pass(project);
     }
 
-    /// Start the first recovery pass for a newly opened project on the
-    /// blocking pool. Without a tokio runtime (a caller outside the daemon)
-    /// it runs on a plain thread instead.
+    /// Start the first recovery pass for a newly opened project as a tokio
+    /// task. Without a tokio runtime (a caller outside the daemon) it runs on
+    /// a plain thread that drives the pass on its own small runtime instead.
     fn spawn_first_pass(&self, project: &Arc<Project>) {
         let state = self.clone();
         let target = Arc::clone(project);
-        let pass = move || state.recover_abandoned(&target);
+        let pass = async move { state.recover_abandoned(&target).await };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                let handle = runtime.spawn_blocking(pass);
+                let handle = runtime.spawn(pass);
                 *project
                     .first_pass
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
             }
             Err(_) => {
-                if let Err(err) = std::thread::Builder::new()
+                let started = std::thread::Builder::new()
                     .name("kindling-recovery".to_string())
-                    .spawn(pass)
-                {
+                    .spawn(
+                        move || match tokio::runtime::Builder::new_current_thread().build() {
+                            Ok(runtime) => runtime.block_on(pass),
+                            Err(err) => eprintln!(
+                                "[kindling] could not start abandoned-capsule recovery: {err}"
+                            ),
+                        },
+                    );
+                if let Err(err) = started {
                     eprintln!("[kindling] could not start abandoned-capsule recovery: {err}");
                 }
             }
         }
     }
 
-    /// One recovery pass over every project opened so far, on the blocking
-    /// pool. Deliberately not wrapped in a request guard: a background pass is
-    /// not client activity, so it neither delays nor prevents idle shutdown.
+    /// One recovery pass over every project opened so far. Deliberately not
+    /// wrapped in a request guard: a background pass is not client activity,
+    /// so it neither delays nor prevents idle shutdown. The pass runs as its
+    /// own task so a panic in it is logged instead of ending the caller.
     pub(crate) async fn recover_all_projects(&self) {
         let projects: Vec<Arc<Project>> = {
             let map = self.services.lock().expect("registry mutex poisoned");
@@ -462,12 +470,12 @@ impl AppState {
             return;
         }
         let state = self.clone();
-        let pass = tokio::task::spawn_blocking(move || {
+        let pass = tokio::spawn(async move {
             for project in &projects {
                 if state.recovery_cancelled() {
                     return;
                 }
-                state.recover_abandoned(project);
+                state.recover_abandoned(project).await;
             }
         });
         if let Err(err) = pass.await {
@@ -478,10 +486,13 @@ impl AppState {
     /// Close this project's abandoned hook `session` capsules: at most
     /// [`RECOVERY_PASS_LIMIT`], oldest first. Candidates are listed on a
     /// pooled reader; the writer lock is then taken once per capsule, never
-    /// across the pass. Waiting captures are admitted in FIFO order. The
-    /// pass stops before the next capsule once recovery is cancelled. Errors
-    /// are logged, never raised.
-    fn recover_abandoned(&self, project: &Project) {
+    /// across the pass. Writer admission is awaited on the async runtime
+    /// before each capsule's blocking job is scheduled, so a pass queued
+    /// behind a foreground write holds no blocking-pool thread (GH-518), and
+    /// waiting captures are admitted in FIFO order. The pass stops before
+    /// the next capsule once recovery is cancelled. Errors are logged, never
+    /// raised.
+    async fn recover_abandoned(&self, project: &Arc<Project>) {
         if self.recovery_cancelled() {
             return;
         }
@@ -490,15 +501,34 @@ impl AppState {
         // A reader's snapshot may be stale by the time a capsule is closed;
         // that is safe because each close re-checks the capsule in its own
         // write transaction.
-        let candidates = match project.readers.acquire() {
-            Ok(reader) => reader.abandoned_session_capsules_at(now, idle_ms, RECOVERY_PASS_LIMIT),
-            Err(_) => {
-                let _admission = project.admission.blocking_lock();
-                project.lock_writer().abandoned_session_capsules_at(
-                    now,
-                    idle_ms,
-                    RECOVERY_PASS_LIMIT,
-                )
+        let target = Arc::clone(project);
+        let listed = recovery_blocking(move || match target.readers.acquire() {
+            Ok(reader) => {
+                Some(reader.abandoned_session_capsules_at(now, idle_ms, RECOVERY_PASS_LIMIT))
+            }
+            Err(_) => None,
+        })
+        .await;
+        let candidates = match listed {
+            None => return,
+            Some(Some(candidates)) => candidates,
+            // No read-only connection: list on the writer, after admission.
+            Some(None) => {
+                let admission = Arc::clone(&project.admission).lock_owned().await;
+                let target = Arc::clone(project);
+                let listed = recovery_blocking(move || {
+                    let _admission = admission;
+                    target.lock_writer().abandoned_session_capsules_at(
+                        now,
+                        idle_ms,
+                        RECOVERY_PASS_LIMIT,
+                    )
+                })
+                .await;
+                match listed {
+                    Some(candidates) => candidates,
+                    None => return,
+                }
             }
         };
         let candidates = match candidates {
@@ -510,22 +540,31 @@ impl AppState {
         };
         for capsule_id in candidates {
             #[cfg(test)]
-            if let Some(hook) = &self.recovery_hook {
-                hook();
+            if let Some(hook) = self.recovery_hook.clone() {
+                // Test hooks may block, so they run on the blocking pool.
+                recovery_blocking(move || hook()).await;
             }
             if self.recovery_cancelled() {
                 return;
             }
-            let _admission = project.admission.blocking_lock();
+            let admission = Arc::clone(&project.admission).lock_owned().await;
             if self.recovery_cancelled() {
                 return;
             }
-            if let Err(err) =
-                project
-                    .lock_writer()
-                    .recover_abandoned_capsule_at(&capsule_id, now, idle_ms)
-            {
-                eprintln!("[kindling] could not close abandoned capsule {capsule_id}: {err}");
+            let target = Arc::clone(project);
+            let closed = recovery_blocking(move || {
+                let _admission = admission;
+                if let Err(err) =
+                    target
+                        .lock_writer()
+                        .recover_abandoned_capsule_at(&capsule_id, now, idle_ms)
+                {
+                    eprintln!("[kindling] could not close abandoned capsule {capsule_id}: {err}");
+                }
+            })
+            .await;
+            if closed.is_none() {
+                return;
             }
         }
     }
@@ -756,6 +795,23 @@ where
         Ok(result) => result,
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(err) => Err(ApiError::Internal(format!("database task failed: {err}"))),
+    }
+}
+
+/// Run one step of a recovery pass on the blocking pool. Unlike
+/// [`run_blocking`] it holds no request guard: recovery is not client
+/// activity. Returns `None` if the runtime is shutting down and the step did
+/// not run, in which case the pass stops. A panic in the step is re-raised on
+/// the pass's task, as it was when the whole pass ran on one blocking thread.
+async fn recovery_blocking<T, F>(work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => Some(value),
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(_) => None,
     }
 }
 
@@ -1399,6 +1455,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+    }
+
+    /// Seed `count` abandoned hook `session` capsules (opened 30 h ago) into
+    /// the project database under `home`, before the daemon state opens it.
+    fn seed_abandoned_before_open(
+        home: &std::path::Path,
+        project_root: &str,
+        count: usize,
+    ) -> Vec<String> {
+        let svc = KindlingService::open(&project_db_path(home, project_root)).unwrap();
+        (0..count)
+            .map(|i| {
+                svc.open_capsule_at(
+                    kindling_service::OpenCapsuleOptions {
+                        kind: kindling_types::CapsuleType::Session,
+                        intent: kindling_types::CLAUDE_CODE_SESSION_INTENT.to_string(),
+                        scope_ids: kindling_types::ScopeIds {
+                            session_id: Some(format!("s-{i}")),
+                            ..Default::default()
+                        },
+                        id: None,
+                    },
+                    wall_clock_ms() - 30 * 3_600_000,
+                )
+                .unwrap()
+                .id
+            })
+            .collect()
+    }
+
+    fn capsule_status(
+        state: &AppState,
+        project_root: &str,
+        id: &str,
+    ) -> kindling_types::CapsuleStatus {
+        let writer = state.service_for(project_root).unwrap();
+        let svc = writer.lock().unwrap();
+        svc.get_capsule(id).unwrap().unwrap().status
+    }
+
+    /// GH-518: a recovery pass waiting for writer admission must not park a
+    /// blocking-pool thread. With a single blocking thread, a pass queued
+    /// behind a held admission would otherwise starve every foreground job
+    /// that needs the blocking pool (here a read, which takes no admission).
+    #[test]
+    fn recovery_waiting_for_admission_does_not_hold_a_blocking_worker() {
+        const PROJECT: &str = "/test/recovery-admission-off-pool";
+        const WAIT: Duration = Duration::from_secs(3);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let home = tempfile::tempdir().unwrap();
+            let ids = seed_abandoned_before_open(home.path(), PROJECT, 1);
+            let (reached, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
+            let state =
+                AppState::new(home.path().to_path_buf()).with_recovery_hook(Arc::new(move || {
+                    let _ = reached.send(());
+                }));
+
+            // Open without starting recovery, take writer admission as a
+            // foreground write would, then start the first pass behind it.
+            let project = state.open_project(PROJECT, None).unwrap();
+            let held = Arc::clone(&project.admission).lock_owned().await;
+            state.kick_first_pass(&project);
+            tokio::time::timeout(WAIT, reached_rx.recv())
+                .await
+                .expect("the pass never reached its first capsule")
+                .unwrap();
+
+            // The pass now waits for admission. A foreground blocking job must
+            // still get a blocking thread.
+            let read = state.read(PROJECT.to_string(), |svc| {
+                Ok(svc.get_capsule("missing")?.is_none())
+            });
+            assert!(tokio::time::timeout(WAIT, read)
+                .await
+                .expect("a recovery pass waiting for admission starved the blocking pool")
+                .unwrap(),);
+            assert_eq!(
+                capsule_status(&state, PROJECT, &ids[0]),
+                kindling_types::CapsuleStatus::Open,
+                "recovery must not close a capsule while a write holds admission",
+            );
+
+            drop(held);
+            tokio::time::timeout(WAIT, state.first_pass_finished(PROJECT))
+                .await
+                .expect("the pass never finished after admission was released");
+            assert_eq!(
+                capsule_status(&state, PROJECT, &ids[0]),
+                kindling_types::CapsuleStatus::Closed,
+            );
+        });
+    }
+
+    /// A caller outside any tokio runtime still gets its first recovery pass.
+    #[test]
+    fn first_pass_runs_without_a_tokio_runtime() {
+        const PROJECT: &str = "/test/recovery-no-runtime";
+        let home = tempfile::tempdir().unwrap();
+        let ids = seed_abandoned_before_open(home.path(), PROJECT, 2);
+        let state = AppState::new(home.path().to_path_buf());
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        state.service_for(PROJECT).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for id in &ids {
+            while capsule_status(&state, PROJECT, id) != kindling_types::CapsuleStatus::Closed {
+                assert!(
+                    Instant::now() < deadline,
+                    "the plain-thread pass never closed {id}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     #[test]

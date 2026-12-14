@@ -398,8 +398,9 @@ The intent `Claude Code session` is reserved for the Claude Code hooks: a capsul
 Last activity is the newest of the capsule's `opened_at`, the newest observation in its session, and the newest observation attached to it.
 Before closing, it attaches a `message` observation with provenance `sourceEvent: "recovery-close"`, `evidence: "inferred"`, so the close is explained.
 Idle time is the only rule, so a session is never closed because another one started.
-Both passes run in the background on the blocking pool: the request that opens the project does not wait for the first one, and neither counts as activity for idle shutdown.
+Both passes run in the background: the request that opens the project does not wait for the first one, and neither counts as activity for idle shutdown.
 A pass lists candidates on a reader, takes the writer lock once per capsule (so captures interleave with it), closes at most 500 capsules, oldest first, and stops at the next capsule when the daemon shuts down.
+It waits for writer admission on the async runtime, in the same FIFO queue as captures, and only then puts the capsule close on the blocking pool, so a pass queued behind a write holds no blocking thread.
 SessionStart recent activity skips the recovery notes.
 After recovery, a session that carries on is not lost: capture hooks never open a capsule, so its new observations are stored unattached, still scoped by `session_id` and searchable, until the next SessionStart (a resume or a compaction) opens a new capsule.
 An append that races the close can be attached to the just-closed capsule after the recovery note; it is kept, not dropped.

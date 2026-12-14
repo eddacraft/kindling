@@ -156,8 +156,7 @@ fn spawn_recovery_task(state: AppState, period: Duration) -> tokio::task::JoinHa
 
 /// Stops abandoned-capsule recovery when dropped, so background work ends
 /// with [`serve`] on every exit path: it cancels the state's recovery (a pass
-/// already running on the blocking pool stops before its next capsule) and
-/// aborts the hourly task.
+/// already running stops before its next capsule) and aborts the hourly task.
 struct StopRecoveryOnDrop {
     state: AppState,
     task: tokio::task::JoinHandle<()>,
