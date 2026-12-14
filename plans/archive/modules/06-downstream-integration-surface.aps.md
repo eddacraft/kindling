@@ -4,7 +4,7 @@
 | ------ | ------ | -------- |
 | KINTEG | @aneki | Complete |
 
-**Reconciled:** 2026-11-13.
+**Reconciled:** 2026-12-14.
 
 ## Purpose
 
@@ -16,13 +16,38 @@ receipts below are historical. Removed TypeScript packages and superseded crate
 layouts are not current setup instructions. Completion records delivery at the
 stated boundary; it does not close later defects or claim fresh native tests.
 
-KINTEG-007, KINTEG-015a..d and KINTEG-016 are Complete in v0.5.0; their detail is below.
-KINTEG-015e remains in the [active module](../../modules/06-downstream-integration-surface.aps.md)
-until the post-publish keyed round-trip receipt is recorded.
+KINTEG-007, KINTEG-015a..e and KINTEG-016 are Complete in v0.5.0; their detail is below.
+KINTEG-015e closed on 2026-12-14 with the post-publish crates.io round-trip
+[receipt](../reviews/post-merge/kinteg-015e-post-publish-roundtrip.md), and the
+module has no active items.
 KINTEG-003 ships deterministic keyset pagination, but its old completeness-under-concurrent-inserts
 claim remains disputed in [GH-186](https://github.com/eddacraft/kindling/issues/186).
 The runtime is published: crates.io carries kindling-runtime from 0.3.0 through 0.5.0.
 Historical unpublished-runtime and next-publish notes below have been superseded.
+
+## Contract at close (2026-12-14)
+
+- The client spool, daemon dedup, filtered enumeration, handshake and kind
+  registry, observability, redaction evidence, TCP authentication, atomic
+  capsule close, daemon/db routing checks and scoped-read indexes ship through
+  v0.5.0.
+- `generic-event@1` ships in v0.5.0: keyed append, lookup and logical forget,
+  capability advertisement, the `kindling-runtime` facade, daemon instance
+  labelling, and export bundle `"2.0"`. The schema revision is 9
+  (`MAX(schema_migrations.version)`); `PRAGMA user_version` stays at 6 so 0.4
+  binaries can still open the database.
+- `kindling-runtime` is published on crates.io from 0.3.0 through 0.5.0. It
+  composes the server and client; it is not a replacement for the shared daemon
+  contract. There is no `kindling-spool` crate.
+- Keep governance policy in anvil. No remote, multi-tenant, subscription or
+  server-side aggregation contract is added here.
+- KINTEG-003's claim of completeness under arbitrary concurrent inserts needs
+  correction via [GH-186](https://github.com/eddacraft/kindling/issues/186).
+  Archiving its delivered API does not close that defect.
+- Adapter fixtures for Claude Code, OpenCode and PocketFlow ship in v0.5.0
+  (`fixtures/hook-payloads/`, with matching package exports).
+- PORT's separate platform and lifecycle closeout does not block work on these
+  APIs.
 
 ## Work Items
 
@@ -404,7 +429,7 @@ Historical unpublished-runtime and next-publish notes below have been superseded
   explicit stability promise — so this is a small docs task, not a no-op.)
 - **Validation:** A consumer test that loads the published fixtures and
   round-trips them; doc lint that the compatibility note is reachable.
-- **Delivered dependencies:** KINTEG-004 (Complete; [archive](../archive/modules/06-downstream-integration-surface.aps.md)); its kind registry anchors fixture validity.
+- **Delivered dependencies:** KINTEG-004 (Complete; [archive](#kinteg-004-capability-handshake--machine-readable-kind-registry)); its kind registry anchors fixture validity.
 - **Historical status:** Merged — [#502](https://github.com/eddacraft/kindling/pull/502)
   (`3821d41`, 2026-12-10).
 - **Reconciliation (2026-12-11):** PR #502 completes the OpenCode and
@@ -430,20 +455,20 @@ Historical unpublished-runtime and next-publish notes below have been superseded
   yet.
 - **Expected Outcome:**
   - The wire shapes and detail enums in
-    [Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)
+    [Rust API](../../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)
     exist in `kindling-types`. Their TypeScript bindings follow the spec's type
     mapping.
   - The rules in
-    [GenericEventDetector v1](../specs/2026-11-18-generic-event-keyed-append-design.md#genericeventdetector-v1-rules)
+    [GenericEventDetector v1](../../specs/2026-11-18-generic-event-keyed-append-design.md#genericeventdetector-v1-rules)
     and their fixture file are published. Observation masking output is
     unchanged.
   - Fresh and migrated stores carry the revision described in
-    [Storage](../specs/2026-11-18-generic-event-keyed-append-design.md#storage-and-schema-compatibility-t1),
+    [Storage](../../specs/2026-11-18-generic-event-keyed-append-design.md#storage-and-schema-compatibility-t1),
     and a 0.4.1 binary still opens them.
   - The Rust and TS clients accept any daemon within the spec's wire range.
     `/v1/health` and `kindling status` report the wire and revision stamps.
   - The server digest reproduces the golden vectors in
-    [Digest framing](../specs/2026-11-18-generic-event-keyed-append-design.md#digest-framing).
+    [Digest framing](../../specs/2026-11-18-generic-event-keyed-append-design.md#digest-framing).
   - `Unreleased` records describe the schema-contract change.
 - **Validation:** All of the following pass:
   - `cargo test -p kindling-types --features ts-rs`, with no bindings drift.
@@ -476,13 +501,13 @@ Historical unpublished-runtime and next-publish notes below have been superseded
 - **Expected Outcome:**
   - Every generic-event write is fully synced. Ordinary connection settings are
     left as they were, as described in
-    [Durable write](../specs/2026-11-18-generic-event-keyed-append-design.md#durable-write).
+    [Durable write](../../specs/2026-11-18-generic-event-keyed-append-design.md#durable-write).
   - After any open, reopen, commit-step error or panic, no existing row is
     receipted, found or forgotten until its durability is confirmed, as
     described in
-    [Durability barrier and keyed-suspect state](../specs/2026-11-18-generic-event-keyed-append-design.md#durability-barrier-and-keyed-suspect-state).
+    [Durability barrier and keyed-suspect state](../../specs/2026-11-18-generic-event-keyed-append-design.md#durability-barrier-and-keyed-suspect-state).
   - Keyed append, forget and their failures follow
-    [Sequences and server errors](../specs/2026-11-18-generic-event-keyed-append-design.md#sequences-and-server-errors).
+    [Sequences and server errors](../../specs/2026-11-18-generic-event-keyed-append-design.md#sequences-and-server-errors).
     An existing key always wins. Only the failures the spec marks as definite
     report "not committed".
   - Lookup returns a row only when its recomputed digest matches.
@@ -490,8 +515,8 @@ Historical unpublished-runtime and next-publish notes below have been superseded
     replay. The quota and floor are set through `RuntimeConfig` only, and the
     floor's default and probe follow the spec (open questions 3–5, resolved).
   - Bundles and imports follow
-    [Export bundles](../specs/2026-11-18-generic-event-keyed-append-design.md#export-bundles)
-    and [Import](../specs/2026-11-18-generic-event-keyed-append-design.md#import).
+    [Export bundles](../../specs/2026-11-18-generic-event-keyed-append-design.md#export-bundles)
+    and [Import](../../specs/2026-11-18-generic-event-keyed-append-design.md#import).
     Bundles without generic events, and their import, behave exactly as in 0.4.
   - Ordinary observation behaviour is unchanged.
   - `Unreleased` records are updated.
@@ -526,20 +551,20 @@ Historical unpublished-runtime and next-publish notes below have been superseded
   path does not stall the daemon beyond the stated bound.
 - **Expected Outcome:**
   - The append and lookup routes answer with the codes, statuses and details in
-    [Error codes and invariants](../specs/2026-11-18-generic-event-keyed-append-design.md#error-codes-and-invariants).
+    [Error codes and invariants](../../specs/2026-11-18-generic-event-keyed-append-design.md#error-codes-and-invariants).
     Existing endpoints are unchanged.
   - Keyed work never runs on the async workers. An ordinary request waits no
     longer than the bound in
-    [Concurrency and shutdown](../specs/2026-11-18-generic-event-keyed-append-design.md#concurrency-and-shutdown),
+    [Concurrency and shutdown](../../specs/2026-11-18-generic-event-keyed-append-design.md#concurrency-and-shutdown),
     and a poisoned lock never takes the daemon down.
   - The capability entry is built, but advertised only under the test-only
     feature named in
-    [Capability](../specs/2026-11-18-generic-event-keyed-append-design.md#capability-and-versioning).
+    [Capability](../../specs/2026-11-18-generic-event-keyed-append-design.md#capability-and-versioning).
   - `kindling-client` exposes the append and lookup methods and the per-call
     options in
-    [Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api).
+    [Rust API](../../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api).
     It resolves ambiguous outcomes exactly as in
-    [Recovery flow](../specs/2026-11-18-generic-event-keyed-append-design.md#recovery-flow).
+    [Recovery flow](../../specs/2026-11-18-generic-event-keyed-append-design.md#recovery-flow).
   - Keyed counters and logs exist, and they never contain payload bytes.
   - `Unreleased` records are updated.
 - **Validation:**
@@ -561,7 +586,7 @@ Historical unpublished-runtime and next-publish notes below have been superseded
 - **Confidence:** medium
 - **Historical status:** Merged — [#432](https://github.com/eddacraft/kindling/pull/432) (`5896683`)
 - **Note:** Build capability responses from the current schema revision (9 on
-  `main`). See [ISS-006](../issues.md#iss-006-spec-examples-pin-schema-revision-7).
+  `main`). See [ISS-006](../../issues.md#iss-006-spec-examples-pin-schema-revision-7).
 
 ### KINTEG-015d: Forget route, runtime facade, advertising and crash tests
 
@@ -575,7 +600,7 @@ Historical unpublished-runtime and next-publish notes below have been superseded
     spec's closed outcomes (gate G-3).
   - The runtime exposes the methods, the feature check and the project id listed
     in
-    [Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api).
+    [Rust API](../../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api).
     It reports when its settings were not applied to an attached daemon. It
     never falls back to the spool, and its shutdown waits for in-flight keyed
     work.
@@ -595,13 +620,13 @@ Historical unpublished-runtime and next-publish notes below have been superseded
     TCP on Windows. Each crash test asserts that the daemon process died at the
     named failpoint. The nightly Linux crash workflow exists and runs against a
     release `kindling` binary
-    ([Test plan](../specs/2026-11-18-generic-event-keyed-append-design.md#test-and-validation-plan)).
+    ([Test plan](../../specs/2026-11-18-generic-event-keyed-append-design.md#test-and-validation-plan)).
   - The forget tests in `cargo test -p kindling-server` and
     `cargo test -p kindling-client`.
   - `python3 scripts/check-release-docs.py`
 - **Dependencies:** KINTEG-015c (merged, #432). The runtime's re-check after a
   reconnect is KINTEG-016, which follows slice 2b (see
-  [ISS-007](../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check))
+  [ISS-007](../../issues.md#iss-007-no-reconnect-signal-for-the-runtime-re-check))
 - **Repositories:** `eddacraft/kindling`
 - **Confidence:** medium
 - **Historical status:** Merged — slice 1 [#450](https://github.com/eddacraft/kindling/pull/450),
@@ -619,7 +644,7 @@ Historical unpublished-runtime and next-publish notes below have been superseded
   after a reconnect, as the spec requires.
 - **Problem:** The spec says the runtime "checks before the first write and
   after any reconnect"
-  ([Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)).
+  ([Rust API](../../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)).
   The client opens one connection per request with no pooling
   (`crates/kindling-client/src/transport.rs:3`), so it has no reconnect event.
   It knows only when its own spawner fires. It cannot see a daemon that was
@@ -680,7 +705,7 @@ Historical unpublished-runtime and next-publish notes below have been superseded
   - Stays in 0.5.0 scope, without growing into broader daemon lifecycle
     management.
 - **Design:** council plan-56f99c9d (PASS), recorded in the spec's
-  [Rust API](../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)
+  [Rust API](../../specs/2026-11-18-generic-event-keyed-append-design.md#rust-api)
   "Daemon instance" bullet: an id per serve call, the header on every response
   from the outermost layer, a generation-counting tracker shared by client
   clones (a missing header always counts as a change), support answers tied to
@@ -726,3 +751,62 @@ Historical unpublished-runtime and next-publish notes below have been superseded
 - **Confidence:** medium. Option 2 adds a response header to the wire
   (CONTRIBUTING "Discuss first"); the maintainer approved it in the #451 review.
 - **Historical status:** Merged — [#472](https://github.com/eddacraft/kindling/pull/472) (`0bd732a`)
+
+### KINTEG-015e: Release prep and 0.5.0 publication
+
+- **Status:** Complete
+- **Delivery evidence (2026-12-14):** Published in GitHub Release [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0) (tag `b5e6df7999e1cf7c013973ffff02c539531740ff`) and crates.io 0.5.0 for the eight publishable workspace crates. The post-publish clean install from crates.io repeated the keyed commit, restart and lookup round-trip and passed ([receipt](../reviews/post-merge/kinteg-015e-post-publish-roundtrip.md)). Original intent, outcomes and validation receipts below are historical.
+- **Intent:** The published 0.5.0 crates deliver the contract as specified, and
+  this is proven both before and after publishing.
+- **Expected Outcome:**
+  - The ext4 bench gate in
+    [Performance](../../specs/2026-11-18-generic-event-keyed-append-design.md#performance-contract-and-bench-t3-g-2)
+    passes on the release commit. Its results, with the APFS report, are
+    recorded in ENGINEERING-HISTORY. A gate failure blocks the release and
+    returns the decision to the maintainer. The gate runs the
+    `keyed-durable` group in `kindling-bench`.
+  - Every document listed in
+    [Documentation and release notes](../../specs/2026-11-18-generic-event-keyed-append-design.md#documentation-and-release-notes)
+    is current, including the macOS caveat and the upgrade note.
+  - The pre-publish packaged check in
+    [Delivery and release](../../specs/2026-11-18-generic-event-keyed-append-design.md#delivery-and-release)
+    passes before anything is published.
+  - Final 0.5.0 is published, with no release candidate, and tagged. A clean
+    install from crates.io repeats the keyed commit, restart and lookup
+    round-trip.
+- **Reconciliation (2026-12-14):** From a clean `CARGO_HOME` on a host that
+  did not build the release, `cargo install eddacraft-kindling --version =0.5.0`
+  and a scratch crate on `kindling-client = "=0.5.0"` committed two keys,
+  survived a SIGKILL and a SIGTERM daemon restart, and looked both up with
+  byte-identical receipts and intact payloads. Replay returned the same receipt
+  and changed content conflicted. All eight crates' crates.io checksums matched
+  the downloaded crates. See the
+  [post-publish receipt](../reviews/post-merge/kinteg-015e-post-publish-roundtrip.md).
+- **Earlier reconciliation (2026-12-12):** [v0.5.0](https://github.com/eddacraft/kindling/releases/tag/v0.5.0)
+  is published (2026-12-12, tag `b5e6df7999e1cf7c013973ffff02c539531740ff`).
+  Seven target archives and the VSIX are attached, each with a checksum.
+  crates.io carries all eight publishable workspace crates at 0.5.0. The
+  `release.yml` run for the tag concluded success. The `keyed-durable` group
+  (#474), docs sweep (#475), APFS report (#503) and version bump with ext4
+  evidence (#496) are included. Remaining: a recorded clean install from
+  crates.io that repeats the keyed commit, restart and lookup round-trip.
+- **Earlier reconciliation (2026-12-11):** The `keyed-durable` group (#474),
+  docs sweep (#475) and report-only APFS evidence (#503) were on `main`. PR
+  #496 carried the 0.5.0 version bump and ext4 gate evidence.
+- **Validation:**
+  - `cargo run -p kindling-bench --release -- --profile standard --only-group keyed-durable`
+    meets the gate on ext4.
+  - `cargo package --workspace`
+  - The scratch crate runs commit, restart and lookup against the packaged
+    crates.
+  - `cargo test -p kindling-store -p kindling-server --features test-failpoints`
+    passes on ubuntu, macOS and Windows at the release commit, shown by a
+    manually dispatched run whose head is the release commit.
+  - `DRY_RUN=1 scripts/publish.sh`
+  - `python3 scripts/check-release-docs.py`
+  - Then `scripts/publish.sh`, followed by the post-publish scratch install.
+- **Dependencies:** KINTEG-015d (Complete in v0.5.0;
+  [archive](#included-in-v050));
+  KINTEG-016 (Complete in v0.5.0, same archive)
+- **Repositories:** `eddacraft/kindling`
+- **Confidence:** medium

@@ -50,11 +50,13 @@ authenticate a human, establish release clearance, or authorize tagging,
 release creation or publication. The owner must authorize the exact candidate
 SHA and version before those steps.
 
-The [KINTEG-015 release plan](../../plans/modules/06-downstream-integration-surface.aps.md#kinteg-015e-release-prep-and-050-publication)
+The [KINTEG-015 release plan](../../plans/archive/modules/06-downstream-integration-surface.aps.md#kinteg-015e-release-prep-and-050-publication)
 requires the complete `generic-event@1` capability, including KINTEG-015c and
 KINTEG-015d, before releasing from `main`. Check the release commit against
-that plan before promoting the `Unreleased` notes or cutting the tag. Remaining
-KINTEG-015e acceptance is the post-publish crates.io keyed round-trip.
+that plan before promoting the `Unreleased` notes or cutting the tag. For
+0.5.0, the post-publish crates.io keyed round-trip is recorded in the
+[KINTEG-015e receipt](../../plans/archive/reviews/post-merge/kinteg-015e-post-publish-roundtrip.md);
+use it as the template for later releases.
 
 - Record the ext4 performance gate and the APFS benchmark report in
   `ENGINEERING-HISTORY.md`. Produce the APFS report at the exact candidate

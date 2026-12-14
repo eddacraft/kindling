@@ -1,13 +1,13 @@
 # Generic Events and Keyed Durable Append (`generic-event@1`)
 
-| Field      | Value                                                    |
-| ---------- | -------------------------------------------------------- |
-| Status     | Accepted                                                 |
-| Owner      | @aneki                                                   |
-| Created    | 2026-11-18                                               |
-| APS Module | `plans/modules/06-downstream-integration-surface.aps.md` |
-| Work Item  | KINTEG-015 (015a–015e)                                   |
-| Council    | plan-9ad9b830; plan-551b78ef (015d, 2026-12-07)          |
+| Field      | Value                                                            |
+| ---------- | ---------------------------------------------------------------- |
+| Status     | Accepted                                                         |
+| Owner      | @aneki                                                           |
+| Created    | 2026-11-18                                                       |
+| APS Module | `plans/archive/modules/06-downstream-integration-surface.aps.md` |
+| Work Item  | KINTEG-015 (015a–015e)                                           |
+| Council    | plan-9ad9b830; plan-551b78ef (015d, 2026-12-07)                  |
 
 ## Note
 

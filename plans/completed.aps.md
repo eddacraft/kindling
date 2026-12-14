@@ -4,7 +4,7 @@
 
 | Scope          | Status   | Items | Reconciled |
 | -------------- | -------- | ----- | ---------- |
-| Delivered work | Complete | 58    | 2026-12-12 |
+| Delivered work | Complete | 59    | 2026-12-14 |
 
 ## Purpose and archive rule
 
@@ -18,7 +18,8 @@ claim that the implementation is defect-free.
 [The archived reconciliation report](./archive/reconciliation/2026-11-13-aps-cleanup.md)
 records the 2026-11-13 audit of 87 dispositions and delivery evidence. It recorded
 44 Complete, 14 Superseded and 29 active items at that time. The 2026-12-12
-pass added the v0.5.0 deliveries below. The live index owns the current active
+pass added the v0.5.0 deliveries below, and the 2026-12-14 pass closed
+KINTEG-015e. The live index owns the current active
 set. Superseded work is listed separately and excluded from completed counts.
 No current supported intent-event implementation was found; KINTENT-001..006
 remain blocked under GH-215.
@@ -38,7 +39,8 @@ historical maintenance log.
   2026-12-12, commit `b5e6df7999e1cf7c013973ffff02c539531740ff`;
   seven target archives and the VSIX, each with a checksum; crates.io 0.5.0
   for all eight publishable workspace crates. The `release.yml` run for the tag
-  concluded success.
+  concluded success. The post-publish crates.io keyed round-trip passed on
+  2026-12-14 ([receipt](./archive/reviews/post-merge/kinteg-015e-post-publish-roundtrip.md)).
 - [npm v0.1.2 publication](https://github.com/eddacraft/kindling/actions/runs/22067119341)
   succeeded; the ten retired npm package notices were read back on 2026-11-13.
   PUBLISH-001's PR #35 postdates that release and is included in v0.4.0.
@@ -117,10 +119,11 @@ for PORT-010/014/015 and C0/C2/C12 stay in active modules.
 | KINTEG-015b | Keyed durable write path, barrier, forget and export/import      | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
 | KINTEG-015c | Daemon append and lookup routes, concurrency and client recovery | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
 | KINTEG-015d | Forget route, runtime facade, advertising and crash tests        | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
+| KINTEG-015e | Release prep, 0.5.0 publication and post-publish round-trip      | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
 | KINTEG-016  | Daemon instance signal for support and settings re-checks        | Complete | [06-downstream-integration-surface](./archive/modules/06-downstream-integration-surface.aps.md) |
 
-KINTEG-015e remains in the [active module](./modules/06-downstream-integration-surface.aps.md)
-until the post-publish keyed round-trip receipt is recorded.
+KINTEG-015e closed on 2026-12-14 with the post-publish crates.io keyed
+round-trip [receipt](./archive/reviews/post-merge/kinteg-015e-post-publish-roundtrip.md).
 
 ## Retrieval performance included in v0.5.0
 

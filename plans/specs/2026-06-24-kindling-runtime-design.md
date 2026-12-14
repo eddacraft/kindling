@@ -3,13 +3,13 @@
 > Reconciled 2026-11-13: Implemented by KINTEG-008, PR #129; kindling-runtime has been published since 0.3.0 and is available at 0.4.1. API sketches below are historical; current source and the active module own later contracts.
 > Current status and archive: [plan index](../index.aps.md).
 
-| Field      | Value                                                    |
-| ---------- | -------------------------------------------------------- |
-| Status     | Implemented                                              |
-| Owner      | @aneki                                                   |
-| Created    | 2026-06-24                                               |
-| APS Module | `plans/modules/06-downstream-integration-surface.aps.md` |
-| Work Item  | KINTEG-008                                               |
+| Field      | Value                                                            |
+| ---------- | ---------------------------------------------------------------- |
+| Status     | Implemented                                                      |
+| Owner      | @aneki                                                           |
+| Created    | 2026-06-24                                                       |
+| APS Module | `plans/archive/modules/06-downstream-integration-surface.aps.md` |
+| Work Item  | KINTEG-008                                                       |
 
 ## Context
 
