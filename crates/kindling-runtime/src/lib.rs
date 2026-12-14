@@ -768,6 +768,11 @@ impl Runtime {
     /// lock. If the bound expires, the daemon task is aborted and
     /// [`RuntimeError::ShutdownTimedOut`] is returned: keyed work may still be
     /// running.
+    ///
+    /// Dropping this future before it completes (for example under an outer
+    /// timeout) does not cut the embedded daemon short: it has already been
+    /// asked to stop and keeps draining until it exits on its own, and the
+    /// spawner stays closed, so a clone of the client cannot start another.
     pub async fn shutdown(self) -> Result<(), RuntimeError> {
         #[cfg(feature = "embedded-daemon")]
         {
@@ -1018,5 +1023,61 @@ mod tests {
             );
         }
         runtime.shutdown().await.unwrap();
+    }
+
+    /// GH-519: a caller that drops `Runtime::shutdown` while the embedded
+    /// daemon is still draining (an outer timeout here) must not detach the
+    /// daemon. Its task stays in the slot, the slot stays closed, and a later
+    /// shutdown on the slot waits for the drain and stops it.
+    #[cfg(all(unix, feature = "embedded-daemon"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_shutdown_leaves_the_embedded_daemon_owned() {
+        use std::io::Write;
+
+        const PROJECT: &str = "/tmp/kindling-runtime-test/cancelled-shutdown";
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("kindling.sock");
+        let runtime = Runtime::start(RuntimeConfig::with_home(
+            home.path(),
+            PROJECT,
+            SpawnStrategy::Embedded,
+        ))
+        .await
+        .unwrap();
+        let slot = runtime.server_handle.clone();
+
+        // A request whose body never arrives holds the daemon's drain open.
+        let mut stalled = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stalled
+            .write_all(
+                format!(
+                    "POST /v1/generic-events HTTP/1.1\r\nHost: kindling\r\nX-Kindling-Project: {PROJECT}\r\n\
+                     Content-Type: application/json\r\nContent-Length: 64\r\n\r\n{{"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let outer = tokio::time::timeout(Duration::from_millis(300), runtime.shutdown()).await;
+        assert!(
+            outer.is_err(),
+            "the caller gave up while the daemon drained"
+        );
+
+        assert_eq!(
+            slot.closed_and_owns_live_daemon(),
+            (true, true),
+            "the slot stays closed and still owns the draining daemon"
+        );
+
+        // Once the stalled request goes away the drain ends; the slot can
+        // still wait for the daemon it owns.
+        drop(stalled);
+        slot.shutdown(Duration::from_secs(10))
+            .await
+            .expect("the daemon finished draining");
+        assert!(slot.take().is_none());
+        assert!(!socket.exists(), "the daemon released its socket");
     }
 }
