@@ -527,7 +527,9 @@ mod tests {
         // A later shutdown still owns the task: past its bound it aborts it
         // and returns. The slot keeps the aborted task until it finishes.
         assert!(slot.shutdown(Duration::from_millis(50)).await.is_err());
-        slot.join_in_place().await;
+        tokio::time::timeout(Duration::from_secs(30), slot.join_in_place())
+            .await
+            .expect("the aborted task finishes once it yields");
         assert!(
             dropped.load(Ordering::SeqCst),
             "the later shutdown must abort the daemon it still owns"
