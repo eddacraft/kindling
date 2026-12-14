@@ -926,9 +926,40 @@ pub struct Activity {
     closed: tokio::sync::watch::Sender<bool>,
     /// Woken whenever the in-flight count drops to zero.
     drained: Notify,
+    /// Run once, when closed admission meets zero in-flight work. Serve parks
+    /// its ownership here so a cancelled serve future still releases the lock
+    /// only after admitted work drains (GH-520).
+    on_drained: DrainRelease,
     /// Millis since `start` of the last request boundary (start or finish).
     last_active_ms: AtomicU64,
     start: Instant,
+}
+
+/// The one-shot release parked by [`Activity::release_when_drained`].
+#[derive(Default)]
+struct DrainRelease(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl DrainRelease {
+    fn set(&self, release: Box<dyn FnOnce() + Send>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(release);
+    }
+
+    /// Take the release out of the slot and run it, outside the lock.
+    fn run(&self) {
+        let release = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(release) = release {
+            release();
+        }
+    }
+}
+
+impl std::fmt::Debug for DrainRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parked = self.0.lock().map(|slot| slot.is_some()).unwrap_or_default();
+        f.debug_struct("DrainRelease")
+            .field("parked", &parked)
+            .finish()
+    }
 }
 
 /// Cancellation-safe request scope: [`Activity::enter`] on construct,
@@ -967,6 +998,7 @@ impl Activity {
             in_flight: AtomicU64::new(0),
             closed: tokio::sync::watch::channel(false).0,
             drained: Notify::new(),
+            on_drained: DrainRelease::default(),
             last_active_ms: AtomicU64::new(0),
             start: Instant::now(),
         }
@@ -1038,8 +1070,32 @@ impl Activity {
         if let Some(observe) = interleaved {
             observe(self);
         }
-        if self.in_flight.fetch_sub(1, Ordering::SeqCst) & !CLOSED == 1 {
+        let before = self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if before & !CLOSED == 1 {
             self.drained.notify_waiters();
+            if before & CLOSED != 0 {
+                self.on_drained.run();
+            }
+        }
+    }
+
+    /// Run `release` once admission is closed and no admitted work is left:
+    /// now, if nothing is in flight, or else when the last in-flight request
+    /// or keyed task leaves, on whichever thread drops it.
+    ///
+    /// This is synchronous on purpose. It does not depend on a task or a
+    /// runtime outliving the serve future that hands its ownership over, so a
+    /// cancelled serve keeps the lock exactly as long as its admitted work.
+    /// Closes admission first. A second call replaces a release that has not
+    /// run yet.
+    pub(crate) fn release_when_drained(&self, release: Box<dyn FnOnce() + Send>) {
+        self.close();
+        self.on_drained.set(release);
+        // A leave that hit zero before the release was parked found nothing to
+        // run; run it here. The slot hands it out once, so a leave racing this
+        // check cannot run it twice.
+        if self.count() == 0 {
+            self.on_drained.run();
         }
     }
 
@@ -1165,6 +1221,67 @@ mod tests {
             .await
             .expect("the last leave after close wakes the drain")
             .unwrap();
+    }
+
+    fn counting_release(runs: &Arc<AtomicU64>) -> Box<dyn FnOnce() + Send> {
+        let runs = Arc::clone(runs);
+        Box::new(move || {
+            runs.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn a_release_parked_with_nothing_in_flight_runs_at_once_and_closes_admission() {
+        let a = Arc::new(Activity::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        a.release_when_drained(counting_release(&runs));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(RequestGuard::admit(Arc::clone(&a)).is_none());
+    }
+
+    #[test]
+    fn a_parked_release_waits_for_the_last_admitted_work_and_runs_once() {
+        let a = Arc::new(Activity::new());
+        let runs = Arc::new(AtomicU64::new(0));
+        let request = RequestGuard::admit(Arc::clone(&a)).unwrap();
+        // Work an admitted request started, still running on the blocking pool.
+        let task = RequestGuard::new(Arc::clone(&a));
+
+        a.release_when_drained(counting_release(&runs));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "work is still in flight");
+        assert!(RequestGuard::admit(Arc::clone(&a)).is_none());
+
+        drop(request);
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "a keyed task remains");
+        drop(task);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the last leave releases");
+
+        // Later work an admitted request still starts does not run it again.
+        drop(RequestGuard::new(Arc::clone(&a)));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// The last leave and the parking race from two threads; the release
+    /// runs exactly once whichever side wins.
+    #[test]
+    fn a_release_parked_while_the_last_work_leaves_runs_exactly_once() {
+        for _ in 0..200 {
+            let a = Arc::new(Activity::new());
+            let runs = Arc::new(AtomicU64::new(0));
+            let task = RequestGuard::new(Arc::clone(&a));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let leaver = std::thread::spawn({
+                let barrier = Arc::clone(&barrier);
+                move || {
+                    barrier.wait();
+                    drop(task);
+                }
+            });
+            barrier.wait();
+            a.release_when_drained(counting_release(&runs));
+            leaver.join().unwrap();
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
