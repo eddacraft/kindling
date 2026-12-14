@@ -28,6 +28,7 @@ on:
       - 'rust-toolchain.toml'
       - 'install.sh'
       - 'scripts/publish.sh'
+      - 'scripts/check-yanked.mjs'
       - '.github/workflows/rust.yml'
       # Markdown is not read by any job here (no doctests embed it, the plugin
       # tests do not load commands/*.md), so markdown-only changes skip this
@@ -60,6 +61,7 @@ on:
       - 'rust-toolchain.toml'
       - 'install.sh'
       - 'scripts/publish.sh'
+      - 'scripts/check-yanked.mjs'
       - '.github/workflows/rust.yml'
       # Markdown is not read by any job here (no doctests embed it, the plugin
       # tests do not load commands/*.md), so markdown-only changes skip this

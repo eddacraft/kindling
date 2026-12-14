@@ -347,15 +347,38 @@ struct PublishRun {
     out: Output,
     cargo_calls: Vec<String>,
     sleep_calls: Vec<String>,
+    node_calls: Vec<String>,
+    /// `node` and `cargo` in the order publish.sh invoked them.
+    order: Vec<String>,
 }
 
+/// The yanked-crate check passes (GH-584).
+const YANK_CHECK_OK: &str = "printf 'check-yanked: ok\\n'\nexit 0\n";
+
 fn run_publish(cargo_body: &str, extra_env: &[(&str, &str)]) -> PublishRun {
+    run_publish_with(cargo_body, YANK_CHECK_OK, extra_env)
+}
+
+fn run_publish_with(cargo_body: &str, node_body: &str, extra_env: &[(&str, &str)]) -> PublishRun {
     let tmp = tempfile::tempdir().unwrap();
     let stub_dir = tmp.path().join("stub");
     fs::create_dir_all(&stub_dir).unwrap();
     let cargo_log = tmp.path().join("cargo.log");
     let sleep_log = tmp.path().join("sleep.log");
-    write_exec(&stub_dir.join("cargo"), &cargo_stub(cargo_body));
+    let node_log = tmp.path().join("node.log");
+    let order_log = tmp.path().join("order.log");
+    write_exec(
+        &stub_dir.join("cargo"),
+        &cargo_stub(&format!(
+            "printf 'cargo\\n' >> \"$ORDER_LOG\"\n{cargo_body}"
+        )),
+    );
+    write_exec(
+        &stub_dir.join("node"),
+        &format!(
+            "#!/bin/sh\nprintf 'node\\n' >> \"$ORDER_LOG\"\nprintf '%s\\n' \"$*\" >> \"$NODE_LOG\"\n{node_body}"
+        ),
+    );
     write_exec(
         &stub_dir.join("sleep"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SLEEP_LOG\"\nexit 0\n",
@@ -367,6 +390,8 @@ fn run_publish(cargo_body: &str, extra_env: &[(&str, &str)]) -> PublishRun {
         .env("PATH", path)
         .env("CARGO_LOG", &cargo_log)
         .env("SLEEP_LOG", &sleep_log)
+        .env("NODE_LOG", &node_log)
+        .env("ORDER_LOG", &order_log)
         .env("INDEX_WAIT", "0");
     if !extra_env.iter().any(|(key, _)| *key == "DRY_RUN") {
         command.env("DRY_RUN", "1");
@@ -387,6 +412,8 @@ fn run_publish(cargo_body: &str, extra_env: &[(&str, &str)]) -> PublishRun {
         out,
         cargo_calls: read_lines(&cargo_log),
         sleep_calls: read_lines(&sleep_log),
+        node_calls: read_lines(&node_log),
+        order: read_lines(&order_log),
     }
 }
 
@@ -556,4 +583,61 @@ exit 0
         .collect::<Vec<_>>();
     assert_eq!(second.cargo_calls, expected);
     assert!(combined(&second.out).contains("done."));
+}
+
+// GH-584: publish.sh refuses to publish while Cargo.lock pins a yanked
+// crates.io version. The check itself is tested in scripts/test_check_yanked.mjs.
+
+fn expected_yank_check_call() -> String {
+    let root = workspace_root();
+    format!(
+        "{} --lockfile {}",
+        root.join("scripts/check-yanked.mjs").display(),
+        root.join("Cargo.lock").display()
+    )
+}
+
+const YANK_CHECK_FAILS: &str = "printf 'yanked: pin-project-lite 0.2.17\\n' >&2\nexit 1\n";
+
+#[test]
+fn publish_dry_run_checks_for_yanked_crates_before_cargo() {
+    let run = run_publish(&successful_cargo(), &[]);
+    assert!(run.out.status.success(), "{}", combined(&run.out));
+    assert_eq!(run.node_calls, vec![expected_yank_check_call()]);
+    assert_eq!(run.order, vec!["node", "cargo"]);
+}
+
+#[test]
+fn real_publish_checks_for_yanked_crates_before_the_first_crate() {
+    let run = run_publish(&successful_cargo(), &[("DRY_RUN", "0")]);
+    assert!(run.out.status.success(), "{}", combined(&run.out));
+    assert_eq!(run.node_calls, vec![expected_yank_check_call()]);
+    assert_eq!(run.order.first().map(String::as_str), Some("node"));
+    assert_eq!(run.order.iter().filter(|c| *c == "node").count(), 1);
+}
+
+#[test]
+fn a_yanked_crate_stops_the_dry_run_before_cargo() {
+    let run = run_publish_with(&successful_cargo(), YANK_CHECK_FAILS, &[]);
+    assert_eq!(run.out.status.code(), Some(1), "{}", combined(&run.out));
+    assert!(run.cargo_calls.is_empty(), "{:?}", run.cargo_calls);
+    let text = combined(&run.out);
+    assert!(text.contains("yanked: pin-project-lite 0.2.17"), "{text}");
+    assert!(!text.contains("done."), "{text}");
+}
+
+#[test]
+fn a_yanked_crate_stops_the_real_publish_before_any_crate_or_sleep() {
+    let run = run_publish_with(&successful_cargo(), YANK_CHECK_FAILS, &[("DRY_RUN", "0")]);
+    assert_eq!(run.out.status.code(), Some(1), "{}", combined(&run.out));
+    assert!(run.cargo_calls.is_empty(), "{:?}", run.cargo_calls);
+    assert!(run.sleep_calls.is_empty(), "{:?}", run.sleep_calls);
+}
+
+#[test]
+fn an_unconfirmed_yank_check_also_stops_publishing() {
+    let body = "printf 'check-yanked: could not confirm 1 version(s).\\n' >&2\nexit 2\n";
+    let run = run_publish_with(&successful_cargo(), body, &[("DRY_RUN", "0")]);
+    assert_eq!(run.out.status.code(), Some(2), "{}", combined(&run.out));
+    assert!(run.cargo_calls.is_empty(), "{:?}", run.cargo_calls);
 }

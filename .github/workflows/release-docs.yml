@@ -13,6 +13,8 @@ on:
       - 'scripts/release.mjs'
       - 'scripts/test_release.mjs'
       - 'scripts/publish.sh'
+      - 'scripts/check-yanked.mjs'
+      - 'scripts/test_check_yanked.mjs'
       - 'crates/kindling/tests/release_scripts.rs'
       - 'rust-toolchain.toml'
       - '.github/workflows/apfs-benchmark.yml'
@@ -29,6 +31,8 @@ on:
       - 'scripts/release.mjs'
       - 'scripts/test_release.mjs'
       - 'scripts/publish.sh'
+      - 'scripts/check-yanked.mjs'
+      - 'scripts/test_check_yanked.mjs'
       - 'crates/kindling/tests/release_scripts.rs'
       - 'rust-toolchain.toml'
       - '.github/workflows/apfs-benchmark.yml'
@@ -48,6 +52,8 @@ jobs:
           node-version-file: '.nvmrc'
       - name: Test the Node release evidence preflight
         run: node --test scripts/test_release.mjs
+      - name: Test the yanked-crate publish check
+        run: node --test scripts/test_check_yanked.mjs
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test release process scripts

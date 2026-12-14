@@ -26,12 +26,18 @@
 #     `printf '%s' "$TOKEN" | cargo login` (or set CARGO_REGISTRY_TOKEN).
 #   * A clean, committed tree on the release commit/tag.
 #   * `scripts/sync-vendored-schema.sh` already run (CI enforces no drift).
+#   * Node.js on PATH and network access to https://index.crates.io/ for the
+#     yanked-crate check below.
 #
 # Usage:
 #   scripts/publish.sh            # real publish, pausing between crates
 #   DRY_RUN=1 scripts/publish.sh  # one workspace dry-run, no publish or sleep
 #
 # Notes:
+#   * Both modes first run `scripts/check-yanked.mjs` (GH-584), which fails if
+#     Cargo.lock pins a crates.io version that has been yanked, or if it can't
+#     confirm one isn't. Nothing is published or dry-run until it passes; fix
+#     it with `cargo update -p <crate>`. There is no override.
 #   * crates.io needs a short moment to index a freshly published crate before
 #     the next (dependent) crate can resolve it. We pause between publishes.
 #     A real run has no checkpoint or skip behavior: if a dependent publish
@@ -60,9 +66,16 @@ kindling-runtime
 eddacraft-kindling
 "
 
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+# Run from the workspace root, so the yanked-crate check and cargo read the
+# same Cargo.lock whatever directory the script is started from.
+cd "$ROOT"
 DRY_RUN="${DRY_RUN:-0}"
 # Seconds to wait after a successful publish for crates.io to index it.
 INDEX_WAIT="${INDEX_WAIT:-20}"
+
+printf '==> node scripts/check-yanked.mjs\n'
+node "$ROOT/scripts/check-yanked.mjs" --lockfile "$ROOT/Cargo.lock"
 
 if [ "$DRY_RUN" = "1" ]; then
   printf '==> cargo publish --dry-run --workspace --exclude kindling-bench\n'
