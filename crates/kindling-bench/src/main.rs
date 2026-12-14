@@ -80,7 +80,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                      Data and the release gate:\n\
                        --data-dir PATH        create each group's temporary home under PATH\n\
                        --runs N               with --only-group keyed-durable: run N times and\n\
-                                              evaluate the ext4 gate (exit 2 on fail or tmpfs)"
+                                              evaluate the ext4 gate (exit 2 on fail or tmpfs);\n\
+                                              with --isolated-process each run is a fresh child"
                 );
                 return Ok(());
             }
@@ -104,9 +105,16 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         let mut results = Vec::with_capacity(runs);
         for _ in 0..runs {
-            results.push(
-                workloads::run_group_with(profile.clone(), KEYED_DURABLE_GROUP, &opts).await?,
-            );
+            // Isolated samples must come from a fresh process per repetition,
+            // not from this one (GH-506).
+            results.push(match opts.mode {
+                MeasurementMode::InProcess => {
+                    workloads::run_group_with(profile.clone(), KEYED_DURABLE_GROUP, &opts).await?
+                }
+                MeasurementMode::IsolatedChild => {
+                    workloads::run_group_isolated(&profile, KEYED_DURABLE_GROUP, &opts)?
+                }
+            });
         }
         let verdict = gate::evaluate(&results)?;
         let report = serde_json::json!({

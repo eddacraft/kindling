@@ -37,6 +37,10 @@ pub struct ResourceSummary {
     /// `in-process` shares the harness process across groups; `isolated-child`
     /// runs each group in a fresh process so RSS/threads/FDs are per-group.
     pub measurement_scope: String,
+    /// The process that took the samples. Isolated runs report a different
+    /// process for every group or repetition; in-process runs share the
+    /// harness's (GH-506).
+    pub process_id: Option<u32>,
     pub rss_start_mib: Option<f64>,
     pub rss_end_mib: Option<f64>,
     pub peak_rss_mib: Option<f64>,
@@ -167,6 +171,7 @@ impl ResourceSampler {
             platform: std::env::consts::OS.to_string(),
             available: self.before.rss_kib.is_some(),
             measurement_scope: self.measurement_scope.to_string(),
+            process_id: Some(std::process::id()),
             rss_start_mib,
             rss_end_mib,
             peak_rss_mib,
