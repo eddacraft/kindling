@@ -53,7 +53,10 @@
 //! request decoding so an incomplete request body cannot pin an activity guard
 //! forever, refuses any undecoded or later request with `503`, and waits for
 //! already-admitted database work to finish. Only then does it remove the
-//! socket or port file and release the lock.
+//! socket or port file and release the lock. A caller that drops the serve
+//! future instead (an outer timeout, a `select!`, an aborted task) closes
+//! admission the same way, and the lock and socket or port file are still kept
+//! until that admitted work finishes.
 //!
 //! # Abandoned session capsules
 //!
@@ -390,6 +393,11 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
 /// releases the lock and the socket or port file. Connections still open
 /// [`CONNECTION_DRAIN`] after a shutdown request are left to close on their
 /// own; in-flight work is still waited for.
+///
+/// Dropping the returned future before it completes stops admitting requests
+/// at once, but does not release ownership early: the lock, PID file and
+/// socket or port file stay until already-admitted database work finishes,
+/// even though the future is gone.
 pub async fn serve_with_options(
     config: ServerConfig,
     options: ServeOptions,
@@ -413,7 +421,13 @@ async fn serve_with_state(
     if config.transport == Transport::Tcp {
         tcp::prepare_rendezvous(&config.port_path)?;
     }
-    let _pid_guard = acquire_pid_lock(&config.pid_path)?;
+    // Declared before everything serve spawns, so it drops last: a caller
+    // that drops this future mid-drain still releases nothing until admitted
+    // work finishes (GH-520).
+    let mut ownership = ServeOwnership::new(
+        acquire_pid_lock(&config.pid_path)?,
+        state.activity().clone(),
+    );
     // One id per serve call, minted once this call owns the lock, so a daemon
     // that loses the lock race never has one (KINTEG-016).
     let instance: Option<Arc<str>> = mint_instance_id().map(Arc::from);
@@ -439,13 +453,114 @@ async fn serve_with_state(
     match config.transport {
         #[cfg(unix)]
         Transport::Uds => {
-            // Socket cleanup happens inside `serve_on_uds`, and only for the
-            // inode that was bound. The PID guard removes the PID file on drop.
-            serve_on_uds(&config, app, state.activity().clone(), &control).await
+            // `serve_on_uds` hands the bound socket to `ownership`, which
+            // unlinks only that inode, then removes the PID file and releases
+            // the lock.
+            serve_on_uds(
+                &config,
+                app,
+                state.activity().clone(),
+                &control,
+                &mut ownership,
+            )
+            .await
         }
         Transport::Tcp => {
             let secret = tcp_secret.expect("TCP transport always has an auth secret");
-            serve_on_tcp(&config, app, state.activity().clone(), &secret, &control).await
+            serve_on_tcp(
+                &config,
+                app,
+                state.activity().clone(),
+                &secret,
+                &control,
+                &mut ownership,
+            )
+            .await
+        }
+    }
+}
+
+/// One serve call's daemon ownership: the PID lock, plus the rendezvous files
+/// (socket, or port and token files) to remove before the lock is released.
+///
+/// The lock must outlive every database operation the daemon admitted, so no
+/// new daemon opens the database while an old commit is still running. On the
+/// normal path serve has already waited for that work, and dropping this
+/// releases at once. If the caller drops the serve future first (an outer
+/// timeout, a `select!`, an aborted task), the drop closes admission and parks
+/// the release on the [`state::Activity`] tracker, and the last in-flight
+/// request or keyed task to finish runs it (GH-520).
+struct ServeOwnership {
+    activity: Arc<state::Activity>,
+    release: Option<OwnershipRelease>,
+}
+
+impl ServeOwnership {
+    fn new(pid_guard: PidGuard, activity: Arc<state::Activity>) -> Self {
+        Self {
+            activity,
+            release: Some(OwnershipRelease {
+                rendezvous: Vec::new(),
+                _pid_guard: pid_guard,
+            }),
+        }
+    }
+
+    /// Remove `rendezvous` when ownership is released, before the lock.
+    fn remove_on_release(&mut self, rendezvous: Rendezvous) {
+        if let Some(release) = self.release.as_mut() {
+            release.rendezvous.push(rendezvous);
+        }
+    }
+}
+
+impl Drop for ServeOwnership {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            self.activity
+                .release_when_drained(Box::new(move || drop(release)));
+        }
+    }
+}
+
+/// Removes the rendezvous files on drop. The PID guard is dropped after that
+/// (fields drop after `drop` runs), so the lock is released last.
+struct OwnershipRelease {
+    rendezvous: Vec<Rendezvous>,
+    _pid_guard: PidGuard,
+}
+
+impl Drop for OwnershipRelease {
+    fn drop(&mut self) {
+        for rendezvous in self.rendezvous.drain(..) {
+            rendezvous.remove();
+        }
+    }
+}
+
+/// A file through which clients find this daemon.
+enum Rendezvous {
+    /// The UDS path. Unlinked only while it is still the socket that was
+    /// bound; a replacement (a regular file, another socket) is left alone.
+    #[cfg(unix)]
+    Socket {
+        path: std::path::PathBuf,
+        bound: Option<BoundSocket>,
+    },
+    /// The TCP port or token file, removed best-effort.
+    File(std::path::PathBuf),
+}
+
+impl Rendezvous {
+    fn remove(self) {
+        match self {
+            #[cfg(unix)]
+            Self::Socket { path, bound } => {
+                let _ = remove_unix_socket(&path, bound);
+            }
+            Self::File(path) => {
+                let _ = remove_path_if_exists(&path);
+            }
         }
     }
 }
@@ -454,10 +569,11 @@ async fn serve_with_state(
 /// [`CONNECTION_DRAIN`] after a stop trigger. Then cut off any still-decoding
 /// requests and wait for admitted database work and keyed tasks to finish.
 ///
-/// Keyed work keeps running on the blocking pool after its client leaves. The
-/// caller releases the socket or port file, and then the PID lock, only after
-/// this returns, so no new daemon opens the database while an old commit is
-/// still running.
+/// Keyed work keeps running on the blocking pool after its client leaves.
+/// [`ServeOwnership`] removes the socket or port file, and then releases the
+/// PID lock, only after that work drains, so no new daemon opens the database
+/// while an old commit is still running. It does so whether this returns or
+/// the serve future is dropped first.
 async fn run_until_drained<F>(
     server: F,
     activity: &state::Activity,
@@ -520,6 +636,7 @@ async fn serve_on_uds(
     app: Router,
     activity: Arc<state::Activity>,
     control: &ServeControl,
+    ownership: &mut ServeOwnership,
 ) -> Result<(), ServerError> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
@@ -542,10 +659,16 @@ async fn serve_on_uds(
     }
 
     let listener = UnixListener::bind(&config.socket_path)?;
+    let bound = unix_socket_identity(&config.socket_path).ok().flatten();
+    // From here on the socket is removed with ownership: on return, on error,
+    // and when this future is dropped (after admitted work drains).
+    ownership.remove_on_release(Rendezvous::Socket {
+        path: config.socket_path.clone(),
+        bound,
+    });
     // Restrict the socket to the owning user (0600) after bind, before serving.
     std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
 
-    let bound = unix_socket_identity(&config.socket_path).ok().flatten();
     control.mark_ready();
     let idle_timeout = config.idle_timeout;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -557,12 +680,7 @@ async fn serve_on_uds(
             stop_tx,
         ))
         .into_future();
-    let serve_result = run_until_drained(server, &activity, stop_rx).await;
-
-    // Unlink only the socket we bound. If the path was replaced after bind
-    // (a regular file, or a different socket), leave the replacement alone.
-    let _ = remove_unix_socket(&config.socket_path, bound);
-    serve_result?;
+    run_until_drained(server, &activity, stop_rx).await?;
     Ok(())
 }
 
@@ -579,6 +697,7 @@ async fn serve_on_tcp(
     activity: Arc<state::Activity>,
     secret: &str,
     control: &ServeControl,
+    ownership: &mut ServeOwnership,
 ) -> Result<(), ServerError> {
     use tokio::net::TcpListener;
 
@@ -588,10 +707,12 @@ async fn serve_on_tcp(
     // The client can authenticate the TLS peer as soon as it discovers the port.
     let token_path = token_path_for(&config.port_path);
     tcp::publish_credentials(&token_path, credentials.as_bytes())?;
-    if let Err(err) = std::fs::write(&config.port_path, port.to_string()) {
-        let _ = remove_path_if_exists(&token_path);
-        return Err(err.into());
-    }
+    // Both side-channel files go with ownership from here on, mirroring the
+    // UDS socket. The port file is registered before it is written, so a
+    // failed or partial write is cleaned up too.
+    ownership.remove_on_release(Rendezvous::File(token_path));
+    ownership.remove_on_release(Rendezvous::File(config.port_path.clone()));
+    std::fs::write(&config.port_path, port.to_string())?;
     let listener = tcp::TlsListener::new(listener, acceptor);
     control.mark_ready();
 
@@ -605,13 +726,7 @@ async fn serve_on_tcp(
             stop_tx,
         ))
         .into_future();
-    let serve_result = run_until_drained(server, &activity, stop_rx).await;
-
-    // Best-effort cleanup of both side-channel files; mirrors the UDS socket
-    // cleanup.
-    let _ = remove_path_if_exists(&config.port_path);
-    let _ = remove_path_if_exists(&token_path);
-    serve_result?;
+    run_until_drained(server, &activity, stop_rx).await?;
     Ok(())
 }
 
@@ -1129,6 +1244,151 @@ mod tests {
             1,
             "after serve returns the pass closes nothing more"
         );
+    }
+
+    /// Wait up to five seconds for `acquire_pid_lock` to succeed.
+    #[cfg(unix)]
+    async fn acquire_within_budget(pid_path: &std::path::Path) -> PidGuard {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match acquire_pid_lock(pid_path) {
+                Ok(guard) => return guard,
+                Err(ServerError::AlreadyRunning(_)) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("ownership was never released: {err}"),
+            }
+        }
+    }
+
+    /// GH-520: a caller that drops the serve future (an outer timeout, a
+    /// `select!`, or an aborted task) while admitted database work is still
+    /// running on the blocking pool must not release ownership early. The
+    /// lock, PID file and socket stay until that work drains, so no new daemon
+    /// can open the database under it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_serve_keeps_ownership_until_admitted_db_work_drains() {
+        use std::sync::mpsc;
+
+        let home = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let state = AppState::new(home.path().to_path_buf()).with_read_hook(Arc::new(move || {
+            let _ = entered_tx.lock().unwrap().send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+        }));
+        let config = test_config(home.path(), Duration::from_secs(3600));
+        let socket = config.socket_path.clone();
+        let pid_path = config.pid_path.clone();
+        let server = tokio::spawn(serve_with_state(
+            config,
+            state.clone(),
+            ServeControl::default(),
+        ));
+        wait_for_socket(&socket).await;
+
+        // A read enters the database and stalls there, on the blocking pool.
+        let read = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                request_within(
+                    &socket,
+                    "POST",
+                    "/v1/retrieve",
+                    Some(serde_json::json!({ "query": "alpha", "scopeIds": {} })),
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the read never reached the database");
+        })
+        .await
+        .unwrap();
+
+        // The caller cancels serve before the drain completes.
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        // Let any release that runs on drop settle before checking.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert!(
+            matches!(
+                acquire_pid_lock(&pid_path),
+                Err(ServerError::AlreadyRunning(_))
+            ),
+            "the lock must stay held while admitted database work runs"
+        );
+        assert!(pid_path.exists(), "the PID file must stay with the lock");
+        assert!(socket.exists(), "the socket must stay until the drain");
+
+        // Once the work finishes, ownership is released and the socket goes.
+        release_tx.send(()).unwrap();
+        let guard = acquire_within_budget(&pid_path).await;
+        assert!(!socket.exists(), "the released daemon removes its socket");
+        assert_eq!(state.activity().in_flight(), 0);
+        drop(guard);
+        // The connection may or may not deliver the response once serve is
+        // gone; only ownership matters here.
+        read.abort();
+        let _ = read.await;
+    }
+
+    /// The TCP side-channel files go with ownership too: a dropped ownership
+    /// with work in flight keeps the lock, port file and token file, and the
+    /// last leave removes the files before it releases the lock.
+    #[test]
+    fn dropped_ownership_keeps_rendezvous_files_and_lock_until_work_drains() {
+        let home = tempfile::tempdir().unwrap();
+        let pid_path = home.path().join("k.pid");
+        let port_path = home.path().join("k.port");
+        let token_path = token_path_for(&port_path);
+        std::fs::write(&port_path, "1").unwrap();
+        std::fs::write(&token_path, "t").unwrap();
+
+        let state = AppState::new(home.path().to_path_buf());
+        let activity = Arc::clone(state.activity());
+        let mut ownership =
+            ServeOwnership::new(acquire_pid_lock(&pid_path).unwrap(), Arc::clone(&activity));
+        ownership.remove_on_release(Rendezvous::File(token_path.clone()));
+        ownership.remove_on_release(Rendezvous::File(port_path.clone()));
+
+        let work = state::RequestGuard::new(Arc::clone(&activity));
+        drop(ownership);
+        assert!(matches!(
+            acquire_pid_lock(&pid_path),
+            Err(ServerError::AlreadyRunning(_))
+        ));
+        assert!(pid_path.exists() && port_path.exists() && token_path.exists());
+
+        drop(work);
+        assert!(!port_path.exists() && !token_path.exists() && !pid_path.exists());
+        drop(acquire_pid_lock(&pid_path).expect("released after the drain"));
+    }
+
+    /// With nothing in flight (the normal path, after `run_until_drained`)
+    /// dropping ownership releases at once.
+    #[test]
+    fn dropped_ownership_with_nothing_in_flight_releases_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let pid_path = home.path().join("k.pid");
+        let state = AppState::new(home.path().to_path_buf());
+        let ownership = ServeOwnership::new(
+            acquire_pid_lock(&pid_path).unwrap(),
+            Arc::clone(state.activity()),
+        );
+        drop(ownership);
+        assert!(!pid_path.exists());
+        drop(acquire_pid_lock(&pid_path).expect("released at once"));
     }
 
     /// A cancelled state runs no hourly pass either.
