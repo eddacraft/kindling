@@ -13,19 +13,23 @@
 //! not a JSON object is rejected. Keys that are not known fields are skipped
 //! unread, so their values are never parsed or held in memory.
 //!
-//! A tool's result (`tool_result`, `tool_response`) is decoded only when
-//! capture reads it, which is for Bash alone (see
-//! [`tool_reads_result`]). The tool name can come after the result in the
-//! object, so the result is first held as raw JSON text, scanned the way an
-//! unknown key is skipped, and decoded once the whole object has been read.
-//! Every other tool's result is dropped undecoded and reads as absent, so a
-//! result that is valid JSON but that `serde_json::Value` cannot hold (nested
-//! past the recursion limit, an out-of-range number, a lone surrogate) no
-//! longer costs the event (#511). A Bash result that cannot be decoded is
-//! treated like a wrong-typed field: absent, and reported.
+//! There are two ways in. The public `Deserialize` impl works with any
+//! deserializer and decodes a tool's result (`tool_result`, `tool_response`)
+//! as arbitrary JSON, so a result that `serde_json::Value` cannot hold fails
+//! the parse. The binary reads stdin through the crate-private
+//! [`HookInput::deserialize_lenient`] instead, which is specific to
+//! `serde_json`: it first holds each result as raw JSON text, found with the
+//! same non-recursive scan that skips an unknown key, and decodes it once the
+//! object has been read. A result that is valid JSON but that `Value` cannot
+//! hold (nested past the recursion limit, an out-of-range number, a lone
+//! surrogate) then reads as absent instead of costing the event (#511). It is
+//! reported only when capture reads the result, which is for Bash alone (see
+//! [`tool_reads_result`]). Any payload the public impl accepts reads the same
+//! through both.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -111,11 +115,8 @@ impl HookType {
 /// The `Deserialize` impl is lenient for every caller. Unknown keys are
 /// skipped unread, whatever their value. A known key whose value has an
 /// unexpected JSON type is ignored, and `null` reads as absent. A known key
-/// that appears more than once takes its last value. A tool result is
-/// decoded only when the tool is Bash, and one that cannot be decoded is
-/// ignored. Deserializing anything other than a JSON object (or map) fails.
-/// The tool-result keys are read through `serde_json`'s raw-value support, so
-/// a payload carrying one must come from a `serde_json` deserializer.
+/// that appears more than once takes its last value. Deserializing anything
+/// other than a JSON object (or map) fails.
 #[derive(Debug, Clone, Default)]
 pub struct HookInput {
     /// `context.session_id`. Read through [`HookInput::session_key`] for
@@ -129,13 +130,10 @@ pub struct HookInput {
     /// `context.tool_input` — an object of tool arguments.
     pub tool_input: Option<Value>,
     /// `context.tool_result` — arbitrary JSON (success case, legacy key).
-    /// Deserialized only for a tool whose result capture reads (Bash); absent
-    /// for every other tool.
     pub tool_result: Option<Value>,
     /// `context.tool_response` — the success-case result as Claude Code sends
     /// it in PostToolUse. Read through [`HookInput::result`], which prefers
-    /// `tool_result` when both are present. Deserialized only for a tool whose
-    /// result capture reads (Bash); absent for every other tool.
+    /// `tool_result` when both are present.
     pub tool_response: Option<Value>,
     /// `context.tool_use_id` — Claude Code's id for one tool call
     /// (PostToolUse, PostToolUseFailure).
@@ -177,7 +175,8 @@ pub struct HookInput {
 
 impl<'de> Deserialize<'de> for HookInput {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self::deserialize_lenient(deserializer)?.0)
+        let known = deserializer.deserialize_map(KnownFieldsVisitor::<Value>::new())?;
+        Ok(Self::from_known_fields(known).0)
     }
 }
 
@@ -206,33 +205,63 @@ const KNOWN_KEYS: [&str; 20] = [
     "source",
 ];
 
-/// The known keys that hold a tool's result. Their values are held as raw
-/// JSON text until the tool name is known; see the module docs.
+/// The known keys that hold a tool's result. Each entry point chooses how
+/// their values are held while the object is read; see the module docs.
 const RESULT_KEYS: [&str; 2] = ["tool_result", "tool_response"];
 
+/// How a tool result is held while the payload object is read.
+trait HeldResult: DeserializeOwned {
+    /// The result as arbitrary JSON, or `None` when `Value` cannot hold it.
+    fn decode(self) -> Option<Value>;
+}
+
+/// The public `Deserialize`: decoded as it is read, with any deserializer. A
+/// result that cannot be decoded fails the parse.
+impl HeldResult for Value {
+    fn decode(self) -> Option<Value> {
+        Some(self)
+    }
+}
+
+/// The binary's stdin parse: held as raw JSON text, which serde_json finds
+/// with the same non-recursive scan it uses to skip a value, so any valid JSON
+/// is accepted here, however deep. Decoded once the object has been read.
+impl HeldResult for Box<RawValue> {
+    fn decode(self) -> Option<Value> {
+        serde_json::from_str(self.get()).ok()
+    }
+}
+
 /// The known keys of a payload object as read in one pass: the tool results
-/// as raw JSON text, every other known key decoded.
-#[derive(Default)]
-struct KnownFields {
+/// held as `R`, every other known key decoded.
+struct KnownFields<R> {
     values: Map<String, Value>,
-    results: BTreeMap<String, Box<RawValue>>,
+    results: BTreeMap<String, R>,
 }
 
 /// Collects the values of the known keys of a payload object (last value wins)
-/// and skips every other key with [`IgnoredAny`]. A tool result is captured
-/// as [`RawValue`]: serde_json finds its end with the same non-recursive scan
-/// it uses to skip a value, so any valid JSON is accepted here, however deep.
-struct KnownFieldsVisitor;
+/// and skips every other key with [`IgnoredAny`]. Tool results are held as
+/// `R` (see [`HeldResult`]).
+struct KnownFieldsVisitor<R>(PhantomData<R>);
 
-impl<'de> Visitor<'de> for KnownFieldsVisitor {
-    type Value = KnownFields;
+impl<R> KnownFieldsVisitor<R> {
+    fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<'de, R: HeldResult> Visitor<'de> for KnownFieldsVisitor<R> {
+    type Value = KnownFields<R>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a map")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut known = KnownFields::default();
+        let mut known = KnownFields {
+            values: Map::new(),
+            results: BTreeMap::new(),
+        };
         while let Some(key) = map.next_key::<String>()? {
             if RESULT_KEYS.contains(&key.as_str()) {
                 known.results.insert(key, map.next_value()?);
@@ -247,36 +276,43 @@ impl<'de> Visitor<'de> for KnownFieldsVisitor {
 }
 
 impl HookInput {
-    /// Deserialize a hook payload, returning the input and the names of the
-    /// known fields that were ignored because their value had an unexpected
-    /// JSON type, or, for a Bash result, could not be decoded. Unknown keys
-    /// are skipped unread; a missing or `null` field, or a result the tool
-    /// does not read, is simply absent and is not reported.
-    pub(crate) fn deserialize_lenient<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<(Self, Vec<&'static str>), D::Error> {
-        let known = deserializer.deserialize_map(KnownFieldsVisitor)?;
+    /// Parse the binary's stdin payload, returning the input and the names of
+    /// the known fields that were ignored because their value had an
+    /// unexpected JSON type, or, for a tool whose result capture reads (Bash),
+    /// because the result could not be decoded. Unknown keys are skipped
+    /// unread; a missing or `null` field, or an undecodable result the tool
+    /// does not read, is simply absent and is not reported. A payload the
+    /// public `Deserialize` accepts gives the same `HookInput` here.
+    pub(crate) fn deserialize_lenient<'de, R: serde_json::de::Read<'de>>(
+        deserializer: &mut serde_json::Deserializer<R>,
+    ) -> Result<(Self, Vec<&'static str>), serde_json::Error> {
+        let known = deserializer.deserialize_map(KnownFieldsVisitor::<Box<RawValue>>::new())?;
         Ok(Self::from_known_fields(known))
     }
 
     /// Read the known fields of a payload one by one. See
     /// [`HookInput::deserialize_lenient`].
-    fn from_known_fields(known: KnownFields) -> (Self, Vec<&'static str>) {
+    fn from_known_fields<R: HeldResult>(known: KnownFields<R>) -> (Self, Vec<&'static str>) {
         let mut fields = LenientFields {
             object: known.values,
             results: known.results,
             ignored: Vec::new(),
         };
-        // The tool name decides whether the result is decoded. A missing or
-        // wrong-typed name maps to the `unknown` tool, which does not read it.
-        let tool_name: Option<String> = fields.take("tool_name");
-        let reads_result = tool_name.as_deref().is_some_and(tool_reads_result);
+        // An undecodable result is reported only when capture would read it.
+        // A missing or wrong-typed name maps to the `unknown` tool, which
+        // does not. The name is only peeked at here, so the ignored fields
+        // are still recorded in field order.
+        let reads_result = fields
+            .object
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(tool_reads_result);
         // No `..Default::default()` here, on purpose: a new `HookInput`
         // field that is not read from the payload is a compile error.
         let input = Self {
             session_id: fields.take("session_id"),
             cwd: fields.take("cwd").unwrap_or_default(),
-            tool_name,
+            tool_name: fields.take("tool_name"),
             tool_input: fields.take_value("tool_input"),
             tool_result: fields.take_result("tool_result", reads_result),
             tool_response: fields.take_result("tool_response", reads_result),
@@ -301,13 +337,13 @@ impl HookInput {
 
 /// A payload object being read one typed field at a time, recording the keys
 /// whose values did not have the expected type.
-struct LenientFields {
+struct LenientFields<R> {
     object: Map<String, Value>,
-    results: BTreeMap<String, Box<RawValue>>,
+    results: BTreeMap<String, R>,
     ignored: Vec<&'static str>,
 }
 
-impl LenientFields {
+impl<R: HeldResult> LenientFields<R> {
     /// Take `key` as a `T`. Missing or `null` → `None`; a value that does not
     /// deserialize as `T` → `None`, with `key` recorded as ignored.
     fn take<T: DeserializeOwned>(&mut self, key: &'static str) -> Option<T> {
@@ -325,21 +361,18 @@ impl LenientFields {
         self.object.remove(key).filter(|value| !value.is_null())
     }
 
-    /// Take the tool result held raw under `key`. When the tool does not read
-    /// its result it is dropped undecoded → `None`. Otherwise it is decoded as
-    /// arbitrary JSON: `null` → `None`; JSON that `Value` cannot hold (too
-    /// deep, an out-of-range number, a lone surrogate) → `None`, with `key`
-    /// recorded as ignored.
-    fn take_result(&mut self, key: &'static str, read: bool) -> Option<Value> {
-        let raw = self.results.remove(key)?;
-        if !read {
-            return None;
-        }
-        match serde_json::from_str(raw.get()) {
-            Ok(Value::Null) => None,
-            Ok(value) => Some(value),
-            Err(_) => {
-                self.ignored.push(key);
+    /// Take the tool result held under `key` as arbitrary JSON. Missing or
+    /// `null` → `None`. JSON that `Value` cannot hold (too deep, an
+    /// out-of-range number, a lone surrogate) → `None`, with `key` recorded as
+    /// ignored when the tool reads its result (`report`).
+    fn take_result(&mut self, key: &'static str, report: bool) -> Option<Value> {
+        match self.results.remove(key)?.decode() {
+            Some(Value::Null) => None,
+            Some(value) => Some(value),
+            None => {
+                if report {
+                    self.ignored.push(key);
+                }
                 None
             }
         }
@@ -450,16 +483,6 @@ mod tests {
         fields
     }
 
-    /// The marker value `every_field_is_read_from_its_key` sets for a field.
-    /// The tool name is Bash, the tool whose result is read, so the result
-    /// fields are decoded too.
-    fn marker(name: &str) -> String {
-        match name {
-            "tool_name" => "Bash".to_string(),
-            _ => format!("v-{name}"),
-        }
-    }
-
     /// Every field is read from the payload under its own key: a payload that
     /// sets all of them populates all of them and ignores none. A field added
     /// to the struct but read under a mistyped key fails here.
@@ -468,7 +491,7 @@ mod tests {
         let fields = discovered_fields();
         let object: Map<String, Value> = fields
             .iter()
-            .map(|name| (name.clone(), Value::String(marker(name))))
+            .map(|name| (name.clone(), Value::String(format!("v-{name}"))))
             .collect();
         let (input, ignored) = parse_reporting(&Value::Object(object));
         assert!(ignored.is_empty(), "ignored: {ignored:?}");
@@ -484,7 +507,7 @@ mod tests {
         assert_eq!(populated.len(), fields.len(), "{debug}");
         for (name, value) in populated {
             assert!(
-                value.contains(&format!("\"{}\"", marker(name))),
+                value.contains(&format!("\"v-{name}\"")),
                 "{name} not populated: {value}"
             );
         }
@@ -500,16 +523,14 @@ mod tests {
     }
 
     /// A wrong-typed value in any known string field costs only that field:
-    /// every other field still parses. Value fields accept any JSON (a result
-    /// field is read for Bash, the tool whose result capture reads).
+    /// every other field still parses. Value fields accept any JSON.
     #[test]
     fn wrong_typed_string_field_is_dropped_not_the_event() {
         let fields = discovered_fields();
         for field in fields.iter().map(String::as_str) {
             if VALUE_FIELDS.contains(&field) {
                 for any in [json!(42), json!(true), json!({"k": "v"}), json!(["a"])] {
-                    let (input, ignored) =
-                        parse_reporting(&json!({ "tool_name": "Bash", field: any }));
+                    let (input, ignored) = parse_reporting(&json!({ field: any }));
                     assert!(ignored.is_empty(), "{field} = {any}");
                     assert!(
                         format!("{input:?}").contains(&format!("{field}: Some({any:?})")),
@@ -645,6 +666,13 @@ mod tests {
         assert_eq!(input.content.as_deref(), Some("hi"));
         assert_eq!(input.tool_input, Some(json!(5)));
 
+        // A wrong-typed `tool_name` is reported in its field order too, as in
+        // 0.5.0, although it is consulted first to decide on the result.
+        let (_, ignored) = parse_reporting(&json!({
+            "tool_name": 2, "session_id": 1, "prompt": ["a"],
+        }));
+        assert_eq!(ignored, ["session_id", "tool_name", "prompt"]);
+
         assert!(
             parse_reporting(&json!({"session_id": "s1", "cwd": "/repo"}))
                 .1
@@ -741,10 +769,10 @@ mod tests {
         format!(r#"{{"session_id":"s1","cwd":"/repo",{body}}}"#)
     }
 
-    /// #511: a tool that never reads its result is captured with its inputs
-    /// when the result cannot be decoded, whichever key carries it and
-    /// wherever the tool name sits in the object. The result is skipped
-    /// unread, so it is absent rather than reported as ignored.
+    /// #511: through the binary's stdin parse, a tool that never reads its
+    /// result is captured with its inputs when the result cannot be decoded,
+    /// whichever key carries it and wherever the tool name sits in the object.
+    /// The result is absent, and not reported: capture would not use it.
     #[test]
     fn undecodable_unused_result_keeps_the_event() {
         for (case, result) in undecodable_results() {
@@ -768,30 +796,147 @@ mod tests {
         }
     }
 
-    /// A non-Bash tool's result is skipped unread even when it would decode:
-    /// it is never stored, so it is not held either.
+    /// The tools whose result the compatibility tests check, plus `None` for a
+    /// payload without a tool name.
+    const RESULT_TOOLS: [Option<&str>; 9] = [
+        Some("Bash"),
+        Some("Read"),
+        Some("Write"),
+        Some("Edit"),
+        Some("Grep"),
+        Some("WebFetch"),
+        Some("Task"),
+        Some("mcp__x__y"),
+        None,
+    ];
+
+    /// #601: the public `Deserialize` decodes a tool's result for every tool,
+    /// as 0.5.0 did, whatever side of the tool name it sits on.
     #[test]
-    fn unused_result_is_not_held() {
-        for tool in [
-            "Read",
-            "Write",
-            "Edit",
-            "Grep",
-            "WebFetch",
-            "Task",
-            "mcp__x__y",
-        ] {
-            let input = parse(json!({
-                "session_id": "s1", "cwd": "/repo", "tool_name": tool,
-                "tool_result": {"content": "secret file body"},
-                "tool_response": "secret file body",
-            }));
-            assert_eq!(input.tool_result, None, "{tool}");
-            assert_eq!(input.tool_response, None, "{tool}");
+    fn public_deserialize_keeps_every_tools_result() {
+        for tool in RESULT_TOOLS {
+            let mut payload = json!({
+                "session_id": "s1", "cwd": "/repo",
+                "tool_result": {"content": "file body"},
+                "tool_response": "file body",
+            });
+            if let Some(tool) = tool {
+                payload["tool_name"] = json!(tool);
+            }
+            let input = parse(payload.clone());
+            assert_eq!(
+                input.tool_result,
+                Some(json!({"content": "file body"})),
+                "{tool:?}"
+            );
+            assert_eq!(input.tool_response, Some(json!("file body")), "{tool:?}");
+
+            let input: HookInput = serde_json::from_str(&payload.to_string()).expect("parses");
+            assert_eq!(input.tool_response, Some(json!("file body")), "{tool:?}");
         }
-        // No tool name maps to the `unknown` tool, which does not read it.
-        let input = parse(json!({"tool_response": {"k": "v"}}));
-        assert_eq!(input.tool_response, None);
+    }
+
+    /// #601: the public `Deserialize` is generic over the deserializer, as in
+    /// 0.5.0, including for a payload that carries a tool result. serde's own
+    /// `MapDeserializer` (string values, no serde_json involved) and
+    /// `serde_json::Value` both work.
+    #[test]
+    fn public_deserialize_works_with_any_deserializer() {
+        use serde::de::value::{Error as ValueError, MapDeserializer};
+
+        let entries = [
+            ("session_id", "s1"),
+            ("tool_name", "Read"),
+            ("tool_result", "legacy body"),
+            ("tool_response", "file body"),
+            ("prompt", "hi"),
+        ];
+        let de = MapDeserializer::<_, ValueError>::new(entries.into_iter());
+        let input = HookInput::deserialize(de).expect("a non-serde_json map deserializes");
+        assert_eq!(input.session_id.as_deref(), Some("s1"));
+        assert_eq!(input.tool_name.as_deref(), Some("Read"));
+        assert_eq!(input.tool_result, Some(json!("legacy body")));
+        assert_eq!(input.tool_response, Some(json!("file body")));
+        assert_eq!(input.prompt.as_deref(), Some("hi"));
+
+        let input: HookInput = serde_json::from_value(json!({
+            "tool_name": "Grep", "tool_response": {"matches": [1, 2]},
+        }))
+        .expect("from_value deserializes");
+        assert_eq!(input.tool_response, Some(json!({"matches": [1, 2]})));
+    }
+
+    /// The public `Deserialize` keeps 0.5.0's handling of a result that
+    /// `serde_json::Value` cannot hold: the parse fails. Only the binary's
+    /// stdin parse captures such a payload (#511).
+    #[test]
+    fn public_deserialize_rejects_an_undecodable_result_as_before() {
+        for (case, result) in undecodable_results() {
+            let payload = read_payload("tool_response", &result, true);
+            assert!(
+                serde_json::from_str::<HookInput>(&payload).is_err(),
+                "{case}: 0.5.0 rejected this payload"
+            );
+        }
+    }
+
+    /// The binary's stdin parse decodes a readable result for every tool, so
+    /// it agrees with the public `Deserialize` field for field on any payload
+    /// the latter accepts, and a non-`null` result is kept by both.
+    #[test]
+    fn stdin_parse_matches_public_deserialize() {
+        let mut payloads = Vec::new();
+        for tool in RESULT_TOOLS {
+            for result in [
+                json!({"content": "body"}),
+                json!("text"),
+                json!(3),
+                json!(null),
+                json!([1, [2, {"k": "v"}]]),
+                json!(1.5e300),
+            ] {
+                for key in ["tool_result", "tool_response"] {
+                    let mut payload = json!({
+                        "session_id": "s1", "cwd": "/repo",
+                        "tool_input": {"file_path": "/x.rs"}, "prompt": ["wrong"],
+                    });
+                    payload[key] = result.clone();
+                    if let Some(tool) = tool {
+                        payload["tool_name"] = json!(tool);
+                    }
+                    payloads.push((payload.to_string(), !result.is_null()));
+                }
+            }
+        }
+        // The result key before the tool name, a repeated result key, and a
+        // result nested 127 deep (the deepest `Value` holds inside an object).
+        let deep = format!("{}{}", "[".repeat(126), "]".repeat(126));
+        payloads.push((
+            r#"{"tool_response":{"a":1},"tool_name":"Read"}"#.to_string(),
+            true,
+        ));
+        payloads.push((
+            r#"{"tool_name":"Read","tool_response":"first","tool_response":"second"}"#.to_string(),
+            true,
+        ));
+        payloads.push((
+            format!(r#"{{"tool_name":"Read","tool_response":{deep}}}"#),
+            true,
+        ));
+
+        for (payload, has_result) in payloads {
+            let public: HookInput = serde_json::from_str(&payload)
+                .unwrap_or_else(|e| panic!("{payload}: public parse failed: {e}"));
+            let (stdin, ignored) =
+                HookInput::deserialize_lenient(&mut serde_json::Deserializer::from_str(&payload))
+                    .unwrap_or_else(|e| panic!("{payload}: stdin parse failed: {e}"));
+            assert_eq!(format!("{stdin:?}"), format!("{public:?}"), "{payload}");
+            assert_eq!(stdin.result().is_some(), has_result, "{payload}");
+            assert!(
+                !ignored.contains(&"tool_result") && !ignored.contains(&"tool_response"),
+                "{payload}: {ignored:?}"
+            );
+        }
     }
 
     /// Bash reads its result, so a decodable one is kept as before, whichever
