@@ -238,6 +238,60 @@ fn hook_subcommand_wrong_typed_field_still_captures() {
     }
 }
 
+/// #511: a tool that never reads its result is still captured when that
+/// result is valid JSON nested past serde_json's recursion limit, with the
+/// tool name after the result as well as before it. A Bash result that deep
+/// costs only the result: the command is captured and stderr names the field.
+#[test]
+fn hook_subcommand_undecodable_tool_response_still_captures() {
+    let daemon = Daemon::start();
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let read_first = format!(
+        r#"{{"session_id":"{SESSION}","cwd":"{REPO_ROOT}","tool_name":"Read","tool_input":{{"file_path":"/repo/a.rs"}},"tool_response":{deep}}}"#
+    );
+    let read_last = format!(
+        r#"{{"session_id":"{SESSION}","cwd":"{REPO_ROOT}","tool_input":{{"file_path":"/repo/b.rs"}},"tool_response":{deep},"tool_name":"Read"}}"#
+    );
+    for ctx in [&read_first, &read_last] {
+        let out = daemon.run_umbrella(kindling_bin(), &["hook", "post-tool-use"], ctx);
+        assert!(out.status.success(), "hook should exit 0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.is_empty(),
+            "an unused result is not reported: {stderr:?}"
+        );
+    }
+
+    let bash = format!(
+        r#"{{"session_id":"{SESSION}","cwd":"{REPO_ROOT}","tool_response":{deep},"tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#
+    );
+    let out = daemon.run_umbrella(kindling_bin(), &["hook", "post-tool-use"], &bash);
+    assert!(out.status.success(), "hook should exit 0");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[kindling] PostToolUse warning:") && stderr.contains("tool_response"),
+        "expected a warning naming the ignored result, got {stderr:?}"
+    );
+    assert!(!stderr.contains("error:"), "no error expected: {stderr:?}");
+
+    let mut contents: Vec<String> = daemon
+        .open_store()
+        .query_observations(None, None, None, 50)
+        .expect("query observations")
+        .into_iter()
+        .map(|o| o.content)
+        .collect();
+    contents.sort();
+    assert_eq!(
+        contents,
+        [
+            "Tool: Bash\n\n$ ls",
+            "Tool: Read\n\nFile: /repo/a.rs",
+            "Tool: Read\n\nFile: /repo/b.rs",
+        ]
+    );
+}
+
 /// A distinctive payload value that must never be echoed to stderr.
 const VALUE_MARKER: &str = "LEAKPROBE-7f3a";
 

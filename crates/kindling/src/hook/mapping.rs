@@ -49,6 +49,14 @@ fn tool_to_kind(tool_name: &str) -> ObservationKind {
     }
 }
 
+/// Whether capture reads this tool's result (`tool_result` / `tool_response`).
+/// Only Bash does (see the contract on [`format_tool_content`]). The hook
+/// parser decodes a result only for such a tool and skips every other tool's
+/// result unread, so an undecodable result there cannot cost the event (#511).
+pub(crate) fn tool_reads_result(tool_name: &str) -> bool {
+    tool_name == "Bash"
+}
+
 /// `event.toolInput?.<key>` as a `&str`, if present and a string.
 fn input_str<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input.get(key).and_then(Value::as_str)
@@ -714,6 +722,17 @@ mod tests {
             ("WebSearch", json!({ "query": "kindling" })),
             ("SomeFutureTool", json!({ "arg": "v" })),
         ]
+    }
+
+    /// The parser decodes a result only for a tool this says reads it, so it
+    /// must agree with the capture contract: Bash and no other tool.
+    #[test]
+    fn only_bash_reads_its_result() {
+        assert!(tool_reads_result("Bash"));
+        for (tool, _) in non_bash_tools() {
+            assert!(!tool_reads_result(tool), "{tool}");
+        }
+        assert!(!tool_reads_result("unknown"));
     }
 
     #[test]
