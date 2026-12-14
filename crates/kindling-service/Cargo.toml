@@ -38,7 +38,7 @@ rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
 # `hooks` lets tests inject a real COMMIT-step failure through `commit_hook`.
-rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 tempfile = "3"
 
 [lints]
