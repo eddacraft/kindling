@@ -104,6 +104,7 @@ fn run(filesystem: &str, ordinary_p95: f64, replay_p95: f64) -> WorkloadGroup {
         operation_count: 10,
         rows_processed: None,
         latency: latency(p95),
+        spooled: 0,
     };
     WorkloadGroup {
         name: "keyed-durable".into(),
@@ -207,6 +208,36 @@ fn a_gated_metric_without_samples_is_refused() {
     let err = evaluate(&runs).unwrap_err();
     assert!(err.contains("run 2"), "{err}");
     assert!(err.contains("ordinary-append-mixed"), "{err}");
+}
+
+/// A spooled ordinary write was buffered to a local file, not appended by
+/// the daemon, and the next delivered call replays it; a run with any is
+/// incomplete, so the gate refuses it however fast its samples were.
+#[test]
+fn a_gated_metric_with_spooled_writes_is_refused() {
+    let mut incomplete = run("ext4", 1.0, 1.0);
+    incomplete.metrics[0].spooled = 3;
+    let runs = [run("ext4", 1.0, 1.0), incomplete, run("ext4", 1.0, 1.0)];
+    let err = evaluate(&runs).unwrap_err();
+    assert!(err.contains("run 2"), "{err}");
+    assert!(err.contains("ordinary-append-mixed"), "{err}");
+    assert!(err.contains("3"), "{err}");
+    assert!(err.contains("incomplete"), "{err}");
+}
+
+/// The spooled count is reported only when non-zero, and an older report
+/// without it reads as fully delivered.
+#[test]
+fn spooled_count_round_trips_and_defaults_to_zero() {
+    let mut group = run("ext4", 1.0, 1.0);
+    let clean = serde_json::to_value(&group.metrics[0]).unwrap();
+    assert!(clean.get("spooled").is_none(), "{clean}");
+    let parsed: WorkloadMetric = serde_json::from_value(clean).unwrap();
+    assert_eq!(parsed.spooled, 0);
+
+    group.metrics[0].spooled = 2;
+    let value = serde_json::to_value(&group.metrics[0]).unwrap();
+    assert_eq!(value["spooled"], 2, "{value}");
 }
 
 #[test]

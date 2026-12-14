@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kindling_client::spool::AppendOutcome;
 use kindling_client::{
     Client, ClientConfig, GenericEvent, GenericEventOptions, Spawner, Transport,
     EXPECTED_SCHEMA_VERSION,
@@ -69,6 +70,52 @@ pub struct WorkloadMetric {
     pub operation_count: usize,
     pub rows_processed: Option<usize>,
     pub latency: LatencySummary,
+    /// Writes the [`SpooledClient`](kindling_client::SpooledClient) answered
+    /// by buffering to the spool instead of reaching the daemon. They are
+    /// left out of `operation_count` and `latency`, and a gated metric with
+    /// any makes its run incomplete (the gate refuses it). Recorded only by
+    /// workloads that write through the spooled client to measure daemon
+    /// appends; omitted from the report when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spooled: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// Ordinary appends made through the spooled client to measure the daemon.
+/// Only a delivered write is a sample; a spooled one is counted, because its
+/// latency is a local file append, and the next delivered call replays it.
+#[derive(Debug, Default)]
+struct DeliveredAppends {
+    samples: Vec<Duration>,
+    spooled: usize,
+}
+
+impl DeliveredAppends {
+    /// Record a measured write that took `elapsed`.
+    fn record(&mut self, outcome: &AppendOutcome, elapsed: Duration) {
+        match outcome {
+            AppendOutcome::Delivered(_) => self.samples.push(elapsed),
+            AppendOutcome::Spooled => self.spooled += 1,
+        }
+    }
+
+    /// Count an unmeasured (warmup) write if it was spooled: its replay lands
+    /// inside a measured call.
+    fn record_unmeasured(&mut self, outcome: &AppendOutcome) {
+        if matches!(outcome, AppendOutcome::Spooled) {
+            self.spooled += 1;
+        }
+    }
+
+    fn into_metric(self, name: &str, elapsed: Duration) -> WorkloadMetric {
+        WorkloadMetric {
+            spooled: self.spooled,
+            ..metric(name, self.samples, elapsed, None)
+        }
+    }
 }
 
 /// How resource measurements are attributed across groups.
@@ -518,6 +565,7 @@ async fn spool_group(profile: &Profile, opts: &RunOptions) -> Result<WorkloadGro
                     flush_elapsed,
                     flush_report.replayed,
                 ),
+                spooled: 0,
             },
         ],
         resources,
@@ -553,11 +601,13 @@ async fn keyed_durable_group(
     .await?;
     let client = runtime.client().clone();
     let mut keys = KeySequence::default();
+    let mut ordinary = DeliveredAppends::default();
     for index in 0..profile.warmup_operations {
-        runtime
+        let outcome = runtime
             .spooled_client()
             .append_observation(input(index), None, None)
             .await?;
+        ordinary.record_unmeasured(&outcome);
     }
     for _ in 0..KEYED_WARMUP {
         keyed_append(&client, &keys.next_event()).await?;
@@ -574,26 +624,22 @@ async fn keyed_durable_group(
         KEYED_MIXED_RATE,
         keys.events(paced_count(KEYED_MIXED_RATE, profile.keyed_window_ms)),
     ));
+    // Only delivered writes are samples: a spooled one never reached the
+    // daemon, so it is counted and the gate refuses the run.
     let ordinary_start = Instant::now();
-    let mut ordinary_samples = Vec::new();
     let mut index = profile.warmup_operations;
     while ordinary_start.elapsed() < window {
         let started = Instant::now();
-        runtime
+        let outcome = runtime
             .spooled_client()
             .append_observation(input(index), None, None)
             .await?;
-        ordinary_samples.push(started.elapsed());
+        ordinary.record(&outcome, started.elapsed());
         index += 1;
     }
     let ordinary_elapsed = ordinary_start.elapsed();
     let (mixed_samples, mixed_elapsed) = keyed_background.await??;
-    metrics.push(metric(
-        "ordinary-append-mixed",
-        ordinary_samples,
-        ordinary_elapsed,
-        None,
-    ));
+    metrics.push(ordinary.into_metric("ordinary-append-mixed", ordinary_elapsed));
     metrics.push(metric(
         "keyed-append-mixed",
         mixed_samples,
@@ -783,6 +829,7 @@ fn metric(
         operation_count: samples.len(),
         rows_processed,
         latency: LatencySummary::from_samples(&samples, elapsed),
+        spooled: 0,
     }
 }
 
@@ -987,6 +1034,40 @@ mod tests {
 
         let (early, late) = outage_windows(&[]);
         assert!(early.is_empty() && late.is_empty());
+    }
+
+    fn delivered() -> AppendOutcome {
+        let observation = serde_json::from_value(serde_json::json!({
+            "id": "obs-1",
+            "kind": "message",
+            "content": "benchmark",
+            "provenance": {},
+            "ts": 1,
+            "scopeIds": {},
+            "redacted": false,
+        }))
+        .expect("observation");
+        AppendOutcome::Delivered(Box::new(kindling_client::AppendResult {
+            observation,
+            deduplicated: false,
+            redaction: kindling_types::RedactionEvidence::default(),
+        }))
+    }
+
+    #[test]
+    fn only_delivered_appends_are_samples() {
+        let mut ordinary = DeliveredAppends::default();
+        ordinary.record_unmeasured(&delivered());
+        ordinary.record_unmeasured(&AppendOutcome::Spooled);
+        ordinary.record(&delivered(), Duration::from_micros(300));
+        ordinary.record(&AppendOutcome::Spooled, Duration::from_micros(5));
+        ordinary.record(&delivered(), Duration::from_micros(400));
+
+        let metric = ordinary.into_metric("ordinary-append-mixed", Duration::from_millis(1));
+        assert_eq!(metric.operation_count, 2);
+        assert_eq!(metric.latency.samples, 2);
+        assert_eq!(metric.spooled, 2, "one warmup and one measured write");
+        assert!(metric.latency.min_us >= 300.0, "{:?}", metric.latency);
     }
 
     #[tokio::test]
