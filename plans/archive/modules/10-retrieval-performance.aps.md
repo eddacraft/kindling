@@ -7,7 +7,7 @@
 **Reconciled:** 2026-12-12. PERF-001 to PERF-004 are Complete in v0.5.0.
 This file is historical delivery detail; it does not authorise new work. The investigation behind this module is in
 [#316](https://github.com/eddacraft/kindling/issues/316). The full report is a
-comment on that issue. The order and scope were agreed with Josh on 2026-11-23,
+comment on that issue. The order and scope were agreed with the maintainer on 2026-11-23,
 after the query-syntax fix ([#311](https://github.com/eddacraft/kindling/issues/311),
 PR #317).
 
@@ -74,7 +74,7 @@ other request for that project waits behind it in the daemon.
 
 - **The exact changes go first.** PERF-001 to PERF-003 must leave every
   ranking-contract test passing unchanged.
-- **PERF-004 is a ranking change.** It was agreed with Josh, provided it only
+- **PERF-004 is a ranking change.** It was agreed with the maintainer, provided it only
   applies above a match-count threshold. Below the threshold, results stay
   exactly as they are today.
 - **One pull request per item.** Each item branches from `main`. Stacks are

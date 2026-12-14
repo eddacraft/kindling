@@ -112,9 +112,8 @@ at each release; older distribution approaches may now be superseded.
 - **Read-only release evidence preflight (release-process hardening
   proposal).** `scripts/release.mjs` is a dependency-free Node, evidence-only
   `preflight` command. This is not a ratified change to production release
-  authorization: the current v0.5.0 owner hold remains, the owner must
-  explicitly accept the process PR before adoption, and Josh must then
-  authorize the exact candidate SHA/version. The command requires an external
+  authorization: the owner must explicitly accept the process PR before
+  adoption, then authorize the exact candidate SHA/version. The command requires an external
   candidate JSON (`schema_version` as the integer exactly 1, full 40-hex
   `candidate_sha`, `version`) and an external evidence JSON whose records
   repeat that binding. Duplicate JSON keys are rejected in both documents and
@@ -134,8 +133,8 @@ at each release; older distribution approaches may now be superseded.
     outcome for all eight crates; the final-commit manual failpoint matrix on
     ubuntu/macOS/Windows with no skipped jobs; candidate-binary plugin and
     SessionEnd/compaction-or-resume checks; docs/upgrade/hosted-docs
-    qualification; explicit human security dispositions; and Josh's
-    candidate-specific owner authorization (a hold fails).
+    qualification; explicit human security dispositions; and the
+    maintainer's candidate-specific owner authorization (a hold fails).
   - **Security evidence:** `security_acceptance` requires
     `decision: "accepted"` plus an explicit human `disposition`,
     `decided_by`, `rationale`, and protected-ledger `reference` for each
