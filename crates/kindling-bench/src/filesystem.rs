@@ -198,6 +198,9 @@ fn top_of_stack(mounts: &[MountInfoEntry], bottom: usize, point: &Path) -> usize
 /// comes after it and stays visible. A later mount on `/` covers everything
 /// before it, because XNU moves the root to the new mount. Union mounts,
 /// which let lookups fall through to the mount below, are not modelled.
+/// Nor is a root switched onto a disk image (Recovery, installers): XNU
+/// then leaves the new `/` after the mounts it kept, so they read as
+/// covered. A benchmark host does not boot that way.
 /// The answer is the deepest visible mount point that contains `path`.
 ///
 /// A path under no listed mount (such as a relative path), or output with
