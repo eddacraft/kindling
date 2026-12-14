@@ -35,6 +35,11 @@ const PIDFILE_ENV: &str = "SPOOL_LOCK_PIDFILE";
 
 // --- helpers ----------------------------------------------------------------
 
+/// The spool's longest `<spool>.lock` wait (`SPOOL_LOCK_WAIT` in
+/// `spool.rs`). A call that waited it out in full took at least this long.
+#[cfg(unix)]
+const SPOOL_LOCK_WAIT: Duration = Duration::from_millis(500);
+
 fn message_input(id: &str) -> ObservationInput {
     ObservationInput {
         id: Some(id.to_string()),
@@ -332,6 +337,10 @@ fn concurrent_appends_without_a_daemon_keep_every_line() {
 
 /// A `.lock` held by another process bounds the append at about 500 ms, and
 /// the event, which could not be written safely, is counted lost.
+///
+/// The lower bound proves the append waited for the lock. The upper bound
+/// only rules out an unbounded wait, so it leaves room for a loaded host
+/// (#469).
 #[test]
 fn held_lock_bounds_the_append_and_counts_it_lost() {
     let dir = tempfile::tempdir().unwrap();
@@ -343,7 +352,7 @@ fn held_lock_bounds_the_append_and_counts_it_lost() {
     assert_eq!(result["errors"], json!(1), "{result}");
     assert_eq!(result["lost"], json!(1), "{result}");
     assert!(
-        (450..2_000).contains(&elapsed),
+        (450..5_000).contains(&elapsed),
         "append waited {elapsed} ms for the lock"
     );
     assert!(file_ids(&spool).is_empty(), "nothing written unlocked");
@@ -352,6 +361,10 @@ fn held_lock_bounds_the_append_and_counts_it_lost() {
 
 /// SIGKILL of a lock holder releases both locks: the next process appends and
 /// drains without waiting.
+///
+/// A held `.lock` would end the append in a counted loss after its wait,
+/// never in a spooled event, so the outcome proves the release. The timing
+/// rules out a wait on the free lock: a full one takes [`SPOOL_LOCK_WAIT`].
 #[cfg(unix)]
 #[test]
 fn killed_lock_holder_releases_its_locks() {
@@ -365,7 +378,13 @@ fn killed_lock_holder_releases_its_locks() {
 
     let result = run_child("append", &spool, &[]);
     assert_eq!(result["spooled"], json!(1), "{result}");
-    assert!(result["elapsedMs"].as_u64().unwrap() < 450, "{result}");
+    assert_eq!(result["errors"], json!(0), "{result}");
+    assert_eq!(result["lost"], json!(0), "{result}");
+    let elapsed = result["elapsedMs"].as_u64().unwrap();
+    assert!(
+        u128::from(elapsed) < SPOOL_LOCK_WAIT.as_millis(),
+        "append took {elapsed} ms"
+    );
     assert!(with_suffix(&spool, ".drain.lock").exists());
     hold_lock(&with_suffix(&spool, ".drain.lock"));
 }
@@ -804,8 +823,15 @@ async fn healthy_empty_spool_creates_no_lock_files() {
     );
 }
 
-/// A drain budget bounds the opportunistic drain: the call returns within the
-/// budget plus one request, the new event is durable, and the spool shrinks.
+/// A drain budget bounds the opportunistic drain: no replay starts once the
+/// budget is spent, the new event is durable, and the spool shrinks.
+///
+/// The bound is checked by counting replays, not by timing the call, so a
+/// loaded host cannot fail it (#469). The mock answers each replay after
+/// `delay`, so replay `k` (from 0) starts at least `k * delay` after the
+/// budget clock starts. The drain checks the budget before each replay, so
+/// it can start at most `ceil(budget / delay)` of them. Without the budget it
+/// would replay the whole backlog.
 #[cfg(unix)]
 #[tokio::test]
 async fn drain_budget_bounds_the_append_and_keeps_progress() {
@@ -813,29 +839,32 @@ async fn drain_budget_bounds_the_append_and_keeps_progress() {
     let spool = dir.path().join("spool.ndjson");
     let old = backlog("slow", 20);
     write_spool(&spool, &old);
+    let delay = Duration::from_millis(100);
+    let budget = Duration::from_millis(300);
     let daemon = MockDaemon::start(Behaviour {
-        delay: Duration::from_millis(100),
+        delay,
         ..Default::default()
     });
     let client = SpooledClient::with_config(
         mock_client(&daemon.socket),
-        locked_config(&spool).with_drain_budget(Duration::from_millis(300)),
+        locked_config(&spool).with_drain_budget(budget),
     );
 
-    let started = Instant::now();
     let outcome = client
         .append_observation(message_input("budget-new"), None, None)
         .await
         .expect("append");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(1_000),
-        "append took {elapsed:?}"
-    );
     assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
 
     let left = file_ids(&spool);
     let delivered = daemon.received();
+    let max_replays = budget.as_millis().div_ceil(delay.as_millis()) as usize;
+    assert!(max_replays < old.len(), "the budget cuts the drain short");
+    assert!(
+        delivered.len() <= max_replays,
+        "the drain started {} replays; a {budget:?} budget admits at most {max_replays}",
+        delivered.len()
+    );
     assert!(!delivered.is_empty(), "the drain made progress");
     assert!(left.len() < old.len() + 1, "spool shrank: {}", left.len());
     assert_eq!(left.last().map(String::as_str), Some("budget-new"));
@@ -1060,9 +1089,11 @@ async fn spool_after_failure_makes_no_request() {
 // --- deadline-bound appends (#346 review F1) ---------------------------------
 
 /// How late a deadline-bound append may return: the file I/O after its last
-/// check, plus scheduling noise on a loaded CI host.
+/// check, plus generous room for scheduling delay on a loaded host (#469).
+/// A test using it must rule out a behaviour that would take much longer than
+/// `within + DEADLINE_SLACK`: a stalled request, or a budget set well past it.
 #[cfg(unix)]
-const DEADLINE_SLACK: Duration = Duration::from_millis(250);
+const DEADLINE_SLACK: Duration = Duration::from_secs(1);
 
 /// Run a deadline-bound append, failing (not hanging) if it ignores the
 /// deadline. Returns the outcome and how long the call took.
@@ -1101,7 +1132,7 @@ async fn deadline_bounds_an_append_when_health_stalls() {
     });
     let client = SpooledClient::with_config(
         mock_client(&daemon.socket),
-        locked_config(&spool).with_drain_budget(Duration::from_millis(1_500)),
+        locked_config(&spool).with_drain_budget(Duration::from_secs(5)),
     );
 
     let within = Duration::from_secs(1);
@@ -1141,6 +1172,9 @@ async fn deadline_bounds_a_stalled_drain() {
 /// Every lock wait is capped at the time left: with `<spool>.lock` held by
 /// another process and the daemon down, the append returns by its deadline
 /// (the event is counted lost) instead of waiting 100 ms + 500 ms.
+///
+/// An uncapped spool-lock wait takes at least [`SPOOL_LOCK_WAIT`], so that is
+/// the bound. A short deadline leaves most of it for a loaded host (#469).
 #[cfg(unix)]
 #[tokio::test]
 async fn deadline_caps_the_lock_waits() {
@@ -1150,9 +1184,9 @@ async fn deadline_caps_the_lock_waits() {
     let _held = hold_lock(&with_suffix(&spool, ".lock"));
     let client = SpooledClient::with_config(down_client(&spool), locked_config(&spool));
 
-    let within = Duration::from_millis(200);
+    let within = Duration::from_millis(50);
     let (outcome, elapsed) = append_by(&client, "lock-held", within).await;
-    assert!(elapsed < within + DEADLINE_SLACK, "append took {elapsed:?}");
+    assert!(elapsed < SPOOL_LOCK_WAIT, "append took {elapsed:?}");
     assert!(outcome.is_err(), "{outcome:?}");
     assert_eq!(file_ids(&spool), ["held-0"]);
 }
