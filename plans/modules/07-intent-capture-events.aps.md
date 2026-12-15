@@ -4,7 +4,8 @@
 | ------- | ------ | ------- |
 | KINTENT | @aneki | Blocked |
 
-**Last reviewed:** 2026-12-12.
+**Last reviewed:** 2026-12-15. KINTENT-007 records the proposed GH-215
+disposition (retire) and the decision the maintainer still has to make.
 
 ## Availability and reconciliation
 
@@ -231,3 +232,49 @@ interface IntentEvent {
   `kindling intent status` CLI wiring is deferred to the Rust CLI port (as the
   export `--since` flag was), which maps `exportedThrough`/`staleAfterMs` onto
   flags.
+
+### KINTENT-007: Decide and record the intent-event disposition (GH-215)
+
+- **Issue:** [#215](https://github.com/eddacraft/kindling/issues/215)
+- **Status:** Draft
+- **Still applies:** on `main` (`54b85c9`) there is no `IntentEvent` type,
+  intent store or `kindling intent` subcommand. The CLI verbs in
+  `crates/kindling/src/cli.rs` are init, log, capsule, status, stats, search,
+  list, pin, unpin, forget, export, import, serve, demo, browse, tui, wrap and
+  spool, plus `hook` dispatched in `main.rs`. README, `docs/` and the crates contain no `kindling intent` reference.
+  The only "intent" in the engine is the capsule `intent` field, a different
+  feature. KINTENT-001..006 above still carry historical "Merged" markers for
+  code that PR #105 removed.
+- **Intent:** The plan, issues tracker and public docs agree on whether
+  kindling supports intent-event capture, and the old scanner findings against
+  the removed TypeScript store are dispositioned.
+- **Proposed design (recommended: retire):**
+  - Mark KINTENT-001..006 as Superseded (not shipped in the Rust engine) and
+    move the module to the archive in a bookkeeping pass, so completion totals
+    never count them.
+  - Close ISS-005 in `plans/issues.md` with the disposition.
+  - Close the scanner reports on unterminated JSONL tails, appends to corrupt
+    chains, invalid calendar timestamps and non-ascending exports as not
+    applicable: they target the removed store.
+  - Add a CHANGELOG note only if a public doc ever advertised intent commands
+    (none does today).
+  - If a consumer needs intent capture later, propose it as new Rust scope
+    with its own items. Generic events (`generic-event@1`) already give a
+    downstream app a keyed, durable, receipted store under its own schema name.
+- **Rejected alternatives:** restoring the contract in Rust. That is a new
+  schema, hook emitters, a hash-chained store, redaction rules, export and two
+  CLI subcommands, all "Discuss first", with no active consumer.
+- **Decision needed (maintainer):**
+  - A. Retire, with the bookkeeping above (recommended).
+  - B. Restore in Rust as a new module with fresh items and a design spec.
+  - C. Keep Blocked until a named consumer asks (status quo; the plan keeps
+    reporting a feature that does not exist).
+- **Expected Outcome:** Under A, no active module lists KINTENT items, the
+  completed index lists them as Superseded with a link to #215, ISS-005 is
+  resolved and #215 is closed.
+- **Validation:** `aps lint`; `pnpm exec oxfmt --check plans`;
+  `git grep -n "kindling intent" -- README.md docs crates packages` returns
+  nothing
+- **Files:** `plans/modules/07-intent-capture-events.aps.md`,
+  `plans/completed.aps.md`, `plans/issues.md`, `plans/index.aps.md`
+- **Confidence:** high
