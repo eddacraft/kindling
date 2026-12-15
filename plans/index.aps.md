@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-14  |
+| Updated | 2026-12-15  |
 
 ## Current state
 
@@ -23,13 +23,16 @@ evidence are recorded. Planning discoveries live in [issues.md](./issues.md).
 
 ## Modules
 
-| Module                                                                                        | Focus                                            | Status      | Items |
-| --------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------- | ----- |
-| [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and lifecycle closeout  | In Progress | 4     |
-| [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Restore or retire intent events (GH-215)         | Blocked     | 6     |
-| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, remaining CLI and docs       | In Progress | 8     |
-| [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Public roadmap and contributor projection        | In Progress | 5     |
-| [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Qualified checkpoints and scoped confidentiality | Draft       | 8     |
+| Module                                                                                        | Focus                                                      | Status      | Items |
+| --------------------------------------------------------------------------------------------- | ---------------------------------------------------------- | ----------- | ----- |
+| [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and lifecycle closeout            | In Progress | 4     |
+| [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Restore or retire intent events (GH-215)                   | Blocked     | 7     |
+| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, remaining CLI and docs                 | In Progress | 8     |
+| [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Public roadmap and contributor projection                  | In Progress | 5     |
+| [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Qualified checkpoints and scoped confidentiality           | Draft       | 8     |
+| [12-engine-hardening](./modules/12-engine-hardening.aps.md)                                   | Client, server and test hardening from needs-design issues | In Progress | 6     |
+| [13-summary-lifecycle](./modules/13-summary-lifecycle.aps.md)                                 | Session digests and forget-aware summaries                 | Draft       | 2     |
+| [14-generic-event-extensions](./modules/14-generic-event-extensions.aps.md)                   | `generic-event-list@1` and `generic-event-prune@1`         | Draft       | 2     |
 
 Counts include blocked work and merged work awaiting acceptance. Modules own
 item status and acceptance detail. Retrieval performance (PERF-001..004) and
@@ -43,6 +46,10 @@ from `release/0.4`; 0.4.x never supports `generic-event@1`.
 - **Native and release acceptance:** PORT-010/014/015 and C0/C2/C12 still need
   native install, plugin and editor receipts, the demo embed and hosted-docs
   evidence. Release assets alone do not prove those journeys.
+- **Needs-design issues shaped (2026-12-15):** HARDEN-003/004/005 are Ready
+  (test and packaging only). HARDEN-001/002/006, SUMM-001/002, GEVX-001/002
+  and KINTENT-007 are Draft until the maintainer records the decision each item
+  names. #505 was already fixed by `8c21e28` and has no item.
 - **Blocked and deferred:** KINTENT-001..006 remain blocked on GH-215;
   PORT-020 keeps the deferred 1.0.0 decision and anvil TypeScript-bridge
   follow-up.
