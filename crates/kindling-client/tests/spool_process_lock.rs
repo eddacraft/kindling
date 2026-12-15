@@ -742,7 +742,7 @@ mod mock {
         pub delay: Duration,
         /// Ids answered with this HTTP status instead of 201.
         pub reject: HashMap<String, u16>,
-        /// Hold the first observation post until `release` is sent.
+        /// Hold the first recorded observation post until `release` is sent.
         pub gate_first: bool,
         /// Never answer `GET /v1/health` (hold the connection for a minute).
         pub stall_health: bool,
@@ -838,10 +838,18 @@ mod mock {
         else {
             return;
         };
-        received.lock().unwrap().push(id.clone());
+        // Decide "first" under the same lock as the append, so the post
+        // recorded first is the one held at the gate. A separate claim after
+        // the append would let a later arrival take the gate.
+        let first = {
+            let mut received = received.lock().unwrap();
+            received.push(id.clone());
+            received.len() == 1
+        };
         let _ = posted.send(id.clone());
-        if behaviour.gate_first {
-            // Only the first post takes the receiver; it waits for release.
+        if behaviour.gate_first && first {
+            // Only the first recorded post takes the receiver; it waits for
+            // release.
             let gate = release.lock().unwrap().take();
             if let Some(gate) = gate {
                 let _ = gate.recv();
