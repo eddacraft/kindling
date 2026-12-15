@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Tests for scripts/check-yanked.mjs. They use a local fixture index in a
- * temporary directory and never touch the network.
+ * temporary directory, or a stub fetch for the network path, and never touch
+ * the network or really sleep.
  *
  * Run with: node --test scripts/test_check_yanked.mjs
  */
@@ -14,7 +15,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-import { indexPath, registryPackages } from './check-yanked.mjs';
+import {
+  MAX_RETRY_DELAY_MS,
+  MAX_TOTAL_RETRIES,
+  RETRY_BACKOFF_MS,
+  indexPath,
+  main,
+  registryPackages,
+  retryDelayMs,
+} from './check-yanked.mjs';
 
 const SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'check-yanked.mjs');
 const REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index';
@@ -169,4 +178,236 @@ test('a CRLF lockfile is parsed like an LF one', () => {
   const out = run(fx);
   assert.equal(out.status, 1, out.stdout);
   assert.match(out.stderr, /yanked: pin-project-lite 0\.2\.17/);
+});
+
+// --- Network path (GH-588) -------------------------------------------------
+//
+// These call main() in-process with a stub fetch, a recording sleep and a
+// short timeout, so they exercise the retry and backoff logic without the
+// network and without waiting.
+
+const SERDE_OK = indexLine('serde', '1.0.230', false);
+
+function indexLine(name, vers, yanked) {
+  return `${JSON.stringify({ name, vers, deps: [], cksum: '0'.repeat(64), features: {}, yanked })}\n`;
+}
+
+function networkLock(packages = [{ name: 'serde', version: '1.0.230', source: REGISTRY }]) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'check-yanked-net-'));
+  const lock = path.join(dir, 'Cargo.lock');
+  fs.writeFileSync(lock, lockfile(packages));
+  return lock;
+}
+
+/**
+ * A fetch stub that answers each request for an index path with the next
+ * response scripted for it. A scripted function is called with the request
+ * and may return a promise (for example one that waits for the abort signal).
+ */
+function stubFetch(script) {
+  const calls = [];
+  const fetchStub = async (url, init) => {
+    const rel = new URL(url).pathname.slice(1);
+    calls.push({ url: String(url), rel, init });
+    const queue = script[rel];
+    assert.ok(queue && queue.length > 0, `unexpected fetch of ${rel}`);
+    const next = queue.shift();
+    return typeof next === 'function' ? next(url, init) : next;
+  };
+  return { fetchStub, calls };
+}
+
+function respond(status, body = '', headers = {}) {
+  return new Response(body, { status, headers });
+}
+
+async function runNetwork(lock, fetchStub, extra = {}) {
+  const delays = [];
+  let stdout = '';
+  let stderr = '';
+  const status = await main(['--lockfile', lock], {
+    fetch: fetchStub,
+    sleep: async (ms) => {
+      delays.push(ms);
+    },
+    timeoutMs: 50,
+    stdout: { write: (s) => (stdout += s) },
+    stderr: { write: (s) => (stderr += s) },
+    ...extra,
+  });
+  return { status, stdout, stderr, delays };
+}
+
+test('network: 503 then 200 retries after the first backoff and passes', async () => {
+  const { fetchStub, calls } = stubFetch({
+    'se/rd/serde': [respond(503), respond(200, SERDE_OK)],
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(out.delays, [RETRY_BACKOFF_MS[0]]);
+  assert.match(out.stdout, /\(1 checked\)/);
+});
+
+test('network: requests go to index.crates.io with a timeout signal', async () => {
+  const { fetchStub, calls } = stubFetch({ 'se/rd/serde': [respond(200, SERDE_OK)] });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://index.crates.io/se/rd/serde');
+  assert.ok(calls[0].init.signal instanceof AbortSignal);
+  assert.equal(calls[0].init.headers['User-Agent'], 'kindling-release-check-yanked');
+});
+
+test('network: 503 on every attempt fails closed after bounded backoff', async () => {
+  const attempts = RETRY_BACKOFF_MS.length + 1;
+  const { fetchStub, calls } = stubFetch({
+    'se/rd/serde': Array.from({ length: attempts }, () => respond(503)),
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 2, out.stdout);
+  assert.equal(calls.length, attempts);
+  assert.deepEqual(out.delays, RETRY_BACKOFF_MS);
+  assert.match(out.stderr, /serde 1\.0\.230: index returned HTTP 503/);
+  assert.match(out.stderr, /could not confirm 1 version\(s\)/);
+});
+
+test('network: 404 fails closed at once with no retry', async () => {
+  const { fetchStub, calls } = stubFetch({ 'se/rd/serde': [respond(404)] });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 2, out.stdout);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(out.delays, []);
+  assert.match(out.stderr, /serde 1\.0\.230: index returned HTTP 404/);
+});
+
+test('network: 429 then 200 retries and passes', async () => {
+  const { fetchStub, calls } = stubFetch({
+    'se/rd/serde': [respond(429), respond(200, SERDE_OK)],
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(out.delays, [RETRY_BACKOFF_MS[0]]);
+});
+
+test('network: 429 honours a Retry-After in seconds', async () => {
+  const { fetchStub } = stubFetch({
+    'se/rd/serde': [respond(429, '', { 'Retry-After': '4' }), respond(200, SERDE_OK)],
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(out.delays, [4000]);
+});
+
+test('network: a huge Retry-After is capped', async () => {
+  const { fetchStub } = stubFetch({
+    'se/rd/serde': [respond(429, '', { 'Retry-After': '86400' }), respond(200, SERDE_OK)],
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(out.delays, [MAX_RETRY_DELAY_MS]);
+});
+
+test('network: 429 on every attempt fails closed', async () => {
+  const attempts = RETRY_BACKOFF_MS.length + 1;
+  const { fetchStub, calls } = stubFetch({
+    'se/rd/serde': Array.from({ length: attempts }, () =>
+      respond(429, '', { 'Retry-After': '999999' }),
+    ),
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 2, out.stdout);
+  assert.equal(calls.length, attempts);
+  assert.ok(
+    out.delays.every((ms) => ms <= MAX_RETRY_DELAY_MS),
+    String(out.delays),
+  );
+  assert.match(out.stderr, /serde 1\.0\.230: index returned HTTP 429/);
+});
+
+test('network: retries share one budget across the run, so rate limiting cannot stall it', async () => {
+  const names = ['aaaa', 'bbbb', 'cccc', 'dddd'];
+  const lock = networkLock(names.map((name) => ({ name, version: '1.0.0', source: REGISTRY })));
+  const limited = () => respond(429, '', { 'Retry-After': '3600' });
+  const { fetchStub, calls } = stubFetch(
+    Object.fromEntries(names.map((n) => [indexPath(n), Array.from({ length: 3 }, limited)])),
+  );
+  const out = await runNetwork(lock, fetchStub, { retryBudget: 2 });
+  assert.equal(out.status, 2, out.stdout);
+  // One request per crate, plus the two retries the budget allows.
+  assert.equal(calls.length, names.length + 2);
+  assert.deepEqual(out.delays, [MAX_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS]);
+  assert.match(out.stderr, /index returned HTTP 429 \(no retries left for this run\)/);
+  assert.match(out.stderr, /could not confirm 4 version\(s\)/);
+});
+
+test('the default retry budget bounds the total wait to well under a few minutes', () => {
+  assert.ok(Number.isInteger(MAX_TOTAL_RETRIES) && MAX_TOTAL_RETRIES > 0);
+  // Worst case: every retry waits the cap; the waits run on 8 workers at once.
+  assert.ok((MAX_TOTAL_RETRIES * MAX_RETRY_DELAY_MS) / 8 <= 60_000);
+});
+
+test('network: a request that never answers times out and fails closed', async () => {
+  const hang = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+    });
+  const attempts = RETRY_BACKOFF_MS.length + 1;
+  const { fetchStub, calls } = stubFetch({
+    'se/rd/serde': Array.from({ length: attempts }, () => hang),
+  });
+  const started = Date.now();
+  const out = await runNetwork(networkLock(), fetchStub, { timeoutMs: 20 });
+  assert.equal(out.status, 2, out.stdout);
+  assert.equal(calls.length, attempts);
+  assert.match(out.stderr, /serde 1\.0\.230: .*(timed out|timeout|aborted)/i);
+  assert.ok(Date.now() - started < 5000, 'the timeout must come from timeoutMs');
+});
+
+test('network: a network error is retried', async () => {
+  const { fetchStub, calls } = stubFetch({
+    'se/rd/serde': [() => Promise.reject(new TypeError('fetch failed')), respond(200, SERDE_OK)],
+  });
+  const out = await runNetwork(networkLock(), fetchStub);
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(calls.length, 2);
+});
+
+test('network: a yanked version over the network fails with exit 1', async () => {
+  const lock = networkLock([
+    { name: 'serde', version: '1.0.230', source: REGISTRY },
+    { name: 'pin-project-lite', version: '0.2.17', source: REGISTRY },
+  ]);
+  const { fetchStub } = stubFetch({
+    'se/rd/serde': [respond(200, SERDE_OK)],
+    'pi/n-/pin-project-lite': [
+      respond(
+        200,
+        indexLine('pin-project-lite', '0.2.17', true) +
+          indexLine('pin-project-lite', '0.2.19', false),
+      ),
+    ],
+  });
+  const out = await runNetwork(lock, fetchStub);
+  assert.equal(out.status, 1, out.stdout);
+  assert.match(out.stderr, /yanked: pin-project-lite 0\.2\.17/);
+  assert.doesNotMatch(out.stderr, /serde/);
+});
+
+test('retryDelayMs uses the backoff, honours Retry-After and caps it', () => {
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  assert.equal(retryDelayMs(0, null, now), RETRY_BACKOFF_MS[0]);
+  assert.equal(retryDelayMs(1, null, now), RETRY_BACKOFF_MS[1]);
+  // A Retry-After shorter than the backoff does not shorten it.
+  assert.equal(retryDelayMs(1, '0', now), RETRY_BACKOFF_MS[1]);
+  assert.equal(retryDelayMs(0, '7', now), 7000);
+  assert.equal(retryDelayMs(0, '86400', now), MAX_RETRY_DELAY_MS);
+  assert.equal(retryDelayMs(0, 'Tue, 15 Dec 2026 12:00:05 GMT', now), 5000);
+  assert.equal(retryDelayMs(0, 'Wed, 16 Dec 2026 12:00:00 GMT', now), MAX_RETRY_DELAY_MS);
+  // Unparseable or past values fall back to the backoff.
+  assert.equal(retryDelayMs(0, 'soon', now), RETRY_BACKOFF_MS[0]);
+  assert.equal(retryDelayMs(0, '-5', now), RETRY_BACKOFF_MS[0]);
+  assert.equal(retryDelayMs(0, 'Mon, 14 Dec 2026 12:00:00 GMT', now), RETRY_BACKOFF_MS[0]);
+  assert.ok(MAX_RETRY_DELAY_MS <= 30_000, 'the cap must keep a release from stalling');
 });
