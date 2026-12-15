@@ -90,6 +90,9 @@ type RecoveryHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 pub(crate) type WriterHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+type ReadersUnavailableHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared, cloneable application state handed to every handler.
 #[derive(Clone)]
 pub struct AppState {
@@ -121,6 +124,11 @@ pub struct AppState {
     /// task once it holds writer admission, before its database work starts.
     #[cfg(test)]
     writer_hook: Option<WriterHook>,
+    /// Test hook that makes every reader acquire fail after running it, as
+    /// if no read-only connection could be opened. Applies to projects
+    /// opened after it is set.
+    #[cfg(test)]
+    readers_unavailable: Option<ReadersUnavailableHook>,
 }
 
 #[derive(Debug)]
@@ -187,6 +195,8 @@ impl AppState {
             recovery_hook: None,
             #[cfg(test)]
             writer_hook: None,
+            #[cfg(test)]
+            readers_unavailable: None,
         }
     }
 
@@ -260,6 +270,14 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn with_recovery_hook(mut self, hook: RecoveryHook) -> Self {
         self.recovery_hook = Some(hook);
+        self
+    }
+
+    /// Make every reader acquire on projects opened from now on run `hook`
+    /// and then fail, as if no read-only connection could be opened.
+    #[cfg(test)]
+    pub(crate) fn with_readers_unavailable(mut self, hook: ReadersUnavailableHook) -> Self {
+        self.readers_unavailable = Some(hook);
         self
     }
 
@@ -406,13 +424,19 @@ impl AppState {
         let mut writer = KindlingService::new(store);
         writer.set_generic_event_settings(self.service_settings());
         let preparer = writer.generic_event_preparer();
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut readers = ReaderPool::new(db_path, MAX_READERS_PER_PROJECT);
+        #[cfg(test)]
+        {
+            readers.unavailable = self.readers_unavailable.clone();
+        }
         let project = Arc::new(Project {
             writer: Arc::new(Mutex::new(writer)),
             admission: Arc::new(AsyncMutex::new(())),
             keyed_permit: Arc::new(Semaphore::new(1)),
             keyed_preparation: Arc::new(AsyncMutex::new(())),
             preparer,
-            readers: ReaderPool::new(db_path, MAX_READERS_PER_PROJECT),
+            readers,
             first_pass: Mutex::new(None),
             first_pass_started: AtomicBool::new(false),
         });
@@ -851,6 +875,9 @@ struct ReaderPool {
     max: usize,
     state: Mutex<PoolState>,
     available: Condvar,
+    /// Test hook: when set, every acquire runs it and then fails.
+    #[cfg(test)]
+    unavailable: Option<ReadersUnavailableHook>,
 }
 
 struct PoolState {
@@ -869,12 +896,21 @@ impl ReaderPool {
                 open: 0,
             }),
             available: Condvar::new(),
+            #[cfg(test)]
+            unavailable: None,
         }
     }
 
     /// Take an idle reader, open a new one under the cap, or wait for one to
     /// be returned. Blocks; call only from the blocking pool.
     fn acquire(&self) -> Result<ReaderLease<'_>, ServiceError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.unavailable {
+            hook();
+            return Err(
+                StoreError::Io(std::io::Error::other("test: no read-only connection")).into(),
+            );
+        }
         let mut state = self.state.lock().expect("reader pool mutex poisoned");
         loop {
             if let Some(service) = state.idle.pop() {
@@ -1706,6 +1742,91 @@ mod tests {
                 capsule_status(&state, PROJECT, &ids[0]),
                 kindling_types::CapsuleStatus::Closed,
             );
+        });
+    }
+
+    /// GH-598: with no read-only connection, a recovery pass lists its
+    /// candidates on the writer once it holds writer admission. That wait
+    /// must not park a blocking-pool thread either, and the listing must not
+    /// keep admission for the whole pass: once a held write releases it, the
+    /// pass still closes every abandoned capsule.
+    #[test]
+    fn recovery_without_a_reader_waits_for_admission_off_the_blocking_pool() {
+        const PROJECT: &str = "/test/recovery-no-reader";
+        const WAIT: Duration = Duration::from_secs(3);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let home = tempfile::tempdir().unwrap();
+            let ids = seed_abandoned_before_open(home.path(), PROJECT, 2);
+            let (refused, mut refused_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (reached, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
+            let state = AppState::new(home.path().to_path_buf())
+                .with_readers_unavailable(Arc::new(move || {
+                    let _ = refused.send(());
+                }))
+                .with_recovery_hook(Arc::new(move || {
+                    let _ = reached.send(());
+                }));
+
+            // Open without starting recovery, take writer admission as a
+            // foreground write would, then start the first pass behind it.
+            let project = state.open_project(PROJECT, None).unwrap();
+            let held = Arc::clone(&project.admission).lock_owned().await;
+            state.kick_first_pass(&project);
+            tokio::time::timeout(WAIT, refused_rx.recv())
+                .await
+                .expect("the pass never asked for a reader")
+                .unwrap();
+            // Let the pass move on from the refused reader to its wait for
+            // admission before the foreground job queues.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // The read is refused a reader too and falls back to the writer,
+            // which nobody has locked. It must still get a blocking thread.
+            let read = state.read(PROJECT.to_string(), |svc| {
+                Ok(svc.get_capsule("missing")?.is_none())
+            });
+            assert!(tokio::time::timeout(WAIT, read)
+                .await
+                .expect("a recovery pass waiting to list on the writer starved the blocking pool")
+                .unwrap());
+            assert!(
+                reached_rx.try_recv().is_err(),
+                "recovery must not list on the writer while a write holds admission",
+            );
+            for id in &ids {
+                assert_eq!(
+                    capsule_status(&state, PROJECT, id),
+                    kindling_types::CapsuleStatus::Open,
+                    "recovery must not close a capsule while a write holds admission",
+                );
+            }
+
+            drop(held);
+            tokio::time::timeout(WAIT, state.first_pass_finished(PROJECT))
+                .await
+                .expect("the pass never finished after admission was released");
+            let mut closes = 0;
+            while reached_rx.try_recv().is_ok() {
+                closes += 1;
+            }
+            assert_eq!(
+                closes,
+                ids.len(),
+                "the writer listing must find every capsule"
+            );
+            for id in &ids {
+                assert_eq!(
+                    capsule_status(&state, PROJECT, id),
+                    kindling_types::CapsuleStatus::Closed,
+                );
+            }
         });
     }
 
