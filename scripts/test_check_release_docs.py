@@ -24,6 +24,9 @@ def record(title, other, headings):
 
 
 VALID = ["## [Unreleased]", "## [0.2.0] - 2026-02-28", "## [0.1.0] - 2026-01-02"]
+MISALIGNED = (
+    "ERROR: Release versions/dates or ordering differ between changelog and engineering history"
+)
 
 
 class CheckReleaseDocs(unittest.TestCase):
@@ -89,6 +92,27 @@ class CheckReleaseDocs(unittest.TestCase):
             result, "ENGINEERING-HISTORY.md: malformed version heading '## [0.2.0] - 26-02-28'"
         )
         self.assertNotIn("CHANGELOG.md: malformed", result.stderr)
+
+    def assert_only_misaligned(self, result):
+        # Each record is valid on its own, so the alignment check must be the
+        # only reason the checker rejects them.
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr.splitlines(), [MISALIGNED])
+
+    def test_valid_records_with_different_releases_are_rejected(self):
+        history = VALID[:1] + ["## [0.3.0] - 2026-02-28"] + VALID[2:]
+        self.assert_only_misaligned(self.run_checker(VALID, history))
+
+    def test_valid_records_missing_a_release_in_one_are_rejected(self):
+        self.assert_only_misaligned(self.run_checker(VALID, VALID[:2]))
+
+    def test_same_release_with_different_dates_is_rejected(self):
+        history = VALID[:1] + ["## [0.2.0] - 2026-03-01"] + VALID[2:]
+        self.assert_only_misaligned(self.run_checker(VALID, history))
+
+    def test_same_releases_in_a_different_order_are_rejected(self):
+        history = [VALID[0], VALID[2], VALID[1]]
+        self.assert_only_misaligned(self.run_checker(VALID, history))
 
 
 if __name__ == "__main__":
