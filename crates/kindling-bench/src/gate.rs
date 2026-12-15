@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::filesystem::durability_measured;
 use crate::workloads::WorkloadGroup;
 
 /// The metrics the gate checks, in report order.
@@ -88,7 +89,8 @@ pub fn median(values: &[f64]) -> f64 {
 /// # Errors
 /// When there are no runs, a run has no durability record, lacks a gated
 /// metric, has no samples for one or spooled any of its writes (an
-/// incomplete run), or the runs were made on different filesystems.
+/// incomplete run), the runs were made on different filesystems, or a run's
+/// `durabilityMeasured` disagrees with its filesystem's classification.
 pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
     let first = runs.first().ok_or("the gate needs at least one run")?;
     let durability = first
@@ -96,16 +98,31 @@ pub fn evaluate(runs: &[WorkloadGroup]) -> Result<Gate, String> {
         .as_ref()
         .ok_or_else(|| format!("run 1 of '{}' has no durability record", first.name))?;
     for (index, run) in runs.iter().enumerate() {
-        let filesystem = run
+        let record = run
             .durability
             .as_ref()
-            .map(|record| record.filesystem.as_str())
             .ok_or_else(|| format!("run {} has no durability record", index + 1))?;
+        let filesystem = record.filesystem.as_str();
         if filesystem != durability.filesystem {
             return Err(format!(
                 "run {} is on filesystem '{filesystem}', run 1 on '{}'",
                 index + 1,
                 durability.filesystem
+            ));
+        }
+        // The verdict below reads run 1's flag; with every run on the same
+        // filesystem, this check makes every run's flag agree with it.
+        let expected = durability_measured(filesystem);
+        if record.durability_measured != expected {
+            return Err(format!(
+                "run {} records durabilityMeasured {} on '{filesystem}', which is {}",
+                index + 1,
+                record.durability_measured,
+                if expected {
+                    "a disk filesystem"
+                } else {
+                    "not a disk filesystem"
+                }
             ));
         }
     }

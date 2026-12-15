@@ -171,6 +171,10 @@ spool is left out of the samples and counted in the metric's `spooled` field
 (warmup writes included, since the next delivered write replays them). The
 gate refuses a run with any spooled gated write as incomplete: the command
 exits non-zero with an error and no verdict, like a run with no samples.
+It refuses the runs the same way when they were made on different
+filesystems, or when any run's `durabilityMeasured` disagrees with its
+filesystem (for example tmpfs recorded as measured, or ext4 as unmeasured),
+since every run must be classified the same way before a verdict is given.
 
 A `fail` blocks the release and returns the decision to the maintainer. The
 same command on macOS gives the APFS report; there, keyed writes at 5/s can

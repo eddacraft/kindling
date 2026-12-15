@@ -482,3 +482,38 @@ fn outcomes_serialize_in_kebab_case() {
         "\"not-measured\""
     );
 }
+
+/// Every run's `durabilityMeasured` must match its filesystem's
+/// classification, not only run 1's (GH-539): a later ext4 run recorded as
+/// unmeasured would otherwise be gated on run 1's flag and pass.
+#[test]
+fn a_later_run_recorded_as_unmeasured_is_refused() {
+    let mut unmeasured = run("ext4", 1.0, 1.0);
+    unmeasured.durability.as_mut().unwrap().durability_measured = false;
+    let runs = [run("ext4", 1.0, 1.0), unmeasured, run("ext4", 1.0, 1.0)];
+    let err = evaluate(&runs).unwrap_err();
+    assert!(err.contains("run 2"), "{err}");
+    assert!(err.contains("durabilityMeasured"), "{err}");
+    assert!(err.contains("ext4"), "{err}");
+}
+
+/// A memory filesystem recorded as measured is refused, rather than gated as
+/// another disk filesystem and reported `not-applicable` with a zero exit.
+#[test]
+fn a_memory_filesystem_recorded_as_measured_is_refused() {
+    let mut claimed = run("tmpfs", 1.0, 1.0);
+    claimed.durability.as_mut().unwrap().durability_measured = true;
+    let err = evaluate(&[claimed]).unwrap_err();
+    assert!(err.contains("run 1"), "{err}");
+    assert!(err.contains("tmpfs"), "{err}");
+}
+
+/// An ext4 run 1 recorded as unmeasured is refused too, even when the later
+/// runs agree with the classification.
+#[test]
+fn a_first_run_recorded_as_unmeasured_is_refused() {
+    let mut unmeasured = run("ext4", 1.0, 1.0);
+    unmeasured.durability.as_mut().unwrap().durability_measured = false;
+    let err = evaluate(&[unmeasured, run("ext4", 1.0, 1.0)]).unwrap_err();
+    assert!(err.contains("run 1"), "{err}");
+}
