@@ -185,8 +185,8 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
 
     // Parse the hook context. An empty stdin is treated as an empty object.
     // Anything else must be a JSON object; its fields are then read one by
-    // one, so a wrong-typed field is dropped (and reported) instead of the
-    // whole event.
+    // one, so a wrong-typed field, or a Bash result that cannot be decoded,
+    // is dropped (and reported) instead of the whole event.
     let (input, ignored) = if buf.iter().all(u8::is_ascii_whitespace) {
         (HookInput::default(), Vec::new())
     } else {
@@ -211,9 +211,11 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
                 )
             })?
     };
+    // `ignored` holds both wrong-typed fields and undecodable results (#597),
+    // so the line says neither "wrong type" nor "undecodable".
     if !ignored.is_empty() {
         eprintln!(
-            "[kindling] {label} warning: ignored field(s) with an unexpected type: {}",
+            "[kindling] {label} warning: ignored field(s) that could not be read: {}",
             ignored.join(", ")
         );
     }

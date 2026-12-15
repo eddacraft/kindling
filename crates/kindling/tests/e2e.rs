@@ -389,7 +389,7 @@ async fn subagent_stop_wrong_typed_agent_field_still_captures() {
         assert_eq!(
             stderr.trim_end(),
             format!(
-                "[kindling] SubagentStop warning: ignored field(s) with an unexpected type: {field}"
+                "[kindling] SubagentStop warning: ignored field(s) that could not be read: {field}"
             ),
         );
     }
@@ -1678,7 +1678,7 @@ async fn session_start_wrong_typed_source_still_injects() {
         );
         assert_eq!(
             stderr.trim_end(),
-            "[kindling] SessionStart warning: ignored field(s) with an unexpected type: source",
+            "[kindling] SessionStart warning: ignored field(s) that could not be read: source",
             "source {bad}"
         );
     }
