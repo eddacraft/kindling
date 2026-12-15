@@ -39,9 +39,13 @@ on:
       - '!**/*.md'
   workflow_dispatch:
 
+# Push and pull_request runs share one group per ref, so a newer push or PR
+# update cancels the run it supersedes. A workflow_dispatch run (the 015e
+# release check) gets a group of its own, keyed by run id, so a later push to
+# the same ref cannot cancel it and it cannot cancel anything else.
 concurrency:
-  group: failpoints-${{ github.ref }}
-  cancel-in-progress: true
+  group: failpoints-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
