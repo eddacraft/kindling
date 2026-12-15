@@ -52,10 +52,14 @@ same PR.
 | A type in `kindling-types` that derives `TS` | `cargo test -p kindling-types --features ts-rs`, then `node packages/kindling/scripts/sync-types.mjs`   | `ts-bindings`, `ts-generated-copy`     |
 | `schema/schema.sql` or `schema/version.json` | `scripts/sync-vendored-schema.sh`, then the binding steps above (the thin client copies the schema too) | `vendored-schema`, `ts-generated-copy` |
 | Any Rust code                                | `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`                        | `fmt`, `clippy`                        |
-| TS or Markdown                               | `pnpm run format` (oxfmt) and `pnpm run lint` (oxlint)                                                  | `ci.yml / check`                       |
+| TS, JS, JSON, YAML or Markdown               | `pnpm run format` (oxfmt; CI runs `pnpm run format:check`) and `pnpm run lint` (oxlint)                 | `ci.yml / check`                       |
 | A Markdown link, heading or linked file      | `python3 scripts/check-md-links.py` (`vendor/` and the APS templates are excluded)                      | `docs-links.yml / check`               |
 | Adapter fixture source cases                 | `node packages/kindling/scripts/sync-fixtures.mjs`, then the adapter and consumer fixture tests         | `ci.yml / test`                        |
 | `schema/fixtures/generic-event-*-v1.json`    | Nothing: these are frozen `generic-event@1` contracts. Changing one needs `@2` (see invariant 5)        | `test`                                 |
+
+Whole-repo formatting commits are listed in `.git-blame-ignore-revs`. Run
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` once per clone so
+`git blame` skips them.
 
 The `windows-tcp` job runs on a native Windows runner. It runs the loopback-TCP
 transport, the demo recipe quoting, the daemon ownership lock (`LockFileEx`) and
