@@ -130,10 +130,33 @@ async fn held_keyed_probe_does_not_hold_the_project_writer() {
     );
 }
 
+/// Await `wait` and check it finished within `budget` of wall-clock time.
+///
+/// The async timeout alone is not enough on the current-thread test runtime:
+/// it only fires when the runtime polls it, so work that blocks synchronously
+/// inside a poll and then completes is reported as on time however long it
+/// took. The elapsed check measures that case too.
+async fn within<F: std::future::Future>(
+    budget: std::time::Duration,
+    what: &str,
+    wait: F,
+) -> F::Output {
+    let start = std::time::Instant::now();
+    let output = tokio::time::timeout(budget, wait)
+        .await
+        .unwrap_or_else(|_| panic!("{what}: still pending after {budget:?}"));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed <= budget,
+        "{what}: finished after {elapsed:?}, past its {budget:?} deadline; \
+         something blocked the runtime thread instead of yielding"
+    );
+    output
+}
+
 #[tokio::test]
 async fn cold_keyed_open_and_invalid_requests_have_bounded_waits() {
     use std::time::Duration;
-    use tokio::time::timeout;
 
     let home = tempfile::tempdir().unwrap();
     let path = kindling_store::project_db_path(home.path(), PROJECT_A);
@@ -147,8 +170,9 @@ async fn cold_keyed_open_and_invalid_requests_have_bounded_waits() {
 
     let mut invalid = envelope();
     invalid["envelopeVersion"] = json!(2);
-    timeout(
+    within(
         Duration::from_millis(350),
+        "an invalid append must not touch the contended database",
         assert_error(
             &router,
             APPEND,
@@ -159,10 +183,10 @@ async fn cold_keyed_open_and_invalid_requests_have_bounded_waits() {
             json!({"supported": 1}),
         ),
     )
-    .await
-    .expect("an invalid append must not touch the contended database");
-    timeout(
+    .await;
+    within(
         Duration::from_millis(350),
+        "an invalid lookup must not touch the contended database",
         assert_error(
             &router,
             LOOKUP,
@@ -173,11 +197,11 @@ async fn cold_keyed_open_and_invalid_requests_have_bounded_waits() {
             json!({"field": "schemaName"}),
         ),
     )
-    .await
-    .expect("an invalid lookup must not touch the contended database");
+    .await;
 
-    timeout(
+    within(
         Duration::from_secs(3),
+        "the keyed cold open must finish before the ordinary 5s default",
         assert_error(
             &router,
             APPEND,
@@ -188,8 +212,7 @@ async fn cold_keyed_open_and_invalid_requests_have_bounded_waits() {
             Value::Null,
         ),
     )
-    .await
-    .expect("the keyed cold open must finish before the ordinary 5s default");
+    .await;
     assert!(state.known_project_ids().is_empty());
 
     connection.execute_batch("ROLLBACK").unwrap();
