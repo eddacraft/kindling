@@ -431,6 +431,16 @@ fn sanitize_command_assignments(text: &str) -> String {
         .into_owned()
 }
 
+/// Extract the executable/command name from a shell command string, skipping
+/// leading environment variable assignments (`VAR=value`), command separators
+/// (`;`, `&&`, `||`, `|`, `&`), and `env` wrappers with their options and
+/// option operands (see [`skip_env_arguments`]). Returns `None` when the
+/// command consists solely of variable assignments, when the remaining token
+/// itself carries a secret or assignment, or when an `env` wrapper's options
+/// leave the executable ambiguous.
+///
+/// This mirrors `extract_command_name` in the `kindling` crate's hook filter;
+/// that crate's `service_extractor_agrees_with_hook` test pins the two (#653).
 fn extract_command_name(command: Option<&str>) -> Option<String> {
     let command = command?;
     let tokens = shell_tokens(command.trim());
@@ -443,20 +453,17 @@ fn extract_command_name(command: Option<&str>) -> Option<String> {
             continue;
         }
         if tok == "env" {
-            let mut look = idx + 1;
-            let mut saw_env_arg = false;
-            while look < tokens.len() {
-                let next = tokens[look].as_str();
-                if next.starts_with('-') || is_shell_assignment(next) {
-                    saw_env_arg = true;
-                    look += 1;
-                } else {
-                    break;
-                }
-            }
-            if (look < tokens.len() && !is_shell_operator(&tokens[look])) || saw_env_arg {
+            let look = skip_env_arguments(&tokens, idx + 1)?;
+            let names_command = look < tokens.len() && !is_shell_operator(&tokens[look]);
+            if names_command {
                 idx = look;
                 continue;
+            }
+            if look > idx + 1 {
+                // `env` with options or assignments but no command only
+                // prints the environment; the next command after a shell
+                // operator is not what this one runs, so decline.
+                return None;
             }
         }
         break;
@@ -477,6 +484,87 @@ fn extract_command_name(command: Option<&str>) -> Option<String> {
         return None;
     }
     Some(cleaned)
+}
+
+/// Skip the options and `NAME=VALUE` assignments that follow an `env` word,
+/// starting at `start`, and return the index of the first word after them.
+///
+/// Options that take an operand consume it, attached (`-uFOO`,
+/// `--unset=FOO`) or as the next word (`-u FOO`, `--unset FOO`). The
+/// recognised options are the union of GNU and BSD `env`: `-i`/`-`, `-0`, `-v`,
+/// `-a`, `-u`, `-C`, `-P`, and the GNU long forms. Option parsing stops at
+/// `--`, at `-`, or at the first assignment or other word, as `env` itself
+/// does (it parses options with a leading `+`).
+///
+/// Returns `None` when the executable cannot be placed with certainty: an
+/// unknown or abbreviated option, a missing operand, `-S`/`--split-string`
+/// (the command is inside the string), `--help`/`--version` (nothing runs),
+/// or a dash word after option parsing has stopped.
+fn skip_env_arguments(tokens: &[String], start: usize) -> Option<usize> {
+    let mut look = start;
+    let mut options_done = false;
+    while let Some(tok) = tokens.get(look).map(String::as_str) {
+        if is_shell_assignment(tok) {
+            options_done = true;
+            look += 1;
+            continue;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        if options_done {
+            return None;
+        }
+        look += 1;
+        if tok == "--" || tok == "-" {
+            options_done = true;
+            continue;
+        }
+        let takes_next_word = match tok.strip_prefix("--") {
+            Some(long) => env_long_option_takes_next_word(long)?,
+            None => env_short_options_take_next_word(&tok[1..])?,
+        };
+        if takes_next_word {
+            match tokens.get(look) {
+                Some(operand) if !is_shell_operator(operand) => look += 1,
+                _ => return None,
+            }
+        }
+    }
+    Some(look)
+}
+
+/// For a GNU long `env` option (without its leading `--`), whether it takes
+/// the next word as its operand. `None` declines: unknown or abbreviated
+/// options, `--split-string`, and options after which no command runs.
+fn env_long_option_takes_next_word(option: &str) -> Option<bool> {
+    let (name, value) = match option.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (option, None),
+    };
+    match name {
+        "argv0" | "unset" | "chdir" => Some(value.is_none()),
+        "block-signal" | "default-signal" | "ignore-signal" => Some(false),
+        "ignore-environment" | "null" | "debug" | "list-signal-handling" if value.is_none() => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// For a cluster of short `env` options (without the leading `-`), whether
+/// the last one takes the next word as its operand. An operand-taking option
+/// followed by more characters has its operand attached. `None` declines:
+/// unknown options and `-S`.
+fn env_short_options_take_next_word(cluster: &str) -> Option<bool> {
+    for (pos, flag) in cluster.char_indices() {
+        match flag {
+            'i' | '0' | 'v' => {}
+            'a' | 'u' | 'C' | 'P' => return Some(pos + flag.len_utf8() == cluster.len()),
+            _ => return None,
+        }
+    }
+    Some(false)
 }
 
 fn is_shell_operator(tok: &str) -> bool {
@@ -590,6 +678,45 @@ mod tests {
             assert_eq!(
                 sanitize_command_assignments(input),
                 "SETTING=[REDACTED]; echo done"
+            );
+        }
+    }
+
+    /// `env` options that take an operand must consume it, so the operand is
+    /// never recorded as the executable (#653, the service twin of #541).
+    /// The full #541 table runs against both extractors in the `kindling`
+    /// crate's `service_extractor_agrees_with_hook` test.
+    #[test]
+    fn env_wrapper_skips_option_operands_or_declines() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("env", Some("env")),
+            ("env ls", Some("ls")),
+            ("env -i FOO=1 ls", Some("ls")),
+            ("env FOO=1", None),
+            ("env -u FOO ls", Some("ls")),
+            ("env -C /tmp ls", Some("ls")),
+            ("env -P /usr/bin ls", Some("ls")),
+            ("env -iuFOO ls", Some("ls")),
+            ("env --unset=FOO ls", Some("ls")),
+            ("env --chdir /tmp ls", Some("ls")),
+            ("env -a name ls", Some("ls")),
+            ("env -u FOO -- ls", Some("ls")),
+            ("env -u FOO env -C /tmp ls", Some("ls")),
+            ("env -S 'ls -l'", None),
+            ("env --split-string='ls -l'", None),
+            ("env -u", None),
+            ("env -u ; ls", None),
+            ("env -C /tmp && make", None),
+            ("env -x FOO ls", None),
+            ("env --uns FOO ls", None),
+            ("env FOO=1 -u BAR ls", None),
+            ("env --help", None),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(
+                extract_command_name(Some(command)).as_deref(),
+                *expected,
+                "command: {command}"
             );
         }
     }
