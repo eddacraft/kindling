@@ -183,6 +183,11 @@ impl RunOptions {
 /// The group the ext4 release gate runs.
 pub const KEYED_DURABLE_GROUP: &str = "keyed-durable";
 
+/// Hidden flag that marks an invocation as the child `run_group_isolated`
+/// spawned. Only that child measures an isolated group in its own process;
+/// any other `--only-group` run in isolated mode spawns one (GH-608).
+pub const HARNESS_CHILD_FLAG: &str = "--harness-child";
+
 const GROUP_NAMES: &[&str] = &[
     "cold-start",
     "direct-service",
@@ -306,6 +311,7 @@ pub fn run_group_isolated(
         group,
         "--measurement-scope",
         "isolated-child",
+        HARNESS_CHILD_FLAG,
     ]);
     if let Some(data_dir) = &opts.data_dir {
         command.arg("--data-dir").arg(data_dir);
