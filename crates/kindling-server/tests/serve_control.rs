@@ -12,14 +12,17 @@
 
 mod support;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kindling_server::{
-    acquire_pid_lock, serve_control, serve_with_options, ServeOptions, ServerConfig, ServerError,
+    acquire_pid_lock, serve_control, serve_with_options, ServeControl, ServeHandle, ServeOptions,
+    ServerConfig, ServerError,
 };
 use serde_json::json;
 use support::Client;
+use tokio::task::JoinHandle;
 
 const PROJECT: &str = "/tmp/serve-control/proj";
 
@@ -49,6 +52,86 @@ fn db_path(home: &Path) -> PathBuf {
     kindling_store::project_db_path(home, PROJECT)
 }
 
+/// How long a test waits for a daemon to report ready, or for serve to refuse
+/// to start. Readiness takes milliseconds; this is generous so a loaded CI
+/// runner is never mistaken for a hang.
+const READY_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a test waits for serve to return after shutdown when the test
+/// asserts nothing about how quickly it stops. It covers the
+/// [`kindling_server::CONNECTION_DRAIN`] bound with room for a slow runner.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Await `future`, failing the test with a message naming `what` if it has not
+/// finished within `deadline`, so a wait that never ends fails instead of
+/// hanging the suite.
+async fn within<F: Future>(deadline: Duration, what: &str, future: F) -> F::Output {
+    match tokio::time::timeout(deadline, future).await {
+        Ok(output) => output,
+        Err(_) => panic!("timed out after {deadline:?} waiting for {what}"),
+    }
+}
+
+/// A serve call spawned on the test runtime, with its handle.
+///
+/// Dropping the guard, including while a failed assertion unwinds, requests
+/// shutdown and aborts the serve task, so a failing test never leaves a daemon
+/// holding its socket and PID lock while the rest of the suite runs.
+struct ServeGuard {
+    handle: ServeHandle,
+    task: Option<JoinHandle<Result<(), ServerError>>>,
+}
+
+impl ServeGuard {
+    fn spawn(config: ServerConfig, options: ServeOptions) -> Self {
+        let (control, handle) = serve_control();
+        Self::spawn_with(control, handle, config, options)
+    }
+
+    /// Spawn serve with a control pair the test has already inspected.
+    fn spawn_with(
+        control: ServeControl,
+        handle: ServeHandle,
+        config: ServerConfig,
+        options: ServeOptions,
+    ) -> Self {
+        let task = tokio::spawn(serve_with_options(config, options, control));
+        Self {
+            handle,
+            task: Some(task),
+        }
+    }
+
+    /// Wait, within [`READY_DEADLINE`], for the daemon to report ready.
+    async fn ready(&self) -> bool {
+        within(
+            READY_DEADLINE,
+            "the daemon to report ready",
+            self.handle.ready(),
+        )
+        .await
+    }
+
+    /// Wait, within `deadline`, for serve to return, and return its result.
+    /// This does not request shutdown. On timeout the task stays in the guard,
+    /// so the panic's unwind aborts it.
+    async fn join(&mut self, deadline: Duration, what: &str) -> Result<(), ServerError> {
+        let task = self.task.as_mut().expect("serve was already joined");
+        let joined = within(deadline, what, task).await;
+        self.task = None;
+        joined.expect("serve task panicked")
+    }
+}
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.handle.shutdown();
+            task.abort();
+        }
+    }
+}
+
 #[tokio::test]
 async fn ready_fires_once_the_daemon_listens_and_shutdown_stops_it() {
     let home = tempfile::tempdir().unwrap();
@@ -56,26 +139,22 @@ async fn ready_fires_once_the_daemon_listens_and_shutdown_stops_it() {
     let socket = config.socket_path.clone();
     let (control, handle) = serve_control();
     assert!(!handle.is_ready());
-    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-
+    let mut serve = ServeGuard::spawn_with(control, handle, config, ServeOptions::default());
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), handle.ready())
-            .await
-            .unwrap(),
+        serve.ready().await,
         "ready must fire once the daemon owns its socket"
     );
-    assert!(handle.is_ready());
+    assert!(serve.handle.is_ready());
     let mut client = Client::connect(&socket).await;
     assert_eq!(
         client.send("GET", "/v1/health", None, None).await.status,
         hyper::StatusCode::OK
     );
 
-    handle.shutdown();
-    let result = tokio::time::timeout(Duration::from_secs(5), serve)
-        .await
-        .expect("shutdown must stop serve")
-        .unwrap();
+    serve.handle.shutdown();
+    let result = serve
+        .join(SHUTDOWN_DEADLINE, "shutdown to stop serve")
+        .await;
     assert!(result.is_ok(), "{result:?}");
     assert!(!socket.exists(), "the socket is removed on shutdown");
 }
@@ -85,12 +164,12 @@ async fn a_shutdown_requested_before_serve_starts_still_stops_it() {
     let home = tempfile::tempdir().unwrap();
     let (control, handle) = serve_control();
     handle.shutdown();
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
+    let result = within(
+        SHUTDOWN_DEADLINE,
+        "a sticky shutdown to stop serve",
         serve_with_options(config(home.path()), ServeOptions::default(), control),
     )
-    .await
-    .expect("a sticky shutdown must stop serve");
+    .await;
     assert!(result.is_ok(), "{result:?}");
 }
 
@@ -100,13 +179,23 @@ async fn a_daemon_that_loses_the_pid_lock_never_reports_ready() {
     let config = config(home.path());
     let _owner = acquire_pid_lock(&config.pid_path).unwrap();
     let (control, handle) = serve_control();
-    let result = serve_with_options(config, ServeOptions::default(), control).await;
+    let result = within(
+        READY_DEADLINE,
+        "serve to refuse a PID lock another daemon holds",
+        serve_with_options(config, ServeOptions::default(), control),
+    )
+    .await;
     assert!(
         matches!(result, Err(ServerError::AlreadyRunning(_))),
         "{result:?}"
     );
     assert!(
-        !handle.ready().await,
+        !within(
+            READY_DEADLINE,
+            "ready to report that serve ended",
+            handle.ready()
+        )
+        .await,
         "ready must report false when serve ends first"
     );
     assert!(!handle.is_ready());
@@ -126,9 +215,8 @@ async fn a_request_finished_after_serve_returns_is_refused() {
     let config = config(home.path());
     let socket = config.socket_path.clone();
     let pid_path = config.pid_path.clone();
-    let (control, handle) = serve_control();
-    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-    assert!(handle.ready().await);
+    let mut serve = ServeGuard::spawn(config, ServeOptions::default());
+    assert!(serve.ready().await);
 
     let body = envelope().to_string();
     let mut raw = UnixStream::connect(&socket).unwrap();
@@ -141,11 +229,13 @@ async fn a_request_finished_after_serve_returns_is_refused() {
     raw.write_all(head.as_bytes()).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    handle.shutdown();
-    let result = tokio::time::timeout(Duration::from_secs(20), serve)
-        .await
-        .expect("serve stops waiting for the connection after the drain bound")
-        .unwrap();
+    serve.handle.shutdown();
+    let result = serve
+        .join(
+            Duration::from_secs(20),
+            "serve to stop waiting for the connection after the drain bound",
+        )
+        .await;
     assert!(result.is_ok(), "{result:?}");
     let _new_owner = acquire_pid_lock(&pid_path).expect("the lock is free once serve returns");
 
@@ -187,9 +277,8 @@ async fn shutdown_does_not_wait_indefinitely_for_an_admitted_stalled_request_bod
     let config = config(home.path());
     let socket = config.socket_path.clone();
     let pid_path = config.pid_path.clone();
-    let (control, handle) = serve_control();
-    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-    assert!(handle.ready().await);
+    let mut serve = ServeGuard::spawn(config, ServeOptions::default());
+    assert!(serve.ready().await);
 
     // Complete headers (`\r\n\r\n`) plus one body byte: hyper dispatches the
     // request into the router, so `RequestGuard::admit` has entered while the
@@ -207,7 +296,7 @@ async fn shutdown_does_not_wait_indefinitely_for_an_admitted_stalled_request_bod
     // drain window: the request is admitted into the router with 3 s of drain
     // remaining (less than REQUEST_DECODE_TIMEOUT), so `activity.close()` at
     // CONNECTION_DRAIN expiry is what must cut off the stalled decode with 503.
-    handle.shutdown();
+    serve.handle.shutdown();
     tokio::time::sleep(Duration::from_secs(2)).await;
     raw.write_all(
         format!(
@@ -223,10 +312,12 @@ async fn shutdown_does_not_wait_indefinitely_for_an_admitted_stalled_request_bod
     raw.flush().unwrap();
 
     let after_admit = std::time::Instant::now();
-    let result = tokio::time::timeout(Duration::from_secs(5), serve)
-        .await
-        .expect("shutdown must cut off stalled decoding once CONNECTION_DRAIN elapses")
-        .unwrap();
+    let result = serve
+        .join(
+            Duration::from_secs(5),
+            "shutdown to cut off stalled decoding once CONNECTION_DRAIN elapses",
+        )
+        .await;
     assert!(result.is_ok(), "{result:?}");
     assert!(
         after_admit.elapsed() < Duration::from_millis(4500),
@@ -268,9 +359,8 @@ async fn serve_options_reach_every_project_the_daemon_serves() {
     settings.project_quota_bytes = Some(3);
     let mut options = ServeOptions::default();
     options.generic_events = settings;
-    let (control, handle) = serve_control();
-    let serve = tokio::spawn(serve_with_options(config, options, control));
-    assert!(handle.ready().await);
+    let mut serve = ServeGuard::spawn(config, options);
+    assert!(serve.ready().await);
 
     let mut client = Client::connect(&socket).await;
     for project in [PROJECT, "/tmp/serve-control/other"] {
@@ -292,11 +382,10 @@ async fn serve_options_reach_every_project_the_daemon_serves() {
     let health = client.send("GET", "/v1/health", None, None).await.json();
     assert_eq!(health["features"][0]["limits"]["projectQuotaBytes"], 3);
 
-    handle.shutdown();
-    let result = tokio::time::timeout(Duration::from_secs(10), serve)
-        .await
-        .unwrap()
-        .unwrap();
+    serve.handle.shutdown();
+    let result = serve
+        .join(SHUTDOWN_DEADLINE, "shutdown to stop serve")
+        .await;
     assert!(result.is_ok(), "{result:?}");
 }
 
@@ -323,11 +412,12 @@ async fn each_serve_call_has_its_own_instance_id_on_every_response() {
             None,
             "no id before the daemon is ready"
         );
-        let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-        assert!(tokio::time::timeout(Duration::from_secs(5), handle.ready())
-            .await
-            .unwrap());
-        let id = handle.instance_id().expect("a ready daemon has an id");
+        let mut serve = ServeGuard::spawn_with(control, handle, config, ServeOptions::default());
+        assert!(serve.ready().await);
+        let id = serve
+            .handle
+            .instance_id()
+            .expect("a ready daemon has an id");
         assert_eq!(id.len(), 32, "{id}");
         assert!(
             id.bytes()
@@ -345,11 +435,10 @@ async fn each_serve_call_has_its_own_instance_id_on_every_response() {
             assert_eq!(instance_header(&missing), Some(id.as_str()));
         }
 
-        handle.shutdown();
-        let result = tokio::time::timeout(Duration::from_secs(10), serve)
-            .await
-            .unwrap()
-            .unwrap();
+        serve.handle.shutdown();
+        let result = serve
+            .join(SHUTDOWN_DEADLINE, "shutdown to stop serve")
+            .await;
         assert!(result.is_ok(), "{result:?}");
         seen.push(id);
     }
@@ -370,22 +459,18 @@ async fn the_instance_id_is_not_the_tcp_secret() {
     let mut token_name = config.port_path.file_name().unwrap().to_os_string();
     token_name.push(".token");
     let token_path = config.port_path.with_file_name(token_name);
-    let (control, handle) = serve_control();
-    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-    assert!(tokio::time::timeout(Duration::from_secs(5), handle.ready())
-        .await
-        .unwrap());
-    let id = handle.instance_id().unwrap();
+    let mut serve = ServeGuard::spawn(config, ServeOptions::default());
+    assert!(serve.ready().await);
+    let id = serve.handle.instance_id().unwrap();
     let credentials = std::fs::read_to_string(token_path).unwrap();
     let secret = credentials.lines().nth(1).unwrap();
     assert!(!secret.is_empty());
     assert_ne!(id, secret);
     assert!(!secret.contains(&id) && !id.contains(secret));
 
-    handle.shutdown();
-    let result = tokio::time::timeout(Duration::from_secs(10), serve)
-        .await
-        .unwrap()
-        .unwrap();
+    serve.handle.shutdown();
+    let result = serve
+        .join(SHUTDOWN_DEADLINE, "shutdown to stop serve")
+        .await;
     assert!(result.is_ok(), "{result:?}");
 }
