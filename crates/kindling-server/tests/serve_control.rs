@@ -445,20 +445,30 @@ async fn each_serve_call_has_its_own_instance_id_on_every_response() {
     assert_ne!(seen[0], seen[1], "a new serve call is a new daemon");
 }
 
+/// A loopback-TCP daemon config on `home`.
+fn tcp_config(home: &Path) -> ServerConfig {
+    ServerConfig {
+        transport: kindling_server::Transport::Tcp,
+        ..config(home)
+    }
+}
+
+/// Where a TCP daemon on `config` publishes its credentials. `k.port` is a
+/// custom rendezvous, so the daemon's `token_path_for` appends `.token` to the
+/// full filename (not the legacy `kindling.token`).
+fn token_path(config: &ServerConfig) -> PathBuf {
+    let mut token_name = config.port_path.file_name().unwrap().to_os_string();
+    token_name.push(".token");
+    config.port_path.with_file_name(token_name)
+}
+
 /// KINTEG-016: the id is never the loopback-TCP bearer secret, which health
 /// and 401 responses would otherwise leak to an unauthenticated caller.
 #[tokio::test]
 async fn the_instance_id_is_not_the_tcp_secret() {
     let home = tempfile::tempdir().unwrap();
-    let config = ServerConfig {
-        transport: kindling_server::Transport::Tcp,
-        ..config(home.path())
-    };
-    // `k.port` is a custom rendezvous, so the daemon's `token_path_for`
-    // appends `.token` to the full filename (not the legacy `kindling.token`).
-    let mut token_name = config.port_path.file_name().unwrap().to_os_string();
-    token_name.push(".token");
-    let token_path = config.port_path.with_file_name(token_name);
+    let config = tcp_config(home.path());
+    let token_path = token_path(&config);
     let mut serve = ServeGuard::spawn(config, ServeOptions::default());
     assert!(serve.ready().await);
     let id = serve.handle.instance_id().unwrap();
@@ -467,6 +477,198 @@ async fn the_instance_id_is_not_the_tcp_secret() {
     assert!(!secret.is_empty());
     assert_ne!(id, secret);
     assert!(!secret.contains(&id) && !id.contains(secret));
+
+    serve.handle.shutdown();
+    let result = serve
+        .join(SHUTDOWN_DEADLINE, "shutdown to stop serve")
+        .await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// One HTTP/1 connection to a loopback-TCP daemon over TLS that trusts only
+/// the certificate the daemon published in its credential file.
+struct TcpClient {
+    sender: hyper::client::conn::http1::SendRequest<String>,
+}
+
+impl TcpClient {
+    async fn connect(port: u16, cert_der: Vec<u8>) -> Self {
+        use std::sync::Arc;
+        use tokio_rustls::rustls::{self, pki_types::ServerName};
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der.into()).unwrap();
+        // The same provider the daemon and client choose, so the test does not
+        // depend on a process-wide default.
+        #[allow(deprecated, reason = "classical TLS for the local transport")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = within(
+            READY_DEADLINE,
+            "a TCP connection to the daemon",
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .expect("connect to the daemon's loopback port");
+        let stream = within(
+            READY_DEADLINE,
+            "the TLS handshake with the daemon",
+            tokio_rustls::TlsConnector::from(Arc::new(tls))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp),
+        )
+        .await
+        .expect("TLS handshake with the daemon's published certificate");
+        let (sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .expect("http1 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Self { sender }
+    }
+
+    /// Send a bodiless request with an optional bearer token and project.
+    async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        project: Option<&str>,
+    ) -> support::TestResponse {
+        use http_body_util::BodyExt;
+
+        let mut builder = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "kindling.local");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(project) = project {
+            builder = builder.header(kindling_server::PROJECT_HEADER, project);
+        }
+        let request = builder.body(String::new()).unwrap();
+        let response = within(
+            READY_DEADLINE,
+            "the daemon's TCP response",
+            self.sender.send_request(request),
+        )
+        .await
+        .expect("send_request");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        support::TestResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+}
+
+/// #556 / KINTEG-016: over the real loopback-TCP listener, the public health
+/// response and the bearer gate's 401 both carry the ready daemon's instance
+/// id, and no response header or body carries the bearer secret.
+#[tokio::test]
+async fn tcp_health_and_unauthorized_responses_carry_the_instance_id_not_the_secret() {
+    let home = tempfile::tempdir().unwrap();
+    let config = tcp_config(home.path());
+    let token_path = token_path(&config);
+    let port_path = config.port_path.clone();
+    let mut serve = ServeGuard::spawn(config, ServeOptions::default());
+    assert!(serve.ready().await);
+    let id = serve
+        .handle
+        .instance_id()
+        .expect("a ready daemon has an id");
+
+    // Both rendezvous files are published before the daemon reports ready.
+    let port: u16 = std::fs::read_to_string(&port_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("the port file holds a port");
+    let credentials = std::fs::read_to_string(&token_path).unwrap();
+    let mut lines = credentials.lines();
+    assert_eq!(lines.next(), Some("kindling-tls-v1"));
+    let secret = lines.next().unwrap().to_string();
+    assert!(!secret.is_empty());
+    let cert = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(lines.next().unwrap())
+            .unwrap()
+    };
+    // Same length and alphabet as the real secret, but not it.
+    let wrong: String = secret
+        .bytes()
+        .map(|b| if b == b'0' { '1' } else { '0' })
+        .collect();
+    assert_ne!(wrong, secret);
+
+    let data = "/v1/capsules/open?sessionId=s";
+    let cases = [
+        ("public health", "/v1/health", None, hyper::StatusCode::OK),
+        (
+            "health with a wrong token",
+            "/v1/health",
+            Some(wrong.as_str()),
+            hyper::StatusCode::OK,
+        ),
+        (
+            "authorized health",
+            "/v1/health",
+            Some(secret.as_str()),
+            hyper::StatusCode::OK,
+        ),
+        (
+            "data request without a token",
+            data,
+            None,
+            hyper::StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "data request with a wrong token",
+            data,
+            Some(wrong.as_str()),
+            hyper::StatusCode::UNAUTHORIZED,
+        ),
+    ];
+
+    for (what, path, bearer, expected) in cases {
+        // A fresh connection per case, so a 401 that closes its connection
+        // cannot fail the next case.
+        let mut client = TcpClient::connect(port, cert.clone()).await;
+        let project = (path == data).then_some(PROJECT);
+        let response = client.send("GET", path, bearer, project).await;
+        assert_eq!(response.status, expected, "{what}");
+        assert_eq!(
+            instance_header(&response),
+            Some(id.as_str()),
+            "{what}: the response must name the ready daemon"
+        );
+        for (name, value) in &response.headers {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            assert!(
+                !value.contains(&secret),
+                "{what}: header {name} leaks the bearer secret"
+            );
+        }
+        assert!(
+            !String::from_utf8_lossy(&response.body).contains(&secret),
+            "{what}: the body leaks the bearer secret"
+        );
+    }
 
     serve.handle.shutdown();
     let result = serve
