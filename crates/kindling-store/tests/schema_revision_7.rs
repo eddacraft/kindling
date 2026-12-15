@@ -1,6 +1,7 @@
 //! Schema revision 7 tests (KINTEG-015a):
 //! - Migration 007 idempotence under racing opens
 //! - No-coupling golden test (no FK, trigger, CHECK, or FTS coupling to existing tables)
+//! - No core table holds a foreign key into a generic-event table (reverse FK direction)
 //! - `generic_event_usage` trigger accounting
 //! - Frozen 0.4.1 open gate compatibility (accepts revision-7 DB; INSERT/UPDATE/DELETE observations)
 //! - Every open-rule row for `user_version` 0, 1–4, 5, 6, 7, and above the current revision (writable & read-only)
@@ -300,6 +301,81 @@ fn no_coupling_golden_test() {
         .unwrap();
     assert!(!ddl.to_ascii_uppercase().contains("REFERENCES"));
     assert!(!ddl.to_ascii_uppercase().contains("CHECK"));
+}
+
+/// Generic-event tables share the `generic_event` name prefix
+/// (`generic_events`, `generic_event_usage`, and any later addition).
+fn is_generic_event_table(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("generic_event")
+}
+
+/// Every foreign key in the database as `(owning table, referenced table)`,
+/// read from `sqlite_master` so tables added by later migrations are covered.
+fn all_foreign_keys(conn: &Connection) -> Vec<(String, String)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.name, fk.\"table\"
+             FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS fk
+             WHERE m.type = 'table'
+             ORDER BY m.name, fk.id, fk.seq",
+        )
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The reverse direction of `no_coupling_golden_test` step 1: no core table
+/// (observations, capsules, pins, observation_meta, ...) may hold a foreign key
+/// into a generic-event table.
+#[test]
+fn no_core_table_has_a_foreign_key_into_generic_events() {
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    let conn = store.connection();
+
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let tables: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let (generic, core): (Vec<&String>, Vec<&String>) =
+        tables.iter().partition(|t| is_generic_event_table(t));
+
+    // The enumeration must see both sides, or the check below is vacuous.
+    for expected in ["generic_events", "generic_event_usage"] {
+        assert!(
+            generic.iter().any(|t| *t == expected),
+            "expected generic-event table {expected} in {generic:?}"
+        );
+    }
+    for expected in ["observations", "capsules", "capsule_observations", "pins"] {
+        assert!(
+            core.iter().any(|t| *t == expected),
+            "expected core table {expected} in {core:?}"
+        );
+    }
+
+    let fks = all_foreign_keys(conn);
+    // The core schema has real foreign keys (capsule_observations, summaries);
+    // seeing them proves the pragma read is not silently empty.
+    assert!(
+        fks.iter()
+            .any(|(from, to)| from == "capsule_observations" && to == "capsules"),
+        "expected capsule_observations -> capsules among {fks:?}"
+    );
+
+    let coupled: Vec<&(String, String)> = fks
+        .iter()
+        .filter(|(from, to)| !is_generic_event_table(from) && is_generic_event_table(to))
+        .collect();
+    assert!(
+        coupled.is_empty(),
+        "core tables must not reference generic-event tables: {coupled:?}"
+    );
 }
 
 #[test]
