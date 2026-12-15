@@ -115,8 +115,13 @@ enum Reply {
     Answered(u16, Value),
     /// The connection could not be made.
     Unreachable,
-    /// The request went out and the connection ended with no response.
+    /// The request went out and the connection ended before a single response
+    /// byte arrived.
     NoResponse,
+    /// The connection ended part-way through a response: some bytes arrived,
+    /// but not a complete head, or fewer body bytes than its `content-length`.
+    /// Holds what arrived, for the failure message.
+    Partial(String),
 }
 
 trait Stream: Read + Write {}
@@ -186,9 +191,23 @@ fn request(home: &Path, method: &str, path: &str, body: Option<&Value>) -> Reply
         return Reply::Unreachable;
     }
     let mut raw = Vec::new();
+    // A daemon that dies mid-request may reset the connection; what was read
+    // before the error is still in `raw` and is classified below.
     let _ = stream.read_to_end(&mut raw);
-    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+    parse_reply(&raw)
+}
+
+/// Classify everything read from a connection that has ended. Only zero bytes
+/// is [`Reply::NoResponse`]; any incomplete response is [`Reply::Partial`], so
+/// a daemon that started a reply before dying is not taken for one that sent
+/// nothing.
+fn parse_reply(raw: &[u8]) -> Reply {
+    if raw.is_empty() {
         return Reply::NoResponse;
+    }
+    let partial = || Reply::Partial(String::from_utf8_lossy(raw).into_owned());
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return partial();
     };
     let head = String::from_utf8_lossy(&raw[..split]);
     let status = head
@@ -197,6 +216,18 @@ fn request(home: &Path, method: &str, path: &str, body: Option<&Value>) -> Reply
         .and_then(|code| code.parse().ok())
         .unwrap_or_else(|| panic!("malformed status line: {head}"));
     let body = &raw[split + 4..];
+    let content_length = head.lines().skip(1).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("content-length").then(|| {
+            value
+                .trim()
+                .parse::<usize>()
+                .unwrap_or_else(|_| panic!("malformed content-length: {line}"))
+        })
+    });
+    if content_length.is_some_and(|expected| body.len() < expected) {
+        return partial();
+    }
     let json = if body.is_empty() {
         Value::Null
     } else {
@@ -258,7 +289,7 @@ fn append_through_a_crash(home: &Path, failpoint: &str) {
     let seen = request(home, "POST", APPEND, Some(&envelope()));
     assert!(
         matches!(seen, Reply::NoResponse),
-        "the daemon must die before it replies: {seen:?}"
+        "the daemon must die before it writes a single response byte: {seen:?}"
     );
 
     let (code, stderr) = daemon.wait_for_exit(Duration::from_secs(10));
@@ -308,4 +339,36 @@ fn a_crash_after_the_commit_keeps_the_row_and_the_retry_replays_it() {
         other => panic!("the retry must replay (200): {other:?}"),
     }
     assert_eq!(row_count(home.path()), 1);
+}
+
+/// The reader behind every assertion above: only an empty read is
+/// `NoResponse`, so the crash tests cannot pass on a half-written reply.
+#[test]
+fn the_reader_reports_no_response_only_for_zero_bytes() {
+    assert!(matches!(parse_reply(b""), Reply::NoResponse));
+
+    for partial in [
+        &b"H"[..],
+        b"HTTP/1.1 201 Created",
+        b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\n",
+        b"HTTP/1.1 201 Created\r\ncontent-length: 7\r\n\r\n",
+        b"HTTP/1.1 201 Created\r\nContent-Length: 7\r\n\r\n{\"k\":",
+    ] {
+        match parse_reply(partial) {
+            Reply::Partial(seen) => assert_eq!(seen.as_bytes(), partial),
+            other => panic!(
+                "{:?} must be Partial, got {other:?}",
+                String::from_utf8_lossy(partial)
+            ),
+        }
+    }
+
+    match parse_reply(b"HTTP/1.1 201 Created\r\ncontent-length: 7\r\n\r\n{\"k\":1}") {
+        Reply::Answered(201, body) => assert_eq!(body, json!({ "k": 1 })),
+        other => panic!("a complete response must be Answered, got {other:?}"),
+    }
+    match parse_reply(b"HTTP/1.1 204 No Content\r\n\r\n") {
+        Reply::Answered(204, Value::Null) => {}
+        other => panic!("an empty complete response must be Answered, got {other:?}"),
+    }
 }
