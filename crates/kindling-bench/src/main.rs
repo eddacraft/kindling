@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kindling_bench::cli::utf8_arg;
 use kindling_bench::gate;
 use kindling_bench::profile::Profile;
-use kindling_bench::workloads::{self, MeasurementMode, RunOptions, KEYED_DURABLE_GROUP};
+use kindling_bench::workloads::{
+    self, MeasurementMode, RunOptions, HARNESS_CHILD_FLAG, KEYED_DURABLE_GROUP,
+};
 
 /// Exit status when the release gate fails or durability was not measured.
 const GATE_FAILED_EXIT: i32 = 2;
@@ -26,6 +28,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut pretty = false;
     let mut only_group: Option<String> = None;
     let mut runs: Option<usize> = None;
+    let mut harness_child = false;
     let mut opts = RunOptions::default();
     while let Some(arg) = args.next() {
         match utf8_arg(&arg)? {
@@ -33,6 +36,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             "--profile-json" => profile_json = Some(text(args.next(), "--profile-json")?),
             "--pretty" => pretty = true,
             "--only-group" => only_group = Some(text(args.next(), "--only-group")?),
+            // Not in --help: only `run_group_isolated` passes it (GH-608).
+            HARNESS_CHILD_FLAG => harness_child = true,
             "--runs" => {
                 let value = text(args.next(), "--runs")?;
                 runs = Some(
@@ -73,7 +78,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                      Resource modes:\n\
                        (default)              in-process sampling (groups share one process)\n\
                        --isolated-process     each group runs in a fresh child process\n\
-                       --only-group NAME      run one group and emit its JSON (child entry)\n\
+                       --only-group NAME      run one group and emit its JSON; with an\n\
+                                              isolated mode the group runs in a fresh child\n\
                        --profile-json JSON    full Profile as JSON for isolated children (not with --profile)\n\
                        --measurement-scope S  in-process|isolated-child (label + mode)\n\
                      \n\
@@ -98,6 +104,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             Profile::from_name(&name).ok_or_else(|| format!("unknown profile: {name}"))?
         }
     };
+
+    // The marker means "measure here": it is valid only on the child entry
+    // `run_group_isolated` spawns, which is one isolated group without --runs.
+    if harness_child
+        && (only_group.is_none() || runs.is_some() || opts.mode != MeasurementMode::IsolatedChild)
+    {
+        return Err(format!(
+            "{HARNESS_CHILD_FLAG} is internal: it marks the isolated child the harness \
+             spawns, and needs --only-group with isolated measurement and no --runs"
+        )
+        .into());
+    }
 
     if let Some(runs) = runs {
         if only_group.as_deref() != Some(KEYED_DURABLE_GROUP) {
@@ -144,8 +162,16 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 
     if let Some(group) = only_group {
-        // Child entrypoint: one group, labelled with the requested scope.
-        let report = workloads::run_group_with(profile, &group, &opts).await?;
+        // An isolated sample must come from a fresh process, not from one
+        // started by hand: spawn the child unless this is that child (GH-608).
+        let report = match opts.mode {
+            MeasurementMode::IsolatedChild if !harness_child => {
+                workloads::run_group_isolated(&profile, &group, &opts)?
+            }
+            MeasurementMode::InProcess | MeasurementMode::IsolatedChild => {
+                workloads::run_group_with(profile, &group, &opts).await?
+            }
+        };
         return print_json(&report, pretty);
     }
 

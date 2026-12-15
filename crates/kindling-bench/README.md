@@ -95,7 +95,9 @@ groups share one process, so RSS/thread peaks can accumulate across groups
 (directional only). Prefer **`--isolated-process`** when collecting numbers for
 release resource gates: each group runs in a fresh child so deltas are
 per-workload. Each group's `resources.processId` names the process that took
-its samples, so a report shows whether groups shared one.
+its samples, so a report shows whether groups shared one. `--only-group NAME`
+runs one group; with `--isolated-process` (or `--measurement-scope
+isolated-child`) that group also runs in a fresh child process.
 
 Each group reports:
 
