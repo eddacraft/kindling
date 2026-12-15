@@ -73,7 +73,8 @@ pub fn run_pin(args: PinArgs, via_daemon: bool) -> CliResult {
             target_type_str(pin.target_type),
             pin.target_id
         );
-        if let Some(reason) = &pin.reason {
+        // An empty note is no note (GH-652), as in the context formatter.
+        if let Some(reason) = pin.reason.as_deref().filter(|r| !r.is_empty()) {
             println!("Note: {reason}");
         }
         if let Some(expires_at) = pin.expires_at {

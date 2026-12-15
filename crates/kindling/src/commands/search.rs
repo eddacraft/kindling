@@ -107,7 +107,8 @@ pub fn run(args: SearchArgs, via_daemon: bool) -> CliResult {
                 println!("\n{}. [PIN] {id}", i + 1);
                 println!("   Type: {type_label}");
                 println!("   Content: {}", truncate(content, 100));
-                if let Some(reason) = &pin.pin.reason {
+                // An empty note is no note (GH-652).
+                if let Some(reason) = pin.pin.reason.as_deref().filter(|r| !r.is_empty()) {
                     println!("   Note: {reason}");
                 }
             }
