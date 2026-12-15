@@ -13,8 +13,18 @@ extensions:
       extensible: barrierModel
     data:
       # Service-boundary masker (KindlingService::append_observation).
-      - ["kindling_service::filter::secrets::mask_secrets", "ReturnValue", "log-injection", "manual"]
-      - ["kindling_service::filter::secrets::mask_secrets_with_evidence", "ReturnValue.Field[0]", "log-injection", "manual"]
+      - [
+          'kindling_service::filter::secrets::mask_secrets',
+          'ReturnValue',
+          'log-injection',
+          'manual',
+        ]
+      - [
+          'kindling_service::filter::secrets::mask_secrets_with_evidence',
+          'ReturnValue.Field[0]',
+          'log-injection',
+          'manual',
+        ]
       # Hook-adapter masker (Claude Code capture mapping).
-      - ["kindling::hook::filter::mask_secrets", "ReturnValue", "log-injection", "manual"]
-      - ["eddacraft_kindling::hook::filter::mask_secrets", "ReturnValue", "log-injection", "manual"]
+      - ['kindling::hook::filter::mask_secrets', 'ReturnValue', 'log-injection', 'manual']
+      - ['eddacraft_kindling::hook::filter::mask_secrets', 'ReturnValue', 'log-injection', 'manual']

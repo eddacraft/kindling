@@ -39,7 +39,14 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 kindling-server = { path = "../kindling-server", version = "0.5.0" }
 kindling-store = { path = "../kindling-store", version = "0.5.0" }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "time",
+  "io-util",
+  "sync",
+] }
 
 [lints]
 workspace = true

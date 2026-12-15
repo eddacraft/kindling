@@ -215,13 +215,22 @@ const searchCases = [
 ];
 
 const retrieveCases = [
-  { name: 'session scope: pins + current summary + candidates', options: { query: 'database', scopeIds: { sessionId: 'sess-1' } } },
+  {
+    name: 'session scope: pins + current summary + candidates',
+    options: { query: 'database', scopeIds: { sessionId: 'sess-1' } },
+  },
   {
     name: 'session scope with maxCandidates',
     options: { query: 'database', scopeIds: { sessionId: 'sess-1' }, maxCandidates: 2 },
   },
-  { name: 'no session: pins unscoped, no current summary', options: { query: 'database', scopeIds: {} } },
-  { name: 'other session: scoped pins absent, own summary', options: { query: 'database', scopeIds: { sessionId: 'sess-2' } } },
+  {
+    name: 'no session: pins unscoped, no current summary',
+    options: { query: 'database', scopeIds: {} },
+  },
+  {
+    name: 'other session: scoped pins absent, own summary',
+    options: { query: 'database', scopeIds: { sessionId: 'sess-2' } },
+  },
 ];
 
 const fixture = {

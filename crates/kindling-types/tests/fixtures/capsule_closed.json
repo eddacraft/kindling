@@ -9,8 +9,6 @@
     "sessionId": "01J8XS7ABCDEF0123456789ABC",
     "repoId": "/home/dev/kindling"
   },
-  "observationIds": [
-    "01J8XS7OBSERVATION0000000003"
-  ],
+  "observationIds": ["01J8XS7OBSERVATION0000000003"],
   "summaryId": "01J8XS7SUMMARY00000000000001"
 }

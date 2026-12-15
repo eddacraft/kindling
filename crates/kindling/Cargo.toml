@@ -36,7 +36,15 @@ serde = { version = "1", features = ["derive"] }
 # `raw_value`: the hook's stdin parse holds a tool result as raw JSON text, so
 # a result `Value` cannot decode costs only that field, not the event (#511).
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-std", "io-util"] }
+tokio = { version = "1", features = [
+  "rt",
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "time",
+  "io-std",
+  "io-util",
+] }
 thiserror = "2"
 regex = "1"
 # Cross-platform file identity (dev/ino on Unix, volume serial + file index on
@@ -49,7 +57,14 @@ crossterm = "0.29"
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "process", "io-util"] }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "time",
+  "process",
+  "io-util",
+] }
 
 [lints]
 workspace = true

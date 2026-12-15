@@ -20,7 +20,9 @@ const activity = (status && status.activity) || {};
 console.log('=== kindling Memory Status ===');
 console.log('');
 console.log('Observations: ' + (counts.observations || 0));
-console.log('Sessions:     ' + (counts.capsules || 0) + ' (' + (counts.openCapsules || 0) + ' open)');
+console.log(
+  'Sessions:     ' + (counts.capsules || 0) + ' (' + (counts.openCapsules || 0) + ' open)',
+);
 console.log('Pins:         ' + (counts.pins || 0));
 console.log('Summaries:    ' + (counts.summaries || 0));
 console.log('Redacted:     ' + (counts.redacted || 0));

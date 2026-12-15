@@ -1,7 +1,4 @@
 {
   "count": 2,
-  "classes": [
-    "credentialAssignment",
-    "bearerToken"
-  ]
+  "classes": ["credentialAssignment", "bearerToken"]
 }

@@ -100,9 +100,9 @@ describe.skipIf(!HAS_BINARY)('/memory search (live daemon)', () => {
     });
 
     expect(result.provenance.query).toBe('distinctsearchtoken');
-    expect(
-      result.candidates.some((c) => c.entity.content.includes('distinctsearchtoken')),
-    ).toBe(true);
+    expect(result.candidates.some((c) => c.entity.content.includes('distinctsearchtoken'))).toBe(
+      true,
+    );
   });
 
   it('formats search results as readable text', () => {

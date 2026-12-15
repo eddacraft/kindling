@@ -11,4 +11,4 @@ extensions:
       pack: codeql/rust-all
       extensible: barrierModel
     data:
-      - ["kindling_store::db::validate_db_path", "ReturnValue", "path-injection", "manual"]
+      - ['kindling_store::db::validate_db_path', 'ReturnValue', 'path-injection', 'manual']

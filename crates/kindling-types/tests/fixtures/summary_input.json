@@ -4,7 +4,5 @@
   "content": "Identified missing token rotation.",
   "confidence": 0.9,
   "createdAt": 1746662460000,
-  "evidenceRefs": [
-    "01J8XS7OBSERVATION0000000003"
-  ]
+  "evidenceRefs": ["01J8XS7OBSERVATION0000000003"]
 }
