@@ -30,6 +30,7 @@ ended with v0.4.0.
   0.2.17 to 0.2.19 (the serde family was already updated), and
   `scripts/publish.sh` now refuses to publish or dry-run while the lockfile
   pins a yanked version ([#584](https://github.com/eddacraft/kindling/issues/584)).
+- **Keyed generic events report an unusable project root as a local error (#538).** When `ClientConfig::project_root` was empty or contained a NUL byte, `Client::append_generic_event`, `lookup_generic_event` and `forget_generic_event` returned `Unavailable` ("HTTP request could not be built"), so a configuration mistake looked like a daemon outage that a caller might keep retrying. They now fail before connecting with the same error the daemon gives a request without a usable project header: `AppendEventError::RejectedPayload(RejectReason::InvalidEnvelope { field: "project", .. })` on append, and `LookupEventError::InvalidRequest` / `ForgetEventError::InvalidRequest` with code `missing_project` on lookup and forget. `kindling-runtime`'s keyed methods pass these errors through; its append and forget first check the daemon's limits, using the saved ones while they are still valid, and report `Unavailable` only if they must fetch the limits again and cannot reach the daemon. Code that matched `Unavailable` for this case should match these instead.
 
 ## [0.5.0] - 2026-12-12
 

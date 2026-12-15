@@ -246,15 +246,18 @@ const PROJECT_HEX_HEADER: &str = "x-kindling-project-hex";
 /// `X-Kindling-Project` (when HTTP/1.1 framing is lossless) or hex-encoded in
 /// `X-Kindling-Project-Hex`.
 fn validate_outgoing(req: &OutgoingRequest<'_>) -> Result<(), ClientError> {
-    if let Some(project) = req.project {
-        if project.is_empty() || project.contains('\0') {
-            return Err(ClientError::InvalidRequest(format!(
-                "invalid {} header value",
-                crate::PROJECT_HEADER
-            )));
-        }
+    match req.project.and_then(invalid_project) {
+        Some(message) => Err(ClientError::InvalidRequest(message)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Why `project` can never be sent as a project header, or `None` when it can.
+/// Keyed operations check this before their first attempt, so the rejection
+/// keeps its meaning instead of becoming a transport failure.
+pub(crate) fn invalid_project(project: &str) -> Option<String> {
+    (project.is_empty() || project.contains('\0'))
+        .then(|| format!("invalid {} header value", crate::PROJECT_HEADER))
 }
 
 /// True when `project` survives HTTP/1.1 header framing byte for byte:

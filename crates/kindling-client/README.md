@@ -72,7 +72,10 @@ attempt (three seconds by default). An ambiguous append triggers one resend of
 the same envelope and key. If the resend cannot confirm a receipt or conflict,
 the caller receives `AppendEventError::Indeterminate` and can retry with the
 same key. Lookup makes one attempt. Keyed appends never use the observation
-spool.
+spool. A `project_root` that can never be sent (empty, or containing NUL) fails
+locally without connecting, with the error the daemon's `missing_project`
+answer maps to: `RejectReason::InvalidEnvelope` with field `project` on append,
+and `InvalidRequest` with code `missing_project` on lookup and forget.
 
 Forget clears the payload and keeps the key reserved, so a later append under
 that key returns `ConflictKind::Redacted`. A repeat forget returns the original
