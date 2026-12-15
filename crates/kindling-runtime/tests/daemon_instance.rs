@@ -37,6 +37,27 @@ fn event(key: &str) -> GenericEvent {
     }
 }
 
+/// Assert that `body` is the wire form of `event(key)`: every field as the
+/// daemon receives it, payload as padded base64, and it decodes back to the
+/// same event.
+fn assert_sends_event(body: &[u8], key: &str) {
+    let wire: Value = serde_json::from_slice(body).expect("the body is JSON");
+    assert_eq!(
+        wire,
+        json!({
+            "envelopeVersion": 1,
+            "schemaName": "example.audit",
+            "schemaVersion": 1,
+            "key": key,
+            "scopeIds": {},
+            "payload": "e30=",
+        }),
+        "the request does not carry event({key:?})"
+    );
+    let decoded: GenericEvent = serde_json::from_slice(body).unwrap();
+    assert_eq!(decoded, event(key));
+}
+
 fn opts() -> GenericEventOptions {
     GenericEventOptions::default()
 }
@@ -153,10 +174,15 @@ impl Request {
     }
 }
 
+/// The (path, body) of one generic-event send.
+type SentRequest = (String, Vec<u8>);
+
 #[derive(Clone, Default)]
 struct Counts {
     health: Arc<AtomicUsize>,
     generic: Arc<AtomicUsize>,
+    /// (path, body) of every generic-event send, in arrival order.
+    sent: Arc<Mutex<Vec<SentRequest>>>,
 }
 
 impl Counts {
@@ -164,8 +190,17 @@ impl Counts {
         if request.is_health() {
             self.health.fetch_add(1, Ordering::SeqCst);
         } else if request.is_generic_send() {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((request.path().to_owned(), request.body.clone()));
             self.generic.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// The (path, body) of every generic-event send so far.
+    fn sent(&self) -> Vec<SentRequest> {
+        self.sent.lock().unwrap().clone()
     }
 
     /// (health calls, generic-event sends)
@@ -636,6 +671,20 @@ async fn recovery_across_an_identity_change_sends_twice_and_never_checks_between
         .unwrap();
     assert_eq!(receipt.event_id, "event-1");
     assert_eq!(daemon.counts.get(), (1, 3), "two sends, no check between");
+    // The attempt answered by "a" and the recovery answered by "b" carry the
+    // same request, byte for byte.
+    let sent = daemon.counts.sent();
+    let [_, (first_path, original), (resent_path, resent)] = sent.as_slice() else {
+        panic!("expected three sends, got {}", sent.len());
+    };
+    assert_eq!(first_path, "/v1/generic-events");
+    assert_eq!(resent_path, "/v1/generic-events");
+    assert_sends_event(original, "k2");
+    assert_eq!(
+        resent, original,
+        "the re-send to \"b\" must be byte-identical"
+    );
+    assert_sends_event(resent, "k2");
 
     runtime
         .append_generic_event(&event("k3"), &opts())
