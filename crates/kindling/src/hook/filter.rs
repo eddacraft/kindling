@@ -810,9 +810,7 @@ mod tests {
         assert_eq!(masked, "Authorization: [REDACTED]");
     }
 
-    /// `env` options that take an operand must consume it, so the operand is
-    /// never recorded as the executable (#541). Anything the parser cannot
-    /// place with certainty declines (`None`) rather than guessing.
+    /// `env` command lines and the executable each must record (#541).
     const ENV_WRAPPER_CASES: &[(&str, Option<&str>)] = &[
         // Existing behaviour that must hold.
         ("ls -la", Some("ls")),
@@ -894,6 +892,9 @@ mod tests {
         ("env --version", None),
     ];
 
+    /// `env` options that take an operand must consume it, so the operand is
+    /// never recorded as the executable (#541). Anything the parser cannot
+    /// place with certainty declines (`None`) rather than guessing.
     #[test]
     fn env_wrapper_skips_option_operands_or_declines() {
         for (command, expected) in ENV_WRAPPER_CASES {
