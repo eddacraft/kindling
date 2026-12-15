@@ -1,6 +1,7 @@
 //! End-to-end workload profiles over the in-process service and bundled daemon.
 
 use std::error::Error;
+use std::future::Future;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -650,27 +651,31 @@ async fn keyed_durable_group(
     let mut metrics = Vec::new();
 
     // Closed-loop ordinary writes for the window, with keyed writes at 5/s
-    // on the same project in the background.
-    let keyed_background = tokio::spawn(paced(
+    // on the same project in the background. `beside` stops the keyed writer
+    // if an ordinary append fails or this group is cancelled.
+    let keyed_background = paced(
         client.clone(),
         KEYED_MIXED_RATE,
         keys.events(paced_count(KEYED_MIXED_RATE, profile.keyed_window_ms)),
-    ));
+    );
     // Only delivered writes are samples: a spooled one never reached the
     // daemon, so it is counted and the gate refuses the run.
-    let ordinary_start = Instant::now();
-    let mut index = profile.warmup_operations;
-    while ordinary_start.elapsed() < window {
-        let started = Instant::now();
-        let outcome = runtime
-            .spooled_client()
-            .append_observation(input(index), None, None)
-            .await?;
-        ordinary.record(&outcome, started.elapsed());
-        index += 1;
-    }
-    let ordinary_elapsed = ordinary_start.elapsed();
-    let (mixed_samples, mixed_elapsed) = keyed_background.await??;
+    let ordinary_window = async {
+        let ordinary_start = Instant::now();
+        let mut index = profile.warmup_operations;
+        while ordinary_start.elapsed() < window {
+            let started = Instant::now();
+            let outcome = runtime
+                .spooled_client()
+                .append_observation(input(index), None, None)
+                .await?;
+            ordinary.record(&outcome, started.elapsed());
+            index += 1;
+        }
+        Ok(ordinary_start.elapsed())
+    };
+    let (ordinary_elapsed, mixed) = beside(keyed_background, ordinary_window).await?;
+    let (mixed_samples, mixed_elapsed) = mixed?;
     metrics.push(ordinary.into_metric("ordinary-append-mixed", ordinary_elapsed));
     metrics.push(metric(
         "keyed-append-mixed",
@@ -758,6 +763,44 @@ async fn keyed_durable_group(
         spool_bytes,
         durability: Some(durability),
     })
+}
+
+/// Run `foreground` while `background` runs as its own task, and return both
+/// results.
+///
+/// The background task never outlives the call. Dropping a tokio
+/// `JoinHandle` detaches its task, so a bare `?` after the spawn would leave
+/// it writing to a daemon that is being shut down. When `foreground` fails,
+/// the task is aborted and joined before the error returns; its own result is
+/// discarded, since the foreground error is the cause. When the returned
+/// future is dropped (cancelled), [`AbortOnDrop`] aborts the task: a drop
+/// cannot wait, so it stops at its next await point.
+async fn beside<B, F, T>(background: B, foreground: F) -> Result<(T, B::Output), BoxError>
+where
+    B: Future + Send + 'static,
+    B::Output: Send + 'static,
+    F: Future<Output = Result<T, BoxError>>,
+{
+    let mut task = AbortOnDrop(tokio::spawn(background));
+    match foreground.await {
+        Ok(value) => Ok((value, (&mut task.0).await?)),
+        Err(error) => {
+            task.0.abort();
+            // Cancelled, or finished first: either way the task is gone.
+            let _ = (&mut task.0).await;
+            Err(error)
+        }
+    }
+}
+
+/// Aborts its task when dropped, so the task cannot outlive its owner.
+/// Aborting a task that has already finished does nothing.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Writes a step at `rate`/s sends over `window_ms`, never fewer than one.
@@ -1053,6 +1096,61 @@ fn file_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A background writer that never finishes on its own and holds `alive`
+    /// until its task is dropped.
+    async fn endless_writer(alive: tokio::sync::oneshot::Sender<()>) {
+        let _alive = alive;
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn beside_cancels_and_joins_the_background_when_the_foreground_fails() {
+        let (alive, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let result = beside(endless_writer(alive), async {
+            Err::<(), BoxError>("ordinary append failed".into())
+        })
+        .await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some("ordinary append failed")
+        );
+        // Joined, not just signalled: the writer is gone before `beside`
+        // returns, with no further polling of the runtime.
+        assert_eq!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn beside_cancels_the_background_when_it_is_dropped() {
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            beside(
+                endless_writer(alive),
+                std::future::pending::<Result<(), BoxError>>(),
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the foreground never finishes");
+        let writer = tokio::time::timeout(Duration::from_secs(5), stopped).await;
+        assert!(
+            matches!(writer, Ok(Err(_))),
+            "the background writer outlived its dropped group future"
+        );
+    }
+
+    #[tokio::test]
+    async fn beside_returns_both_results_when_the_foreground_succeeds() {
+        let (value, background) = beside(async { 7 }, async { Ok::<_, BoxError>("ordinary") })
+            .await
+            .expect("both sides succeed");
+        assert_eq!((value, background), ("ordinary", 7));
+    }
 
     #[test]
     fn outage_windows_take_a_tenth_and_never_exceed_the_samples() {
