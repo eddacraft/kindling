@@ -837,28 +837,86 @@ async fn paced(
 
 /// Send `events` at `rate`/s, open loop, measuring each from its scheduled
 /// send time.
-async fn open_loop(
-    client: Client,
+async fn open_loop<A: Appender>(
+    client: A,
     rate: u32,
     events: Vec<GenericEvent>,
 ) -> Result<(Vec<Duration>, Duration), BoxError> {
     let period = Duration::from_secs(1) / rate;
     let start = tokio::time::Instant::now();
-    let mut sends = Vec::with_capacity(events.len());
-    for (tick, event) in (0u32..).zip(events) {
+    let sends = (0u32..).zip(events).map(|(tick, event)| {
         let client = client.clone();
         let scheduled = start + period * tick;
-        sends.push(tokio::spawn(async move {
+        async move {
             tokio::time::sleep_until(scheduled).await;
-            keyed_append(&client, &event).await?;
-            Ok::<Duration, BoxError>(scheduled.elapsed())
-        }));
-    }
-    let mut samples = Vec::with_capacity(sends.len());
-    for send in sends {
-        samples.push(send.await??);
-    }
+            client.append_keyed(&event).await?;
+            Ok(scheduled.elapsed())
+        }
+    });
+    let samples = join_all(sends).await?;
     Ok((samples, start.elapsed()))
+}
+
+/// Spawn each of `tasks` as its own tokio task and return their outputs in
+/// the order given.
+///
+/// No task outlives the call. At the first task to fail, in the order they
+/// finish, every other task is aborted and joined before that error returns.
+/// When the returned future is dropped (cancelled), the [`JoinSet`] aborts
+/// every task still running: a drop cannot wait, so each stops at its next
+/// await point.
+///
+/// [`JoinSet`]: tokio::task::JoinSet
+async fn join_all<T, F>(tasks: impl IntoIterator<Item = F>) -> Result<Vec<T>, BoxError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, BoxError>> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    let mut outputs = Vec::new();
+    for (index, task) in tasks.into_iter().enumerate() {
+        set.spawn(async move { (index, task.await) });
+        outputs.push(None);
+    }
+    while let Some(joined) = set.join_next().await {
+        let failure: BoxError = match joined {
+            Ok((index, Ok(output))) => {
+                outputs[index] = Some(output);
+                continue;
+            }
+            Ok((_, Err(error))) => error,
+            Err(join_error) => join_error.into(),
+        };
+        set.shutdown().await;
+        return Err(failure);
+    }
+    Ok(outputs.into_iter().flatten().collect())
+}
+
+/// The writes `open_loop` and `concurrent_appends` send: [`Client`] in the
+/// benchmark, and a fake in tests, so their failure paths run without a
+/// daemon.
+trait Appender: Clone + Send + Sync + 'static {
+    /// Append the ordinary observation `input(index)`.
+    fn append_ordinary(&self, index: usize) -> impl Future<Output = Result<(), BoxError>> + Send;
+
+    /// Append one keyed generic event.
+    fn append_keyed(
+        &self,
+        event: &GenericEvent,
+    ) -> impl Future<Output = Result<(), BoxError>> + Send;
+}
+
+impl Appender for Client {
+    async fn append_ordinary(&self, index: usize) -> Result<(), BoxError> {
+        self.append_observation(input(index), None, None).await?;
+        Ok(())
+    }
+
+    async fn append_keyed(&self, event: &GenericEvent) -> Result<(), BoxError> {
+        keyed_append(self, event).await?;
+        Ok(())
+    }
 }
 
 async fn keyed_append(
@@ -1009,38 +1067,29 @@ async fn list_all_client(
     }
 }
 
-async fn concurrent_appends(
-    client: Client,
+async fn concurrent_appends<A: Appender>(
+    client: A,
     writers: usize,
     writes_per_task: usize,
 ) -> Result<Vec<Duration>, BoxError> {
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(writers));
-    let mut tasks = Vec::with_capacity(writers);
-    for writer in 0..writers {
+    let tasks = (0..writers).map(|writer| {
         let client = client.clone();
         let barrier = barrier.clone();
-        tasks.push(tokio::spawn(async move {
+        async move {
             barrier.wait().await;
             let mut samples = Vec::with_capacity(writes_per_task);
             for index in 0..writes_per_task {
                 let started = Instant::now();
                 client
-                    .append_observation(
-                        input(3_000_000 + writer * writes_per_task + index),
-                        None,
-                        None,
-                    )
+                    .append_ordinary(3_000_000 + writer * writes_per_task + index)
                     .await?;
                 samples.push(started.elapsed());
             }
-            Ok::<Vec<Duration>, kindling_client::ClientError>(samples)
-        }));
-    }
-    let mut samples = Vec::with_capacity(writers * writes_per_task);
-    for task in tasks {
-        samples.extend(task.await??);
-    }
-    Ok(samples)
+            Ok(samples)
+        }
+    });
+    Ok(join_all(tasks).await?.into_iter().flatten().collect())
 }
 
 fn measure_sync<F>(
@@ -1156,6 +1205,171 @@ mod tests {
             .await
             .expect("both sides succeed");
         assert_eq!((value, background), ("ordinary", 7));
+    }
+
+    /// Counts every write it is asked for. The write numbered `fail_at`
+    /// fails at once; every other one takes `delay` and succeeds. A task
+    /// left running after its workload returns keeps adding to `calls`, and
+    /// each task holds a clone, so `Arc::strong_count(&calls)` is 1 only once
+    /// every task has been dropped.
+    #[derive(Clone)]
+    struct FakeAppender {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_at: usize,
+        delay: Duration,
+    }
+
+    impl FakeAppender {
+        fn new(fail_at: usize, delay: Duration) -> Self {
+            Self {
+                calls: Default::default(),
+                fail_at,
+                delay,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn live_tasks(&self) -> usize {
+            std::sync::Arc::strong_count(&self.calls) - 1
+        }
+
+        async fn write(&self, number: usize) -> Result<(), BoxError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if number == self.fail_at {
+                return Err(format!("write {number} failed").into());
+            }
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+    }
+
+    impl Appender for FakeAppender {
+        async fn append_ordinary(&self, index: usize) -> Result<(), BoxError> {
+            self.write(index).await
+        }
+
+        async fn append_keyed(&self, event: &GenericEvent) -> Result<(), BoxError> {
+            let number = event
+                .key
+                .strip_prefix("bench-key-")
+                .and_then(|number| number.parse().ok())
+                .expect("a KeySequence key");
+            self.write(number).await
+        }
+    }
+
+    #[tokio::test]
+    async fn open_loop_stops_every_send_when_one_fails() {
+        let appender = FakeAppender::new(0, Duration::ZERO);
+        // 1000/s: the first send fails at once, the other 19 are scheduled
+        // over the next 19 ms.
+        let events = KeySequence::default().events(20);
+        let result = open_loop(appender.clone(), 1000, events).await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some("write 0 failed")
+        );
+        // Joined, not just signalled: no task is left when `open_loop`
+        // returns, with no further polling of the runtime.
+        assert_eq!(appender.live_tasks(), 0, "sends outlived open_loop");
+        let calls = appender.calls();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(appender.calls(), calls, "a stray send kept writing");
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_stops_every_writer_when_one_fails() {
+        // Writer 0's first write fails at once; the other writers have
+        // 50 writes of 1 ms each still to send.
+        let appender = FakeAppender::new(3_000_000, Duration::from_millis(1));
+        let result = concurrent_appends(appender.clone(), 4, 50).await;
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some("write 3000000 failed")
+        );
+        assert_eq!(
+            appender.live_tasks(),
+            0,
+            "writers outlived concurrent_appends"
+        );
+        let calls = appender.calls();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(appender.calls(), calls, "a stray writer kept writing");
+    }
+
+    #[tokio::test]
+    async fn open_loop_stops_every_send_when_it_is_dropped() {
+        // No write fails and each takes far longer than the timeout.
+        let appender = FakeAppender::new(usize::MAX, Duration::from_secs(60));
+        let events = KeySequence::default().events(5);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            open_loop(appender.clone(), 1000, events),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the sends never finish");
+        // A drop cannot wait: the aborted tasks are dropped at their next
+        // await point, which a few yields reach.
+        for _ in 0..100 {
+            if appender.live_tasks() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            appender.live_tasks(),
+            0,
+            "sends outlived their dropped workload"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_appends_stops_every_writer_when_it_is_dropped() {
+        let appender = FakeAppender::new(usize::MAX, Duration::from_secs(60));
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            concurrent_appends(appender.clone(), 4, 3),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the writers never finish");
+        for _ in 0..100 {
+            if appender.live_tasks() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            appender.live_tasks(),
+            0,
+            "writers outlived their dropped workload"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_all_keeps_the_given_order_when_tasks_finish_out_of_order() {
+        let tasks = [30u64, 0, 10].map(|delay| async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok::<_, BoxError>(delay)
+        });
+        assert_eq!(join_all(tasks).await.expect("all succeed"), [30, 0, 10]);
+    }
+
+    #[tokio::test]
+    async fn workloads_return_every_sample_when_no_write_fails() {
+        let appender = FakeAppender::new(usize::MAX, Duration::ZERO);
+        let (samples, _) = open_loop(appender.clone(), 1000, KeySequence::default().events(7))
+            .await
+            .expect("open loop");
+        assert_eq!(samples.len(), 7);
+        let samples = concurrent_appends(appender.clone(), 3, 4)
+            .await
+            .expect("concurrent appends");
+        assert_eq!(samples.len(), 12);
+        assert_eq!(appender.calls(), 19);
+        assert_eq!(appender.live_tasks(), 0);
     }
 
     #[test]
