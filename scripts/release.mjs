@@ -236,14 +236,10 @@ export function integerString(value) {
 export function numberInRange(value, lowerInclusive, upperExclusive) {
   if (!isJsonNumber(value)) return false;
   if (value.integer) {
-    return (
-      value.bigint >= BigInt(lowerInclusive) && value.bigint < BigInt(upperExclusive)
-    );
+    return value.bigint >= BigInt(lowerInclusive) && value.bigint < BigInt(upperExclusive);
   }
   return (
-    Number.isFinite(value.value) &&
-    value.value >= lowerInclusive &&
-    value.value < upperExclusive
+    Number.isFinite(value.value) && value.value >= lowerInclusive && value.value < upperExclusive
   );
 }
 
@@ -558,8 +554,7 @@ export function stringifyJson(value, { indent = 2, sortKeys = false } = {}) {
       if (sortKeys) keys = sortJsonKeys(keys);
       if (keys.length === 0) return '{}';
       const items = keys.map(
-        (key) =>
-          `${childPadding}${jsonQuote(key)}: ${render(current[key], level + 1)}`,
+        (key) => `${childPadding}${jsonQuote(key)}: ${render(current[key], level + 1)}`,
       );
       return `{\n${items.join(',\n')}\n${padding}}`;
     }
@@ -586,9 +581,7 @@ export function parseTimestamp(value) {
   } catch (error) {
     if (error instanceof ValueError) {
       if (error.message === 'timestamp must include a timezone') {
-        throw new ValueError(
-          `timestamp ${pythonRepr(original)} must include a timezone`,
-        );
+        throw new ValueError(`timestamp ${pythonRepr(original)} must include a timezone`);
       }
       throw error;
     }
@@ -604,11 +597,7 @@ export class ValueError extends Error {
 }
 
 function isAsciiIsoWhitespace(code) {
-  return (
-    code === 0x20 ||
-    (code >= 0x09 && code <= 0x0d) ||
-    (code >= 0x1c && code <= 0x1f)
-  );
+  return code === 0x20 || (code >= 0x09 && code <= 0x0d) || (code >= 0x1c && code <= 0x1f);
 }
 
 function twoDigits(text, index) {
@@ -929,9 +918,7 @@ export function runGit(root, args, options = {}) {
       maxBuffer: 64 * 1024 * 1024,
     });
   } catch (error) {
-    throw new EvidenceError(
-      `cannot run read-only git metadata check: ${error.message ?? error}`,
-    );
+    throw new EvidenceError(`cannot run read-only git metadata check: ${error.message ?? error}`);
   }
   if (result.error) {
     throw new EvidenceError(
@@ -1064,14 +1051,10 @@ export class RecordCheck {
 
   binding(record, name) {
     if (get(record, 'candidate_sha') !== this.candidateSha) {
-      this.errors.push(
-        `${name}: candidate_sha must be the full candidate ${this.candidateSha}`,
-      );
+      this.errors.push(`${name}: candidate_sha must be the full candidate ${this.candidateSha}`);
     }
     if (get(record, 'version') !== this.version) {
-      this.errors.push(
-        `${name}: version must be ${pythonRepr(this.version)} for this candidate`,
-      );
+      this.errors.push(`${name}: version must be ${pythonRepr(this.version)} for this candidate`);
     }
   }
 
@@ -1126,10 +1109,7 @@ export class RecordCheck {
         'not a push or pull_request run)',
     );
     const runId = get(record, 'run_id');
-    this.require(
-      integerPositive(runId),
-      `${name}: run_id must be a positive integer`,
-    );
+    this.require(integerPositive(runId), `${name}: run_id must be a positive integer`);
     const runUrl = this.string(record, 'run_url', name);
     if (runUrl !== null) {
       const prefix = `https://github.com/${REPOSITORY}/actions/runs/`;
@@ -1156,9 +1136,7 @@ export class RecordCheck {
       if (typeof headSha !== 'string' || !fullMatch(SHA_PATTERN, headSha)) {
         this.errors.push(`${name}: head_sha must be a full 40-hex SHA`);
       } else if (headSha !== this.candidateSha) {
-        this.errors.push(
-          `${name}: head_sha ${headSha} is not the candidate ${this.candidateSha}`,
-        );
+        this.errors.push(`${name}: head_sha ${headSha} is not the candidate ${this.candidateSha}`);
       }
     }
     this.timestamp(record, 'observed_at', name, true);
@@ -1267,8 +1245,7 @@ export function checkApfsReport(record, check) {
     name,
     'the controller workflow ref',
   );
-  const controllerRefShort =
-    workflowRef !== null ? workflowRefName(workflowRef) : null;
+  const controllerRefShort = workflowRef !== null ? workflowRefName(workflowRef) : null;
   if (controllerRefShort !== null && controllerRefShort !== APFS_CONTROLLER_REF) {
     const controller = get(record, 'controller_evidence');
     if (!isJsonObject(controller)) {
@@ -1294,8 +1271,7 @@ export function checkApfsReport(record, check) {
         check.require(
           fullMatch(SHA_PATTERN, controllerEvidenceRefShort) ||
             controllerEvidenceRefShort.startsWith('refs/tags/'),
-          `${controllerName}.ref must be an immutable 40-hex ` +
-            'commit or refs/tags/... ref',
+          `${controllerName}.ref must be an immutable 40-hex ` + 'commit or refs/tags/... ref',
         );
       }
       check.nonPlaceholderString(
@@ -1340,18 +1316,12 @@ export function checkApfsReport(record, check) {
     `${name}: report_valid must be true (the report job validated schema, ` +
       'provenance and filesystem evidence)',
   );
-  check.require(
-    get(record, 'filesystem') === 'apfs',
-    `${name}: filesystem must be 'apfs'`,
-  );
+  check.require(get(record, 'filesystem') === 'apfs', `${name}: filesystem must be 'apfs'`);
   check.require(
     get(record, 'durability_measured') === true,
     `${name}: durability_measured must be true`,
   );
-  check.require(
-    integerEquals(get(record, 'run_count'), 5),
-    `${name}: run_count must be 5`,
-  );
+  check.require(integerEquals(get(record, 'run_count'), 5), `${name}: run_count must be 5`);
   check.require(
     get(record, 'outcome') === 'not-applicable',
     `${name}: outcome must be 'not-applicable'; APFS is report-only and ` +
@@ -1375,20 +1345,13 @@ export function checkPackagedRoundtrip(record, check) {
     name,
     'the scratch-crate commit/restart/lookup transcript',
   );
-  if (
-    evidenceRef !== null &&
-    roundtripRef !== null &&
-    evidenceRef === roundtripRef
-  ) {
+  if (evidenceRef !== null && roundtripRef !== null && evidenceRef === roundtripRef) {
     check.errors.push(
       `${name}: roundtrip_ref must be distinct from the package ` +
-        "listing/evidence_ref; a package list alone is not a round-trip",
+        'listing/evidence_ref; a package list alone is not a round-trip',
     );
   }
-  check.require(
-    get(record, 'outcome') === 'pass',
-    `${name}: outcome must be 'pass'`,
-  );
+  check.require(get(record, 'outcome') === 'pass', `${name}: outcome must be 'pass'`);
   check.require(
     get(record, 'crate_source') === 'packaged',
     `${name}: crate_source must be 'packaged'; a workspace path dependency ` +
@@ -1399,20 +1362,14 @@ export function checkPackagedRoundtrip(record, check) {
     check.errors.push(`${name}: crates must be an array of crate names`);
   } else {
     const missing = PUBLISHED_CRATES.filter((crate) => !crates.includes(crate)).sort();
-    check.require(
-      missing.length === 0,
-      `${name}: crates is missing ${missing.join(', ')}`,
-    );
+    check.require(missing.length === 0, `${name}: crates is missing ${missing.join(', ')}`);
   }
   const checks = get(record, 'checks');
   if (!isJsonObject(checks)) {
     check.errors.push(`${name}: checks must be an object`);
   } else {
     for (const step of ['package', 'commit', 'restart', 'lookup']) {
-      check.require(
-        get(checks, step) === 'pass',
-        `${name}: checks.${step} must be 'pass'`,
-      );
+      check.require(get(checks, step) === 'pass', `${name}: checks.${step} must be 'pass'`);
     }
   }
 }
@@ -1432,8 +1389,7 @@ export function checkPublishPreflight(record, check) {
   }
   check.require(
     get(record, 'outcome') === 'pass',
-    `${name}: outcome must be 'pass'; a blocked or failed dry-run is not ` +
-      'passed',
+    `${name}: outcome must be 'pass'; a blocked or failed dry-run is not ` + 'passed',
   );
   const crates = get(record, 'crates');
   if (!isJsonObject(crates)) {
@@ -1467,9 +1423,7 @@ export function checkPublishPreflight(record, check) {
     } else if (outcome === 'fail') {
       check.errors.push(`${name}: crates.${crate} dry-run failed; it is not passed`);
     } else {
-      check.errors.push(
-        `${name}: crates.${crate}.outcome must be 'pass', 'blocked' or 'fail'`,
-      );
+      check.errors.push(`${name}: crates.${crate}.outcome must be 'pass', 'blocked' or 'fail'`);
     }
   }
 }
@@ -1541,9 +1495,7 @@ export function actualPluginVersions(root) {
       );
     }
   } catch (error) {
-    errors.push(
-      `plugin_upgrade: cannot read ${marketplacePath}: ${error.message ?? error}`,
-    );
+    errors.push(`plugin_upgrade: cannot read ${marketplacePath}: ${error.message ?? error}`);
     metadataVersion = null;
     entryVersion = null;
   }
@@ -1576,8 +1528,7 @@ export function checkPluginUpgrade(record, check, root) {
   ) {
     check.errors.push(`${name}: plugin_version and marketplace_version must match`);
   }
-  const [metadataVersion, entryVersion, diskPluginVersion, diskErrors] =
-    actualPluginVersions(root);
+  const [metadataVersion, entryVersion, diskPluginVersion, diskErrors] = actualPluginVersions(root);
   check.errors.push(...diskErrors);
   if (marketplaceVersion !== null) {
     for (const value of [metadataVersion, entryVersion]) {
@@ -1623,10 +1574,7 @@ export function checkDocsQualification(record, check) {
     return;
   }
   for (const step of DOC_CHECKS) {
-    check.require(
-      get(checks, step) === 'pass',
-      `${name}: checks.${step} must be 'pass'`,
-    );
+    check.require(get(checks, step) === 'pass', `${name}: checks.${step} must be 'pass'`);
   }
 }
 
@@ -1644,8 +1592,7 @@ export function checkSecurityAcceptance(record, check) {
     record,
     'reference',
     name,
-    'a protected human security-acceptance record ' +
-      '(issue, PR, signed note, or review)',
+    'a protected human security-acceptance record ' + '(issue, PR, signed note, or review)',
   );
   check.require(
     get(record, 'decision') === 'accepted',
@@ -1674,40 +1621,21 @@ export function checkSecurityAcceptance(record, check) {
       continue;
     }
     const disposition = get(item, 'disposition');
-    if (
-      typeof disposition === 'string' &&
-      BLOCKING_DISPOSITIONS.includes(disposition)
-    ) {
+    if (typeof disposition === 'string' && BLOCKING_DISPOSITIONS.includes(disposition)) {
       check.errors.push(
         `${itemName}.disposition is ${pythonRepr(disposition)}; hold/reject ` +
           'blocks the release',
       );
     } else {
       check.require(
-        typeof disposition === 'string' &&
-          QUALIFYING_DISPOSITIONS.includes(disposition),
+        typeof disposition === 'string' && QUALIFYING_DISPOSITIONS.includes(disposition),
         `${itemName}.disposition must be 'accepted', 'remediated' ` +
           "or 'not-applicable'; hold, reject or missing blocks",
       );
     }
-    check.nonPlaceholderString(
-      item,
-      'decided_by',
-      itemName,
-      `the human who decided ${label}`,
-    );
-    check.nonPlaceholderString(
-      item,
-      'rationale',
-      itemName,
-      'an explicit human rationale',
-    );
-    check.nonPlaceholderString(
-      item,
-      'reference',
-      itemName,
-      'a protected human ledger reference',
-    );
+    check.nonPlaceholderString(item, 'decided_by', itemName, `the human who decided ${label}`);
+    check.nonPlaceholderString(item, 'rationale', itemName, 'an explicit human rationale');
+    check.nonPlaceholderString(item, 'reference', itemName, 'a protected human ledger reference');
   }
 }
 
@@ -1901,9 +1829,7 @@ export function parseArgs(argv) {
     const matches = options.filter((option) => option.startsWith(token));
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
-      throw new CliUsageError(
-        `ambiguous option: ${token} could match ${matches.join(', ')}`,
-      );
+      throw new CliUsageError(`ambiguous option: ${token} could match ${matches.join(', ')}`);
     }
     return null;
   }
@@ -2041,9 +1967,7 @@ export function loadJsonObject(filePath, label) {
     data = parseJson(readUtf8(filePath));
   } catch (error) {
     if (error instanceof DuplicateJSONKeyError) {
-      throw new EvidenceError(
-        `${label} file ${filePath} is not readable JSON: ${error.message}`,
-      );
+      throw new EvidenceError(`${label} file ${filePath} is not readable JSON: ${error.message}`);
     }
     throw new EvidenceError(
       `${label} file ${filePath} is not readable JSON: ${error.message ?? error}`,
@@ -2142,10 +2066,7 @@ export function preflight(args) {
       if (hasOwn(REQUIRED_RECORDS, name)) {
         results.push([name, [`${name}: required evidence record is missing`]]);
       } else {
-        results.push([
-          name,
-          [`${name}: optional record must be a JSON object when present`],
-        ]);
+        results.push([name, [`${name}: optional record must be a JSON object when present`]]);
       }
       continue;
     }
@@ -2228,8 +2149,7 @@ export function printHuman(result) {
       'security acceptance authenticity, or release clearance.',
   );
   lines.push(
-    `candidate ${result.version || '<invalid>'} ` +
-      `${result.candidate_sha || '<invalid>'}`,
+    `candidate ${result.version || '<invalid>'} ` + `${result.candidate_sha || '<invalid>'}`,
   );
   for (const check of result.checks) {
     if (check.ok) {

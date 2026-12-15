@@ -1,0 +1,7 @@
+# Formatting-only commits for `git blame` to skip.
+# Enable once per clone:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# GitHub's blame view reads this file automatically.
+
+# style: oxfmt 0.82.0 pass over 19 files (#589, #661)
+2a7e1610fbc3951abb5be599d258856735453b8e
