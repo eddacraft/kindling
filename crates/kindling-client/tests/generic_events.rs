@@ -22,9 +22,41 @@ fn event() -> GenericEvent {
         schema_name: "example.audit".into(),
         schema_version: 1,
         key: "run/entry".into(),
-        scope_ids: ScopeIds::default(),
+        scope_ids: ScopeIds {
+            session_id: Some("session-1".into()),
+            repo_id: Some("repo-1".into()),
+            ..ScopeIds::default()
+        },
         payload: b"test payload".to_vec(),
     }
+}
+
+/// Assert that `body` is the wire form of `event()`: every field as the
+/// daemon receives it, payload as padded base64, and it decodes back to the
+/// same event.
+fn assert_sends_event(body: &[u8]) {
+    let wire: Value = serde_json::from_slice(body).expect("the body is JSON");
+    assert_eq!(
+        wire,
+        json!({
+            "envelopeVersion": 1,
+            "schemaName": "example.audit",
+            "schemaVersion": 1,
+            "key": "run/entry",
+            "scopeIds": {"sessionId": "session-1", "repoId": "repo-1"},
+            "payload": "dGVzdCBwYXlsb2Fk",
+        }),
+        "the request does not carry event()"
+    );
+    let decoded: GenericEvent = serde_json::from_slice(body).unwrap();
+    assert_eq!(decoded, event());
+}
+
+/// Assert that a recovery re-send repeats the original request byte for byte,
+/// and so carries the same event.
+fn assert_resends(resent: &[u8], original: &[u8]) {
+    assert_eq!(resent, original, "the re-send must be byte-identical");
+    assert_sends_event(resent);
 }
 
 fn client(dir: &Path) -> Client {
@@ -193,9 +225,11 @@ async fn drop_after_send_replays_identical_bytes_and_returns_receipt() {
         let (stream, head, original) = request(&listener).await;
         assert!(head.starts_with("POST /v1/generic-events HTTP/1.1"));
         assert!(head.contains(&format!("x-kindling-project: {PROJECT}")));
+        assert_sends_event(&original);
         drop(stream);
-        let (stream, _, retried) = request(&listener).await;
-        assert_eq!(retried, original);
+        let (stream, head, retried) = request(&listener).await;
+        assert!(head.starts_with("POST /v1/generic-events HTTP/1.1"));
+        assert_resends(&retried, &original);
         reply(stream, 200, &replay.to_string()).await;
         assert_no_request(&listener).await;
     });
@@ -216,9 +250,10 @@ async fn non_receipt_non_conflict_recovery_results_are_indeterminate() {
     let server = tokio::spawn(async move {
         for status in statuses {
             let (stream, _, original) = request(&listener).await;
+            assert_sends_event(&original);
             reply(stream, 500, r#"{"code":"commit_indeterminate"}"#).await;
             let (stream, _, retried) = request(&listener).await;
-            assert_eq!(retried, original);
+            assert_resends(&retried, &original);
             reply(stream, status, "").await;
         }
         assert_no_request(&listener).await;
@@ -244,8 +279,9 @@ async fn deadline_after_send_replays_and_accepts_a_typed_conflict() {
     let server = tokio::spawn(async move {
         // Keep the first connection open without responding.
         let (_first, _, original) = request(&listener).await;
+        assert_sends_event(&original);
         let (stream, _, retried) = request(&listener).await;
-        assert_eq!(retried, original);
+        assert_resends(&retried, &original);
         reply(
             stream,
             409,
@@ -375,9 +411,10 @@ async fn terminal_negative_results_are_typed_and_never_spooled() {
             reply(stream, status, &error.to_string()).await;
         }
         let (stream, _, original) = request(&listener).await;
+        assert_sends_event(&original);
         reply(stream, 500, r#"{"code":"commit_indeterminate"}"#).await;
         let (stream, _, retried) = request(&listener).await;
-        assert_eq!(retried, original);
+        assert_resends(&retried, &original);
         reply(stream, 500, r#"{"code":"commit_failed"}"#).await;
         assert_no_request(&listener).await;
     });
@@ -662,6 +699,11 @@ async fn ambiguous_forget_resends_once_and_accepts_either_terminal_state() {
     let server = tokio::spawn(async move {
         for (first, answer) in cases {
             let (stream, _, original) = request(&listener).await;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&original).unwrap(),
+                json!({"schemaName":"example.audit","key":"run/entry"}),
+                "{first:?}: the first send names the key"
+            );
             let _held = match first {
                 Ambiguous::Indeterminate => {
                     reply(stream, 500, r#"{"code":"commit_indeterminate"}"#).await;

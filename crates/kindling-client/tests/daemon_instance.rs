@@ -35,8 +35,8 @@ fn client(dir: &Path) -> Client {
     })
 }
 
-/// Accept one connection and read one request (header and body).
-async fn request(listener: &TestListener) -> (TestStream, String) {
+/// Accept one connection and read one request, returning its head and body.
+async fn request(listener: &TestListener) -> (TestStream, String, Vec<u8>) {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -58,13 +58,13 @@ async fn request(listener: &TestListener) -> (TestStream, String) {
                     .then(|| value.trim().parse().unwrap())
             })
             .unwrap_or(0);
-        let mut have = bytes.len() - head_len;
-        while have < body_len {
+        let mut body = bytes.split_off(head_len);
+        while body.len() < body_len {
             let size = stream.read(&mut buf).await.unwrap();
             assert_ne!(size, 0, "client closed before sending the body");
-            have += size;
+            body.extend_from_slice(&buf[..size]);
         }
-        (stream, head)
+        (stream, head, body)
     })
     .await
     .expect("timed out waiting for the client request")
@@ -130,9 +130,34 @@ fn event() -> GenericEvent {
         schema_name: "example.audit".into(),
         schema_version: 1,
         key: "run/entry".into(),
-        scope_ids: ScopeIds::default(),
+        scope_ids: ScopeIds {
+            session_id: Some("session-1".into()),
+            repo_id: Some("repo-1".into()),
+            ..ScopeIds::default()
+        },
         payload: b"test payload".to_vec(),
     }
+}
+
+/// Assert that `body` is the wire form of `event()`: every field as the
+/// daemon receives it, payload as padded base64, and it decodes back to the
+/// same event.
+fn assert_sends_event(body: &[u8]) {
+    let wire: Value = serde_json::from_slice(body).expect("the body is JSON");
+    assert_eq!(
+        wire,
+        json!({
+            "envelopeVersion": 1,
+            "schemaName": "example.audit",
+            "schemaVersion": 1,
+            "key": "run/entry",
+            "scopeIds": {"sessionId": "session-1", "repoId": "repo-1"},
+            "payload": "dGVzdCBwYXlsb2Fk",
+        }),
+        "the request does not carry event()"
+    );
+    let decoded: GenericEvent = serde_json::from_slice(body).unwrap();
+    assert_eq!(decoded, event());
 }
 
 fn receipt() -> Value {
@@ -163,7 +188,7 @@ fn serve_health(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         for instances in headers {
-            let (stream, _) = request(&listener).await;
+            let (stream, _, _) = request(&listener).await;
             reply(stream, 200, &instances, &health_body(json!([]))).await;
         }
         assert_no_request(&listener).await;
@@ -238,9 +263,9 @@ async fn a_transport_failure_without_a_response_records_nothing() {
     // A daemon that reads the request and closes without answering.
     let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
-        let (stream, _) = request(&listener).await;
+        let (stream, _, _) = request(&listener).await;
         reply(stream, 200, &[A], &health_body(json!([]))).await;
-        let (stream, _) = request(&listener).await;
+        let (stream, _, _) = request(&listener).await;
         drop(stream);
     });
     client.health().await.unwrap();
@@ -256,7 +281,7 @@ async fn a_failed_body_read_still_records_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
-        let (mut stream, _) = request(&listener).await;
+        let (mut stream, _, _) = request(&listener).await;
         // Declare a body longer than what is sent, then close.
         let response = format!("{}{{\"version\"", head(200, &[B], 100));
         stream.write_all(response.as_bytes()).await.unwrap();
@@ -275,7 +300,7 @@ async fn the_status_only_fallback_records_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
-        let (mut stream, _) = request(&listener).await;
+        let (mut stream, _, _) = request(&listener).await;
         // A bare 413 whose body never arrives: the keyed attempt falls back to
         // the status alone.
         stream
@@ -321,7 +346,7 @@ async fn the_header_must_be_one_short_token() {
         let listener = TestListener::bind(dir.path()).await;
         let values_for_server = values.clone();
         let server = tokio::spawn(async move {
-            let (stream, _) = request(&listener).await;
+            let (stream, _, _) = request(&listener).await;
             let refs: Vec<&str> = values_for_server.iter().map(String::as_str).collect();
             reply(stream, 200, &refs, &health_body(json!([]))).await;
         });
@@ -343,7 +368,7 @@ async fn the_observed_support_check_reports_its_own_response_while_a_clone_recor
     let server = tokio::spawn(async move {
         // The support check's health response: send the head (instance A) and
         // hold the body back.
-        let (mut support, _) = request(&listener).await;
+        let (mut support, _, _) = request(&listener).await;
         let body = health_body(generic_event_feature());
         support
             .write_all(head(200, &[A], body.len()).as_bytes())
@@ -353,7 +378,7 @@ async fn the_observed_support_check_reports_its_own_response_while_a_clone_recor
         head_sent_tx.send(()).unwrap();
 
         // A clone's request is answered by instance B meanwhile.
-        let (other, _) = request(&listener).await;
+        let (other, _, _) = request(&listener).await;
         reply(other, 200, &[B], &health_body(json!([]))).await;
 
         clone_done_rx.await.unwrap();
@@ -394,7 +419,7 @@ async fn the_observed_support_check_matches_the_plain_one() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TestListener::bind(dir.path()).await;
     let server = tokio::spawn(async move {
-        let (stream, _) = request(&listener).await;
+        let (stream, _, _) = request(&listener).await;
         reply(stream, 200, &[], &health_body(json!([]))).await;
     });
     let client = client(dir.path());
@@ -412,11 +437,14 @@ async fn recovery_sends_exactly_two_requests_across_an_identity_change() {
     let server = tokio::spawn(async move {
         // The first attempt is ambiguous (a 502 from instance A); recovery is
         // answered by a replacement, instance B.
-        let (stream, head) = request(&listener).await;
+        let (stream, head, original) = request(&listener).await;
         assert!(head.starts_with("POST /v1/generic-events HTTP/1.1"));
+        assert_sends_event(&original);
         reply(stream, 502, &[A], "").await;
-        let (stream, head) = request(&listener).await;
+        let (stream, head, resent) = request(&listener).await;
         assert!(head.starts_with("POST /v1/generic-events HTTP/1.1"));
+        assert_eq!(resent, original, "the re-send to B must be byte-identical");
+        assert_sends_event(&resent);
         reply(stream, 201, &[B], &receipt().to_string()).await;
         assert_no_request(&listener).await;
     });
