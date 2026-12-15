@@ -87,6 +87,9 @@ type ReadHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 type RecoveryHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+pub(crate) type WriterHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Shared, cloneable application state handed to every handler.
 #[derive(Clone)]
 pub struct AppState {
@@ -114,6 +117,10 @@ pub struct AppState {
     /// writer lock.
     #[cfg(test)]
     recovery_hook: Option<RecoveryHook>,
+    /// Test hook run on the blocking pool by an ordinary write or a keyed
+    /// task once it holds writer admission, before its database work starts.
+    #[cfg(test)]
+    writer_hook: Option<WriterHook>,
 }
 
 #[derive(Debug)]
@@ -178,6 +185,8 @@ impl AppState {
             read_hook: None,
             #[cfg(test)]
             recovery_hook: None,
+            #[cfg(test)]
+            writer_hook: None,
         }
     }
 
@@ -236,6 +245,14 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn with_read_hook(mut self, hook: ReadHook) -> Self {
         self.read_hook = Some(hook);
+        self
+    }
+
+    /// Install a hook that every ordinary write and keyed task runs on the
+    /// blocking pool once it holds writer admission, before its database work.
+    #[cfg(test)]
+    pub(crate) fn with_writer_hook(mut self, hook: WriterHook) -> Self {
+        self.writer_hook = Some(hook);
         self
     }
 
@@ -580,8 +597,14 @@ impl AppState {
         let project = self.project_for_request(project_root, None).await?;
         let admission = Arc::clone(&project.admission).lock_owned().await;
         self.kick_first_pass(&project);
+        #[cfg(test)]
+        let hook = self.writer_hook.clone();
         run_blocking(self, move || {
             let _admission = admission;
+            #[cfg(test)]
+            if let Some(hook) = &hook {
+                hook();
+            }
             Ok(op(&project.lock_writer())?)
         })
         .await
@@ -688,10 +711,16 @@ impl AppState {
         let admission = Arc::clone(&project.admission).lock_owned().await;
         self.kick_first_pass(&project);
         let in_flight = RequestGuard::new(Arc::clone(&self.activity));
+        #[cfg(test)]
+        let hook = self.writer_hook.clone();
         tokio::task::spawn_blocking(move || {
             let _in_flight = in_flight;
             let _permit = permit;
             let _admission = admission;
+            #[cfg(test)]
+            if let Some(hook) = &hook {
+                hook();
+            }
             op(&mut project.lock_writer())
         })
         .await

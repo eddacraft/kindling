@@ -1343,6 +1343,228 @@ mod tests {
         let _ = read.await;
     }
 
+    /// A writer hook that reports each ordinary write or keyed task as it
+    /// enters its database work, holding writer admission.
+    fn writer_entries() -> (
+        crate::state::WriterHook,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let hook: crate::state::WriterHook = Arc::new(move || {
+            let _ = entered_tx.send(());
+        });
+        (hook, entered_rx)
+    }
+
+    /// Wait, within a bound, until a write or keyed task has entered its
+    /// database work.
+    async fn expect_writer_entry(
+        entered: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        what: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), entered.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{what} never reached its database work"))
+            .expect("the writer hook outlives the test");
+    }
+
+    /// Hold the project database's write lock from a connection the daemon
+    /// does not own, so admitted database work blocks inside its task.
+    fn hold_write_lock(home: &std::path::Path) -> kindling_service::KindlingService {
+        let external = kindling_service::KindlingService::open(&kindling_store::project_db_path(
+            home, PROJECT,
+        ))
+        .unwrap();
+        external
+            .store()
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE")
+            .unwrap();
+        external
+    }
+
+    /// A keyed append whose client disconnects after the append has entered
+    /// its blocking task still holds the shutdown drain: serve keeps its
+    /// socket and PID lock until the append commits.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_keyed_work_whose_client_went_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (hook, mut entered) = writer_entries();
+        let state = AppState::new(home.path().to_path_buf()).with_writer_hook(hook);
+        let config = test_config(home.path(), Duration::from_secs(3600));
+        let socket = config.socket_path.clone();
+        let pid_path = config.pid_path.clone();
+        let (control, handle) = serve_control();
+        let serve = tokio::spawn(serve_with_state(config, state, control));
+        assert!(handle.ready().await);
+
+        // Create the project database, then hold its write lock from outside.
+        request_within(
+            &socket,
+            "POST",
+            "/v1/generic-events/lookup",
+            Some(serde_json::json!({ "schemaName": "example.audit", "key": "drained" })),
+            Duration::from_secs(10),
+        )
+        .await;
+        // The lookup's own task has finished; forget its entry.
+        while entered.try_recv().is_ok() {}
+        let external = hold_write_lock(home.path());
+
+        // The append waits on the lock inside its blocking task. Its client
+        // disconnects only once the task has started, so only the in-flight
+        // drain can keep serve alive.
+        let append = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                request_within(
+                    &socket,
+                    "POST",
+                    "/v1/generic-events",
+                    Some(serde_json::json!({
+                        "envelopeVersion": 1,
+                        "schemaName": "example.audit",
+                        "schemaVersion": 1,
+                        "key": "drained",
+                        "scopeIds": {},
+                        "payload": "eyJrIjoidiJ9"
+                    })),
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+        });
+        expect_writer_entry(&mut entered, "the keyed append").await;
+        append.abort();
+        let _ = append.await;
+        handle.shutdown();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !serve.is_finished(),
+            "serve returned while a keyed task was still running"
+        );
+        assert!(
+            socket.exists() && pid_path.exists(),
+            "the socket and PID lock must stay held until keyed work drains"
+        );
+
+        // Releasing the lock lets the keyed task commit; serve then finishes.
+        external
+            .store()
+            .connection()
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("serve must finish once in-flight work drains")
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let rows: i64 = external
+            .store()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM generic_events WHERE event_key = 'drained'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows, 1,
+            "the drained keyed task committed before serve returned"
+        );
+    }
+
+    /// An ordinary write that has entered its database work before shutdown
+    /// is asked runs to completion, and serve keeps its socket and PID lock
+    /// until it does.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_admitted_ordinary_database_work() {
+        let home = tempfile::tempdir().unwrap();
+        let (hook, mut entered) = writer_entries();
+        let state = AppState::new(home.path().to_path_buf()).with_writer_hook(hook);
+        let config = test_config(home.path(), Duration::from_secs(3600));
+        let socket = config.socket_path.clone();
+        let pid_path = config.pid_path.clone();
+        let (control, handle) = serve_control();
+        let serve = tokio::spawn(serve_with_state(config, state, control));
+        assert!(handle.ready().await);
+
+        // Initialize the project DB, then hold an external SQLite write transaction.
+        assert_eq!(
+            request_within(
+                &socket,
+                "POST",
+                "/v1/retrieve",
+                Some(serde_json::json!({ "query": "seed", "scopeIds": {} })),
+                Duration::from_secs(10),
+            )
+            .await,
+            axum::http::StatusCode::OK
+        );
+        while entered.try_recv().is_ok() {}
+        let external = hold_write_lock(home.path());
+
+        // Shutdown is asked only once the write has been decoded and admitted
+        // onto the writer, inside its blocking task.
+        let write = tokio::spawn({
+            let socket = socket.clone();
+            async move {
+                request_within(
+                    &socket,
+                    "POST",
+                    "/v1/observations",
+                    Some(serde_json::json!({
+                        "kind": "message",
+                        "content": "admitted before shutdown",
+                        "scopeIds": {}
+                    })),
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+        });
+        expect_writer_entry(&mut entered, "the observation write").await;
+        handle.shutdown();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !serve.is_finished(),
+            "serve returned while admitted ordinary database work was still running"
+        );
+        assert!(
+            socket.exists() && pid_path.exists(),
+            "the socket and PID lock must stay held until admitted database work finishes"
+        );
+
+        external
+            .store()
+            .connection()
+            .execute_batch("ROLLBACK")
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), write)
+            .await
+            .expect("admitted write must complete once lock is released")
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::CREATED);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("serve must finish once admitted work completes")
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let rows: i64 = external
+            .store()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE content = 'admitted before shutdown'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "admitted write committed before serve returned");
+    }
+
     /// The TCP side-channel files go with ownership too: a dropped ownership
     /// with work in flight keeps the lock, port file and token file, and the
     /// last leave removes the files before it releases the lock.

@@ -1,6 +1,11 @@
 //! Lifecycle tests for `serve_with_options`: readiness, shutdown and the
 //! in-flight drain.
 //!
+//! The tests that shutdown waits for admitted database work
+//! (`shutdown_waits_for_*`) live with the crate's unit tests in `src/lib.rs`:
+//! they use a test-only hook to know the work has entered its blocking task
+//! before they ask for shutdown.
+//!
 //! Unix-only: the shared `support` client talks HTTP over a Unix domain socket.
 
 #![cfg(unix)]
@@ -105,177 +110,6 @@ async fn a_daemon_that_loses_the_pid_lock_never_reports_ready() {
         "ready must report false when serve ends first"
     );
     assert!(!handle.is_ready());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_waits_for_keyed_work_whose_client_went_away() {
-    let home = tempfile::tempdir().unwrap();
-    let config = config(home.path());
-    let socket = config.socket_path.clone();
-    let pid_path = config.pid_path.clone();
-    let (control, handle) = serve_control();
-    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-    assert!(handle.ready().await);
-
-    // Create the project database, then hold its write lock from outside.
-    let mut client = Client::connect(&socket).await;
-    let lookup = json!({ "schemaName": "example.audit", "key": "drained" });
-    client
-        .send(
-            "POST",
-            "/v1/generic-events/lookup",
-            Some(PROJECT),
-            Some(lookup),
-        )
-        .await;
-    let external = kindling_service::KindlingService::open(&db_path(home.path())).unwrap();
-    external
-        .store()
-        .connection()
-        .execute_batch("BEGIN IMMEDIATE")
-        .unwrap();
-
-    // The append waits on the lock inside its blocking task. Its client then
-    // disconnects, so only the in-flight drain can keep serve alive.
-    let socket_for_append = socket.clone();
-    let append = tokio::spawn(async move {
-        let mut client = Client::connect(&socket_for_append).await;
-        client
-            .send(
-                "POST",
-                "/v1/generic-events",
-                Some(PROJECT),
-                Some(envelope()),
-            )
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    append.abort();
-    let _ = append.await;
-    handle.shutdown();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !serve.is_finished(),
-        "serve returned while a keyed task was still running"
-    );
-    assert!(
-        socket.exists() && pid_path.exists(),
-        "the socket and PID lock must stay held until keyed work drains"
-    );
-
-    // Releasing the lock lets the keyed task commit; serve then finishes.
-    external
-        .store()
-        .connection()
-        .execute_batch("ROLLBACK")
-        .unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(5), serve)
-        .await
-        .expect("serve must finish once in-flight work drains")
-        .unwrap();
-    assert!(result.is_ok(), "{result:?}");
-    let row: i64 = external
-        .store()
-        .connection()
-        .query_row(
-            "SELECT COUNT(*) FROM generic_events WHERE event_key = 'drained'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        row, 1,
-        "the drained keyed task committed before serve returned"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_waits_for_admitted_ordinary_database_work() {
-    let home = tempfile::tempdir().unwrap();
-    let config = config(home.path());
-    let socket = config.socket_path.clone();
-    let pid_path = config.pid_path.clone();
-    let (control, handle) = serve_control();
-    let serve = tokio::spawn(serve_with_options(config, ServeOptions::default(), control));
-    assert!(handle.ready().await);
-
-    // Initialize the project DB, then hold an external SQLite write transaction.
-    let mut client = Client::connect(&socket).await;
-    assert_eq!(
-        client
-            .send(
-                "POST",
-                "/v1/retrieve",
-                Some(PROJECT),
-                Some(json!({ "query": "seed", "scopeIds": {} })),
-            )
-            .await
-            .status,
-        hyper::StatusCode::OK
-    );
-    let external = kindling_service::KindlingService::open(&db_path(home.path())).unwrap();
-    external
-        .store()
-        .connection()
-        .execute_batch("BEGIN IMMEDIATE")
-        .unwrap();
-
-    // Send a complete ordinary observation write so request decoding finishes
-    // and database work is admitted onto the writer before shutdown is asked.
-    let socket_for_write = socket.clone();
-    let write_req = tokio::spawn(async move {
-        let mut client = Client::connect(&socket_for_write).await;
-        client
-            .send(
-                "POST",
-                "/v1/observations",
-                Some(PROJECT),
-                Some(json!({
-                    "kind": "message",
-                    "content": "admitted before shutdown",
-                    "scopeIds": {}
-                })),
-            )
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    handle.shutdown();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !serve.is_finished(),
-        "serve returned while admitted ordinary database work was still running"
-    );
-    assert!(
-        socket.exists() && pid_path.exists(),
-        "the socket and PID lock must stay held until admitted database work finishes"
-    );
-
-    external
-        .store()
-        .connection()
-        .execute_batch("ROLLBACK")
-        .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), write_req)
-        .await
-        .expect("admitted write must complete once lock is released")
-        .unwrap();
-    assert_eq!(resp.status, hyper::StatusCode::CREATED);
-
-    let result = tokio::time::timeout(Duration::from_secs(5), serve)
-        .await
-        .expect("serve must finish once admitted work completes")
-        .unwrap();
-    assert!(result.is_ok(), "{result:?}");
-    let row: i64 = external
-        .store()
-        .connection()
-        .query_row(
-            "SELECT COUNT(*) FROM observations WHERE content = 'admitted before shutdown'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(row, 1, "admitted write committed before serve returned");
 }
 
 /// A connection that is still sending its request headers when the
