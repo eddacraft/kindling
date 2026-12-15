@@ -394,6 +394,27 @@ fn ext4_fails_when_either_median_reaches_the_budget() {
     assert!(!gate.outcome.exit_ok());
 }
 
+/// The swapped case (GH-534): ordinary append over budget while keyed
+/// replay passes, so a gate that ignored the ordinary metric would pass.
+#[test]
+fn ext4_fails_when_only_the_ordinary_median_reaches_the_budget() {
+    let runs = [
+        run("ext4", 1_000.0, 400.0),
+        run("ext4", 1_200.0, 400.0),
+        run("ext4", 900.0, 400.0),
+    ];
+    let gate = evaluate(&runs).unwrap();
+    assert_eq!(gate.outcome, GateOutcome::Fail, "{gate:?}");
+    assert_eq!(gate.checks[0].metric, "ordinary-append-mixed");
+    assert_eq!(gate.checks[0].median_p95_us, 1_000.0);
+    assert!(!gate.checks[0].passed, "p95 must be strictly below 1 ms");
+    assert_eq!(gate.checks[1].metric, "keyed-append-replay");
+    assert!(gate.checks[1].passed);
+    assert!(gate.reason.contains("ordinary-append-mixed"), "{gate:?}");
+    assert!(!gate.reason.contains("keyed-append-replay"), "{gate:?}");
+    assert!(!gate.outcome.exit_ok());
+}
+
 #[test]
 fn another_disk_filesystem_is_reported_only() {
     let gate = evaluate(&[run("apfs", 9_000.0, 9_000.0)]).unwrap();
