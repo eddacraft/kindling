@@ -2,10 +2,10 @@
 # Semantics: the dev-loop skill's references/policy-contract.md
 # (eddacraft/skills, skills/eddacraft/dev-loop/references/policy-contract.md).
 #
-# Standing grant from the operator (@chrisco-dev), 2026-12-14: merge on green
-# for any issue or PR that makes no architectural change, until the end of
-# 2026-12-14 (UTC). Architectural or other large changes wait for the operator.
-# It is bounded by the exception list below.
+# Standing grant from the operator (@chrisco-dev), 2026-12-15: merge on green
+# for any issue or PR that makes no architectural change, for 24 hours, from
+# 2026-12-15T01:00Z until 2026-12-16T01:00Z (UTC). Architectural or other large
+# changes wait for the operator. It is bounded by the exception list below.
 # The dev-loop skill's authority check reads this file. The script ships with
 # the skill, not this repo (eddacraft/skills,
 # skills/eddacraft/dev-loop/scripts/dev-loop-authority.sh):
@@ -22,9 +22,9 @@ devLoop:
     allowStacks: false
   standingGrant:
     issuer: '@chrisco-dev'
-    issuedAt: 2026-12-14
-    expiresAt: 2026-12-14
-    scope: 'Merge on green for any issue or PR without architectural change; architectural or large changes wait for the operator'
+    issuedAt: 2026-12-15T01:00:00Z
+    expiresAt: 2026-12-16T01:00:00Z
+    scope: 'Merge on green for any issue or PR without architectural change, for 24 hours; architectural or large changes wait for the operator'
     revokedAt: null
     revokedBy: null
     exceptions: [tag, release, admin-merge]
