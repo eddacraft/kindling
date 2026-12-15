@@ -38,7 +38,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-std", "io-util"] }
 thiserror = "2"
-anyhow = "1"
 regex = "1"
 # Cross-platform file identity (dev/ino on Unix, volume serial + file index on
 # Windows) for the export/browse output-path guard (#431).
