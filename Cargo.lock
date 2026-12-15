@@ -744,7 +744,6 @@ dependencies = [
 name = "eddacraft-kindling"
 version = "0.5.0"
 dependencies = [
- "anyhow",
  "clap",
  "crossterm",
  "eddacraft-tui",
