@@ -334,6 +334,18 @@ impl AppState {
     /// caller locks it, does synchronous DB work, and drops the lock. Never
     /// hold this lock across an `.await`. The HTTP handlers use [`Self::read`]
     /// and [`Self::write`] instead, which also move the work off async threads.
+    ///
+    /// It also starts the project's first abandoned-capsule recovery pass if
+    /// nothing has started it yet, and returns without waiting for it:
+    ///
+    /// - Inside a tokio runtime the pass is spawned as an async task on that
+    ///   runtime (`tokio::runtime::Handle::spawn`); only its database steps
+    ///   go to the blocking pool. On a current-thread runtime the pass cannot
+    ///   start until the runtime's thread yields, so a caller on that thread
+    ///   that blocks synchronously first (for example while holding the
+    ///   returned lock) delays it.
+    /// - Outside a runtime it runs on its own `kindling-recovery` thread,
+    ///   which drives the pass on a private current-thread runtime.
     pub fn service_for(&self, project_root: &str) -> Result<Arc<Mutex<KindlingService>>, ApiError> {
         let project = self.open_project(project_root, None)?;
         self.kick_first_pass(&project);
