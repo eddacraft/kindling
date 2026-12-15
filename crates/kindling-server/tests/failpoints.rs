@@ -23,6 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kindling_server::{serve, ServerConfig, PROJECT_HEADER};
+use kindling_types::{GenericEventLookup, GenericEventReceipt, GenericEventScope, ScopeIds};
 use serde_json::{json, Value};
 
 const PROJECT: &str = "/tmp/kindling-failpoints/project";
@@ -331,14 +332,63 @@ fn a_crash_after_the_commit_keeps_the_row_and_the_retry_replays_it() {
         found["state"], "found",
         "the committed row must survive the crash: {found}"
     );
-    match request(home.path(), "POST", APPEND, Some(&envelope())) {
-        Reply::Answered(200, replay) => {
-            assert_eq!(replay["eventId"], found["receipt"]["eventId"]);
-            assert_eq!(replay["digest"], found["receipt"]["digest"]);
-        }
+    let replay = match request(home.path(), "POST", APPEND, Some(&envelope())) {
+        Reply::Answered(200, replay) => replay,
         other => panic!("the retry must replay (200): {other:?}"),
-    }
+    };
+    assert_same_receipt(&replay, &found);
     assert_eq!(row_count(home.path()), 1);
+}
+
+/// The replay must return the receipt the crashed append committed, as the
+/// lookup reads it back: every field, nothing missing and nothing extra
+/// (CONTEXT.md, Receipt: byte-identical on every replay). Both sides are
+/// parsed into the typed contract, so a field missing from one or both fails
+/// the parse instead of reading as `Null` on both. The JSON objects are then
+/// compared whole, and the replay must re-serialise from the typed receipt
+/// unchanged, so a field outside the contract fails even when both sides
+/// carry it.
+fn assert_same_receipt(replay: &Value, lookup: &Value) {
+    let typed_replay: GenericEventReceipt = serde_json::from_value(replay.clone())
+        .unwrap_or_else(|err| panic!("the replay is not a full receipt ({err}): {replay}"));
+    let (typed_found, payload) = match serde_json::from_value(lookup.clone()) {
+        Ok(GenericEventLookup::Found { receipt, payload }) => (receipt, payload),
+        Ok(other) => panic!("the lookup must find the committed row: {other:?}"),
+        Err(err) => panic!("the lookup is not a full lookup body ({err}): {lookup}"),
+    };
+
+    let sent = envelope();
+    assert_eq!(typed_found.envelope_version, 1);
+    assert_eq!(typed_found.schema_name, sent["schemaName"]);
+    assert_eq!(typed_found.schema_version, 1);
+    assert_eq!(typed_found.key, sent["key"]);
+    assert_eq!(
+        typed_found.scope,
+        GenericEventScope::from_project_and_scope(
+            typed_found.scope.project_id.clone(),
+            &ScopeIds::default()
+        ),
+        "the receipt scope must carry only the daemon-derived project id"
+    );
+    assert!(!typed_found.scope.project_id.is_empty());
+    assert_eq!(
+        payload, b"{\"k\":\"v\"}",
+        "the committed payload must survive"
+    );
+
+    assert_eq!(
+        typed_replay, typed_found,
+        "the replay must return the committed receipt"
+    );
+    assert_eq!(
+        replay, &lookup["receipt"],
+        "the replay receipt must match the lookup receipt field for field"
+    );
+    assert_eq!(
+        &serde_json::to_value(&typed_replay).unwrap(),
+        replay,
+        "the replay must hold only the receipt's contract fields"
+    );
 }
 
 /// The reader behind every assertion above: only an empty read is
