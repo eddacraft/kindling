@@ -133,6 +133,7 @@ impl Daemon {
             .unwrap_or_else(|| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        record_hook_stderr(&stderr);
         (output.status.success(), stdout, stderr)
     }
 
@@ -154,6 +155,15 @@ impl Daemon {
     async fn join(self) {
         // Detach: the daemon stays up for the process; just drop the handle's
         // ownership by aborting at test end.
+        self.handle.abort();
+    }
+}
+
+impl Drop for Daemon {
+    /// Stop the daemon task when a test panics before [`Daemon::join`], so a
+    /// failed [`retry_on_hook_budget`] attempt leaves no daemon running while
+    /// the next attempt starts its own.
+    fn drop(&mut self) {
         self.handle.abort();
     }
 }
@@ -225,6 +235,167 @@ async fn wait_for_socket(socket_path: &Path) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("daemon socket never appeared: {}", socket_path.display());
+}
+
+/// Stderr lines the hook prints only when it ran out of one of its own time
+/// budgets (`crates/kindling/src/hook/mod.rs` and the spool in
+/// `kindling-client`). Under CPU starvation on a CI runner a hook can hit
+/// these with nothing else wrong (#631):
+/// - the 500 ms `CAPSULE_LOOKUP_TIMEOUT`, which stores the observation
+///   unattached;
+/// - the 4.5 s `CAPTURE_DEADLINE`, spent before the spool or the direct
+///   append finished;
+/// - a spooled append's request cut off near that deadline.
+const HOOK_BUDGET_SIGNALS: [&str; 4] = [
+    "looking up the session capsule: timed out after",
+    "budget is spent",
+    "the direct append timed out after",
+    "no answer before the append deadline",
+];
+
+/// How many times [`retry_on_hook_budget`] runs a scenario before it gives up.
+const HOOK_BUDGET_ATTEMPTS: usize = 3;
+
+tokio::task_local! {
+    /// The stderr of every hook run by the current [`retry_on_hook_budget`]
+    /// attempt.
+    static HOOK_STDERR: std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+}
+
+/// Keep a hook's stderr for [`retry_on_hook_budget`]. A no-op outside one.
+fn record_hook_stderr(stderr: &str) {
+    let _ = HOOK_STDERR.try_with(|log| log.lock().unwrap().push(stderr.to_string()));
+}
+
+/// The first [`HOOK_BUDGET_SIGNALS`] entry any of `stderrs` contains.
+fn hook_budget_signal(stderrs: &[String]) -> Option<&'static str> {
+    HOOK_BUDGET_SIGNALS
+        .into_iter()
+        .find(|signal| stderrs.iter().any(|stderr| stderr.contains(signal)))
+}
+
+/// Run `scenario` (which starts its own daemon and temp dirs) and rerun it
+/// from scratch only when it panicked **and** one of its hooks reported that
+/// it ran out of its own time budget ([`HOOK_BUDGET_SIGNALS`]). That is CPU
+/// starvation on a loaded runner, not a regression (#631). Any other failure
+/// is re-raised at once, so a real regression is never retried away. After
+/// [`HOOK_BUDGET_ATTEMPTS`] budget failures the last panic is re-raised.
+///
+/// Every retry is logged to stderr, so flakes stay visible in CI logs.
+async fn retry_on_hook_budget<F, Fut>(name: &str, scenario: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    for attempt in 1..=HOOK_BUDGET_ATTEMPTS {
+        let log = std::sync::Arc::default();
+        let result = tokio::spawn(HOOK_STDERR.scope(std::sync::Arc::clone(&log), scenario())).await;
+        let Err(err) = result else { return };
+        let panic = err
+            .try_into_panic()
+            .unwrap_or_else(|err| panic!("{name}: attempt {attempt} did not finish: {err}"));
+        let stderrs = log.lock().unwrap().clone();
+        let Some(signal) = hook_budget_signal(&stderrs) else {
+            std::panic::resume_unwind(panic);
+        };
+        if attempt == HOOK_BUDGET_ATTEMPTS {
+            eprintln!(
+                "[e2e retry] {name}: attempt {attempt}/{HOOK_BUDGET_ATTEMPTS} failed and a hook \
+                 ran out of its budget ({signal:?}); giving up"
+            );
+            std::panic::resume_unwind(panic);
+        }
+        eprintln!(
+            "[e2e retry] {name}: attempt {attempt}/{HOOK_BUDGET_ATTEMPTS} failed and a hook ran \
+             out of its budget ({signal:?}); rerunning with a fresh daemon and dirs (#631)"
+        );
+    }
+}
+
+/// A scenario that fails while a hook reports its budget is rerun, and the
+/// failure is re-raised after [`HOOK_BUDGET_ATTEMPTS`] attempts.
+#[tokio::test]
+async fn hook_budget_failure_is_retried_then_fails() {
+    for signal in HOOK_BUDGET_SIGNALS {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&runs);
+        let outcome = tokio::spawn(retry_on_hook_budget("budget-probe", move || {
+            let counter = std::sync::Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                record_hook_stderr(&format!("[kindling] PostToolUse warning: {signal} 500ms"));
+                panic!("forced assertion failure");
+            }
+        }))
+        .await;
+        assert!(
+            outcome.unwrap_err().is_panic(),
+            "{signal}: the failure is re-raised"
+        );
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            HOOK_BUDGET_ATTEMPTS,
+            "{signal}: rerun up to the limit"
+        );
+    }
+}
+
+/// A scenario that fails once on a hook budget and then passes is green.
+#[tokio::test]
+async fn hook_budget_failure_then_pass_is_green() {
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&runs);
+    retry_on_hook_budget("budget-probe", move || {
+        let counter = std::sync::Arc::clone(&counter);
+        async move {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                record_hook_stderr("[kindling] PostToolUse error: observation lost: the hook spool failed and the hook's 4.5s budget is spent");
+                panic!("forced assertion failure");
+            }
+        }
+    })
+    .await;
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A failure with no budget signal in any hook's stderr is not retried.
+#[tokio::test]
+async fn plain_assertion_failure_is_not_retried() {
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&runs);
+    let outcome = tokio::spawn(retry_on_hook_budget("plain-probe", move || {
+        let counter = std::sync::Arc::clone(&counter);
+        async move {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            record_hook_stderr("[kindling] PostToolUse spooled: daemon unreachable or too slow");
+            panic!("forced assertion failure");
+        }
+    }))
+    .await;
+    assert!(outcome.unwrap_err().is_panic(), "the failure is re-raised");
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "not retried"
+    );
+}
+
+/// The budget signals the retry keys on are still what the hook and the spool
+/// print. The capsule-lookup one is checked against a real hook by
+/// `capture_abandons_a_stalled_capsule_lookup_and_still_stores`.
+#[test]
+fn hook_budget_signals_match_the_product_messages() {
+    let read = |path: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    };
+    let hook = read("src/hook/mod.rs");
+    let spool = read("../kindling-client/src/spool.rs");
+    assert!(hook.contains("looking up the session capsule: {error}"));
+    assert!(hook.contains("Err(_) => format!(\"timed out after {limit:?}\")"));
+    assert!(hook.contains("budget is spent"));
+    assert!(hook.contains("the direct append timed out after"));
+    assert!(spool.contains("no answer before the append deadline"));
 }
 
 fn repo_scope() -> ScopeIds {
@@ -931,6 +1102,15 @@ fn attached(capsule: &Capsule) -> Vec<String> {
 /// across turns.
 #[tokio::test]
 async fn capture_hooks_attach_to_the_session_capsule() {
+    retry_on_hook_budget(
+        "capture_hooks_attach_to_the_session_capsule",
+        capture_hooks_attach_scenario,
+    )
+    .await;
+}
+
+/// One attempt of [`capture_hooks_attach_to_the_session_capsule`].
+async fn capture_hooks_attach_scenario() {
     let daemon = Daemon::start().await;
     run_for(
         &daemon,
@@ -2622,14 +2802,13 @@ async fn run_hook_with_home(
     let output = output_within(child, stdin_json.as_bytes(), HOOK_TIMEOUT)
         .await
         .unwrap_or_else(|| panic!("hook {hook_type} timed out"));
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    record_hook_stderr(&stderr);
     assert!(
         output.stdout.is_empty(),
         "a capture hook prints nothing on stdout"
     );
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    (output.status.success(), stderr)
 }
 
 /// A capture hook with no daemon reachable, as the hook would see it during
@@ -2745,6 +2924,15 @@ async fn outage_events_spool_and_replay_once_with_their_capture_time() {
 /// calls) leave exactly two spool entries.
 #[tokio::test]
 async fn concurrent_outage_hooks_leave_two_entries() {
+    retry_on_hook_budget(
+        "concurrent_outage_hooks_leave_two_entries",
+        concurrent_outage_scenario,
+    )
+    .await;
+}
+
+/// One attempt of [`concurrent_outage_hooks_leave_two_entries`].
+async fn concurrent_outage_scenario() {
     let home = tempfile::tempdir().unwrap();
     let first = tool_event(SESSION, Some("toolu_par_1"), "one").to_string();
     let second = tool_event(SESSION, Some("toolu_par_2"), "two").to_string();
