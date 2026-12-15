@@ -20,11 +20,11 @@ use kindling_types::{Observation, Summary};
 /// no reason, and its target may have been redacted or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPin {
-    /// Pin reason / note (`pin.note` in the Node hook). `None` renders as the
-    /// literal `Pin` label.
+    /// Pin reason / note (`pin.note` in the Node hook). `None` or `""` renders
+    /// as the literal `Pin` label.
     pub note: Option<String>,
-    /// Target content (`pin.content` in the Node hook). `None` renders as
-    /// `(no content)`.
+    /// Target content (`pin.content` in the Node hook). `None` or `""` renders
+    /// as `(no content)`.
     pub content: Option<String>,
 }
 

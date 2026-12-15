@@ -190,9 +190,16 @@ pub fn format_pre_compact(ctx: &PreCompactContext) -> Option<String> {
 }
 
 /// `- **${note || 'Pin'}**: ${content ? content.substring(0, n) : '(no content)'}`
+///
+/// JS treats `""` as falsy, so an empty note or content takes the same fallback
+/// as an absent one. Whitespace-only strings are truthy and render as written.
 fn format_pin_line(pin: &ResolvedPin, preview_units: usize) -> String {
-    let label = pin.note.as_deref().unwrap_or("Pin");
-    let preview = match &pin.content {
+    let label = pin
+        .note
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Pin");
+    let preview = match pin.content.as_deref().filter(|c| !c.is_empty()) {
         Some(content) => substring_utf16(content, preview_units),
         None => "(no content)".to_string(),
     };
@@ -598,6 +605,43 @@ The following is prior session context for this project:\n\
 ## Session Summary\n\
 we fixed the bug";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn empty_pin_note_and_content_use_the_node_fallbacks() {
+        // Node `note || 'Pin'` and `content ? … : '(no content)'` treat `""` as
+        // falsy, so an empty string renders the same as an absent one (#537).
+        // Whitespace is truthy in JS and stays as written.
+        let pins = vec![
+            pin(Some(""), Some("body")),
+            pin(Some("label"), Some("")),
+            pin(Some(""), Some("")),
+            pin(Some(" "), Some(" ")),
+        ];
+        let expected_lines = "- **Pin**: body\n\
+- **label**: (no content)\n\
+- **Pin**: (no content)\n\
+- ** **:  ";
+
+        let session = SessionStartContext {
+            pins: pins.clone(),
+            recent: vec![],
+        };
+        let out = format_session_start_with(&session, |_| UTC).expect("non-empty");
+        assert_eq!(
+            out,
+            format!("{SESSION_HEADER}## Pinned Items\n{expected_lines}")
+        );
+
+        let pre_compact = PreCompactContext {
+            pins,
+            latest_summary: None,
+        };
+        let out = format_pre_compact(&pre_compact).expect("non-empty");
+        assert_eq!(
+            out,
+            format!("## Pinned Items (preserve across compaction)\n{expected_lines}")
+        );
     }
 
     #[test]
