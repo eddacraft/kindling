@@ -150,6 +150,43 @@ fn pin_unpin_and_list_pins() {
     assert_eq!(json_stdout(&list2).as_array().unwrap().len(), 0);
 }
 
+/// GH-652: an empty stored note is treated as missing, so the text output of
+/// `pin`, `search` and `list pins` omits the `Note:` line (matching the
+/// daemon's context formatter). The JSON output still carries `reason: ""`.
+#[test]
+fn empty_pin_note_prints_no_note_line() {
+    let env = CliEnv::new();
+
+    let log = env.run_db(&["log", "pinned zebra fact", "--json"]);
+    assert_success(&log);
+    let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+
+    let pin = env.run_db(&["pin", "observation", &obs_id, "--note", ""]);
+    assert_success(&pin);
+    let out = stdout(&pin);
+    assert!(out.contains("Pin created successfully"), "{out}");
+    assert!(!out.contains("Note:"), "pin printed a Note: line:\n{out}");
+
+    let search = env.run_db(&["search", "zebra"]);
+    assert_success(&search);
+    let out = stdout(&search);
+    assert!(out.contains("[PIN]"), "search did not list the pin:\n{out}");
+    assert!(
+        !out.contains("Note:"),
+        "search printed a Note: line:\n{out}"
+    );
+
+    let list = env.run_db(&["list", "pins"]);
+    assert_success(&list);
+    let out = stdout(&list);
+    assert!(out.contains(&obs_id), "list did not show the pin:\n{out}");
+    assert!(!out.contains("Note:"), "list printed a Note: line:\n{out}");
+
+    // JSON shape is unchanged: the stored empty note round-trips as-is.
+    let list_json = env.run_db(&["list", "pins", "--json"]);
+    assert_eq!(json_stdout(&list_json)[0]["reason"], json!(""));
+}
+
 #[test]
 fn forget_redacts_observation() {
     let env = CliEnv::new();
