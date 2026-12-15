@@ -17,22 +17,32 @@
 //! indeterminate: after the restart it is either `Found` or `NotFound`, and a
 //! retry replays or inserts it. These check receipt, replay and recovery
 //! across a process crash, not power-loss durability.
+//!
+//! Each iteration must interrupt a running daemon: the daemon must still be
+//! alive when the kill is issued and must die of that SIGKILL, and the append
+//! that ends the round must fail after the kill, as an unavailable or
+//! indeterminate append. An earlier daemon exit, an append failure before the
+//! kill, or any other append error fails the run.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kindling_client::{
-    Client, ClientConfig, GenericEvent, GenericEventLookup, GenericEventOptions,
+    AppendEventError, Client, ClientConfig, GenericEvent, GenericEventLookup, GenericEventOptions,
     GenericEventReceipt, ScopeIds, Spawner, Transport, EXPECTED_SCHEMA_VERSION,
 };
 
 const PROJECT: &str = "/tmp/kindling-crash-loop/project";
 const SCHEMA: &str = "example.crash-loop";
 const DEFAULT_ITERATIONS: u64 = 20;
+/// POSIX fixes SIGKILL at 9 on every Unix.
+const SIGKILL: i32 = 9;
 
 /// SplitMix64: enough randomness for kill timing, and replayable from a seed
 /// without a dependency.
@@ -85,9 +95,22 @@ impl Daemon {
     }
 
     /// SIGKILL: no drain, no cleanup, no chance to flush anything.
-    fn kill(mut self) {
+    ///
+    /// The daemon must still be running when the kill is issued, and must die
+    /// of that signal. `kill_issued` is set just before the signal is sent, so
+    /// an append that fails while it is still clear failed before the kill.
+    fn kill(mut self, kill_issued: &AtomicBool) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!("the daemon exited on its own before the kill ({status})");
+        }
+        kill_issued.store(true, Ordering::SeqCst);
         self.child.kill().unwrap();
-        self.child.wait().unwrap();
+        let status = self.child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(SIGKILL),
+            "the daemon did not die of the SIGKILL ({status})"
+        );
     }
 }
 
@@ -155,12 +178,25 @@ fn row_count(home: &Path) -> i64 {
 #[derive(Default)]
 struct Round {
     acknowledged: Vec<GenericEventReceipt>,
-    /// The append in flight when the daemon died, if any.
-    cut_off: Option<String>,
+    /// The append that failed and ended the round.
+    cut_off: Option<CutOff>,
+}
+
+/// The failed append that ended a round, and when it failed.
+struct CutOff {
+    key: String,
+    error: AppendEventError,
+    /// Whether the kill had been issued when the failure was seen.
+    after_kill: bool,
 }
 
 /// Append keys `round-<n>-<i>` one after another until an append fails.
-async fn append_until_failure(client: Client, round_number: u64, round: Arc<Mutex<Round>>) {
+async fn append_until_failure(
+    client: Client,
+    round_number: u64,
+    round: Arc<Mutex<Round>>,
+    kill_issued: Arc<AtomicBool>,
+) {
     for index in 0.. {
         let key = format!("round-{round_number}-{index}");
         match client.append_generic_event(&event(&key), &opts()).await {
@@ -168,11 +204,41 @@ async fn append_until_failure(client: Client, round_number: u64, round: Arc<Mute
                 assert_eq!(receipt.key, key);
                 round.lock().unwrap().acknowledged.push(receipt);
             }
-            Err(_) => {
-                round.lock().unwrap().cut_off = Some(key);
+            Err(error) => {
+                // Read the flag first: still clear means the kill had not
+                // been issued when this append failed.
+                let after_kill = kill_issued.load(Ordering::SeqCst);
+                round.lock().unwrap().cut_off = Some(CutOff {
+                    key,
+                    error,
+                    after_kill,
+                });
                 return;
             }
         }
+    }
+}
+
+/// The append that ended a round must have been cut off by the kill: it
+/// failed after the kill was issued, with no reply (`Unavailable`) or no
+/// terminal reply (`Indeterminate`). Returns the key to settle and whether
+/// the request was sent.
+fn check_cut_off(cut_off: CutOff) -> (String, bool) {
+    let CutOff {
+        key,
+        error,
+        after_kill,
+    } = cut_off;
+    assert!(
+        after_kill,
+        "the append of {key} failed before the daemon was killed: {error:?}"
+    );
+    match error {
+        AppendEventError::Unavailable { .. } => (key, false),
+        AppendEventError::Indeterminate { .. } => (key, true),
+        other => panic!(
+            "the append of {key} failed with {other:?}, not the dropped connection of a killed daemon"
+        ),
     }
 }
 
@@ -234,6 +300,7 @@ async fn crash_loop() {
     let client = client(home.path());
     let mut receipts = BTreeMap::new();
     let mut cut_off: Option<String> = None;
+    let (mut unavailable, mut indeterminate) = (0u64, 0u64);
 
     for round_number in 0..iterations {
         let daemon = Daemon::start(&bin, home.path());
@@ -246,13 +313,15 @@ async fn crash_loop() {
         }
 
         let round = Arc::new(Mutex::new(Round::default()));
+        let kill_issued = Arc::new(AtomicBool::new(false));
         let appender = tokio::spawn(append_until_failure(
             client.clone(),
             round_number,
             round.clone(),
+            kill_issued.clone(),
         ));
         tokio::time::sleep(Duration::from_millis(rng.between(5, 250))).await;
-        daemon.kill();
+        daemon.kill(&kill_issued);
         tokio::time::timeout(Duration::from_secs(30), appender)
             .await
             .expect("the appender did not notice the daemon died")
@@ -262,7 +331,18 @@ async fn crash_loop() {
         for receipt in round.acknowledged.drain(..) {
             receipts.insert(receipt.key.clone(), receipt);
         }
-        cut_off = round.cut_off.take();
+        let (key, sent) = check_cut_off(
+            round
+                .cut_off
+                .take()
+                .expect("the appender stopped without a failed append"),
+        );
+        if sent {
+            indeterminate += 1;
+        } else {
+            unavailable += 1;
+        }
+        cut_off = Some(key);
     }
 
     let _daemon = Daemon::start(&bin, home.path());
@@ -278,8 +358,10 @@ async fn crash_loop() {
         "every row must belong to a settled append, and every settled append to a row"
     );
     eprintln!(
-        "crash_loop: {} kills, {} receipts intact",
+        "crash_loop: {} kills ({} cut off in flight, {} unsent), {} receipts intact",
         iterations,
+        indeterminate,
+        unavailable,
         receipts.len()
     );
 }
