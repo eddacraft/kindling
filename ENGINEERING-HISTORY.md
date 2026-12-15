@@ -43,6 +43,14 @@ at each release; older distribution approaches may now be superseded.
   against a local fixture index (no network), and `release_scripts` stubs
   `node` to prove the check runs first and stops both modes on failure. The
   lockfile moves `pin-project-lite` to 0.2.19.
+- **A push no longer cancels a dispatched failpoints release check (#548).**
+  The `failpoints` workflow's concurrency group was `failpoints-${{ github.ref }}`
+  with `cancel-in-progress: true` for every trigger, so a qualifying push to
+  `main` cancelled a `workflow_dispatch` run on `main` (the KINTEG-015e release
+  check) for an older commit. A dispatched run now gets its own group,
+  `failpoints-dispatch-<run_id>`, with `cancel-in-progress` off; push and
+  `pull_request` runs keep the per-ref group and still cancel the run they
+  supersede.
 
 ## [0.5.0] - 2026-12-12
 
