@@ -195,7 +195,9 @@ fn hook_subcommand_wrong_typed_field_still_captures() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("[kindling] UserPromptSubmit warning:") && stderr.contains("tool_error"),
+        stderr.contains(
+            "[kindling] UserPromptSubmit warning: ignored field(s) that could not be read: tool_error\n"
+        ),
         "expected a warning naming the ignored field, got {stderr:?}"
     );
     assert!(
@@ -240,8 +242,10 @@ fn hook_subcommand_wrong_typed_field_still_captures() {
 
 /// #511: a tool that never reads its result is still captured when that
 /// result is valid JSON nested past serde_json's recursion limit, with the
-/// tool name after the result as well as before it. A Bash result that deep
-/// costs only the result: the command is captured and stderr names the field.
+/// tool name after the result as well as before it. A Bash result that
+/// cannot be decoded (too deep, an out-of-range number, a lone surrogate)
+/// costs only the result: the command is captured and stderr names the field
+/// as unreadable, without calling it wrong-typed (#597).
 #[test]
 fn hook_subcommand_undecodable_tool_response_still_captures() {
     let daemon = Daemon::start();
@@ -262,17 +266,37 @@ fn hook_subcommand_undecodable_tool_response_still_captures() {
         );
     }
 
-    let bash = format!(
-        r#"{{"session_id":"{SESSION}","cwd":"{REPO_ROOT}","tool_response":{deep},"tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#
-    );
-    let out = daemon.run_umbrella(kindling_bin(), &["hook", "post-tool-use"], &bash);
-    assert!(out.status.success(), "hook should exit 0");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("[kindling] PostToolUse warning:") && stderr.contains("tool_response"),
-        "expected a warning naming the ignored result, got {stderr:?}"
-    );
-    assert!(!stderr.contains("error:"), "no error expected: {stderr:?}");
+    let bash_results = [
+        ("nesting 200 deep", "ls", deep.clone()),
+        ("out-of-range number", "pwd", r#"{"n":1e999}"#.to_string()),
+        (
+            "lone surrogate",
+            "date",
+            r#"{"content":"\ud800"}"#.to_string(),
+        ),
+    ];
+    for (case, command, result) in &bash_results {
+        let bash = format!(
+            r#"{{"session_id":"{SESSION}","cwd":"{REPO_ROOT}","tool_response":{result},"tool_name":"Bash","tool_input":{{"command":"{command}"}}}}"#
+        );
+        let out = daemon.run_umbrella(kindling_bin(), &["hook", "post-tool-use"], &bash);
+        assert!(out.status.success(), "{case}: hook should exit 0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "[kindling] PostToolUse warning: ignored field(s) that could not be read: tool_response\n"
+            ),
+            "{case}: expected a warning naming the unreadable result, got {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("unexpected type"),
+            "{case}: an undecodable result is not a wrong-typed field: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("error:"),
+            "{case}: no error expected: {stderr:?}"
+        );
+    }
 
     let mut contents: Vec<String> = daemon
         .open_store()
@@ -285,7 +309,9 @@ fn hook_subcommand_undecodable_tool_response_still_captures() {
     assert_eq!(
         contents,
         [
+            "Tool: Bash\n\n$ date",
             "Tool: Bash\n\n$ ls",
+            "Tool: Bash\n\n$ pwd",
             "Tool: Read\n\nFile: /repo/a.rs",
             "Tool: Read\n\nFile: /repo/b.rs",
         ]
