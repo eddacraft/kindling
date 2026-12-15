@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - 'crates/kindling-store/**'
+      - 'crates/kindling-provider/**'
       - 'crates/kindling-service/**'
       - 'crates/kindling-server/**'
       - 'crates/kindling-types/**'
@@ -28,6 +29,7 @@ on:
     branches: [main]
     paths:
       - 'crates/kindling-store/**'
+      - 'crates/kindling-provider/**'
       - 'crates/kindling-service/**'
       - 'crates/kindling-server/**'
       - 'crates/kindling-types/**'

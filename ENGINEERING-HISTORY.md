@@ -53,6 +53,16 @@ at each release; older distribution approaches may now be superseded.
   `failpoints-dispatch-<run_id>`, with `cancel-in-progress` off; push and
   `pull_request` runs keep the per-ref group and still cancel the run they
   supersede.
+- **A provider-only change runs the failpoints workflow (#552).** The
+  `failpoints` suite (`cargo test -p kindling-store -p kindling-server
+  --features test-failpoints`) compiles `kindling-service`, which depends on
+  `kindling-provider`, but the workflow's `push` and `pull_request` `paths`
+  filters listed store, service, server and types without provider, so a change
+  only under `crates/kindling-provider/` skipped the crash suite. Both filters
+  now include `crates/kindling-provider/**`. `cargo tree -p kindling-store -p
+  kindling-server --features test-failpoints -e normal,build,dev` (also for the
+  Windows target) lists exactly those five workspace crates, so the filters
+  now match the suite's dependency graph.
 
 ## [0.5.0] - 2026-12-12
 
