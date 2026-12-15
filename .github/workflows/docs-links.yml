@@ -1,0 +1,35 @@
+name: Markdown links
+
+# Offline check of relative links and anchors in tracked Markdown files
+# (scripts/check-md-links.py, stdlib Python, no third-party action). Vendored
+# upstream docs and the APS templates are excluded by the script itself.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.md'
+      - 'scripts/check-md-links.py'
+      - 'scripts/test_check_md_links.py'
+      - '.github/workflows/docs-links.yml'
+  push:
+    branches: [main]
+    paths:
+      - '**/*.md'
+      - 'scripts/check-md-links.py'
+      - 'scripts/test_check_md_links.py'
+      - '.github/workflows/docs-links.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the Markdown link checker
+        run: python3 -m unittest discover -s scripts -p 'test_check_md_links.py' -v
+      - name: Check relative links and anchors
+        run: python3 scripts/check-md-links.py
