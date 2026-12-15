@@ -426,6 +426,79 @@ fn generic_event_usage_triggers_track_live_bytes_and_tombstones() {
     assert_eq!(usage(conn), (0, 1));
 }
 
+/// Deleting a live row (non-NULL payload) must give back its payload bytes as
+/// well as its count; the tombstone delete above only exercises the count.
+///
+/// The delete trigger is defined twice: in the fresh schema (`schema.sql`) and
+/// in migration 007 (`MIGRATION_007_GENERIC_EVENTS` in `db.rs`), which is what
+/// a database upgraded from revision 6 runs. Check both copies.
+#[test]
+fn generic_event_usage_delete_trigger_frees_live_payload_bytes() {
+    // Fresh schema.
+    let store = SqliteKindlingStore::open_in_memory().unwrap();
+    assert_live_deletes_free_usage(store.connection(), "fresh schema");
+
+    // Revision 6 upgraded by migration 007.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v6.db");
+    create_legacy_db(&path, 6, 6);
+    let migrated = open_database(&path, &StoreOptions { readonly: false }).unwrap();
+    assert!(has_migration(&migrated, 7), "migration 007 must have run");
+    assert_live_deletes_free_usage(&migrated, "migrated from revision 6");
+}
+
+/// Insert two live rows (5 and 3 bytes) and a tombstone into an empty
+/// `generic_events`, then delete each live row and assert the exact usage.
+fn assert_live_deletes_free_usage(conn: &Connection, db: &str) {
+    let usage = |c: &Connection| -> (i64, i64) {
+        c.query_row(
+            "SELECT payload_bytes, event_count FROM generic_event_usage WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let rows = |c: &Connection| -> i64 {
+        c.query_row("SELECT COUNT(*) FROM generic_events", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    assert_eq!(rows(conn), 0, "{db}: starts empty");
+    assert_eq!(usage(conn), (0, 0), "{db}: starts with no usage");
+
+    conn.execute_batch(
+        "INSERT INTO generic_events (event_id, envelope_version, schema_name, event_key, schema_version, project_id, digest, payload, committed_at, detector_version)
+         VALUES ('e1', 1, 'example.audit', 'k1', 1, '0123456789ab', 'sha256:00', X'0102030405', 1000, 1);
+         INSERT INTO generic_events (event_id, envelope_version, schema_name, event_key, schema_version, project_id, digest, payload, committed_at, detector_version)
+         VALUES ('e2', 1, 'example.audit', 'k2', 1, '0123456789ab', 'sha256:00', X'AABBCC', 1001, 1);
+         INSERT INTO generic_events (event_id, envelope_version, schema_name, event_key, schema_version, project_id, digest, payload, committed_at, redacted_at, detector_version)
+         VALUES ('e3', 1, 'example.audit', 'k3', 1, '0123456789ab', 'sha256:00', NULL, 1002, 2000, 1);",
+    )
+    .unwrap();
+    assert_eq!(rows(conn), 3, "{db}: three rows inserted");
+    assert_eq!(
+        usage(conn),
+        (8, 3),
+        "{db}: 5 + 3 live bytes across three rows"
+    );
+
+    // Delete the 5-byte live row: exactly its bytes and one count are freed.
+    let deleted = conn
+        .execute("DELETE FROM generic_events WHERE event_id = 'e1'", [])
+        .unwrap();
+    assert_eq!(deleted, 1, "{db}: e1 deleted");
+    assert_eq!(rows(conn), 2, "{db}: two rows left");
+    assert_eq!(usage(conn), (3, 2), "{db}: deleting e1 frees its 5 bytes");
+
+    // Delete the last live row: no live bytes remain, the tombstone still counts.
+    let deleted = conn
+        .execute("DELETE FROM generic_events WHERE event_id = 'e2'", [])
+        .unwrap();
+    assert_eq!(deleted, 1, "{db}: e2 deleted");
+    assert_eq!(rows(conn), 1, "{db}: only the tombstone left");
+    assert_eq!(usage(conn), (0, 1), "{db}: deleting e2 frees its 3 bytes");
+}
+
 #[test]
 fn frozen_041_gate_opens_revision_7_db_and_mutates_observations() {
     // Fresh revision-7 DB created by 0.5.
