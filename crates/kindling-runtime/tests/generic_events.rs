@@ -1,12 +1,13 @@
 //! Keyed generic events through `Runtime` (KINTEG-015d): the feature check,
 //! settings reporting, project id, limits pre-validation, the no-spool rule
-//! and the bounded shutdown.
+//! across every append failure class, and the bounded shutdown.
 //!
 //! Every real daemon here advertises `generic-event@1`, as a release daemon
 //! does. A daemon that does not (0.4.x) is played by [`FakeDaemon`].
 
 #![cfg(all(unix, feature = "embedded-daemon"))]
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -15,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kindling_runtime::{
-    AppendEventError, ForgetEventError, GenericEvent, GenericEventForget, GenericEventLookup,
-    GenericEventOptions, GenericEventSettings, GenericEventSupport, LookupEventError, RejectReason,
-    Runtime, RuntimeConfig, RuntimeError, ScopeIds, SpawnStrategy,
+    AppendEventError, CommitFailure, ConflictKind, ForgetEventError, GenericEvent,
+    GenericEventForget, GenericEventLookup, GenericEventOptions, GenericEventSettings,
+    GenericEventSupport, LookupEventError, RejectReason, Runtime, RuntimeConfig, RuntimeError,
+    ScopeIds, SpawnStrategy,
 };
 use kindling_server::{serve, ServerConfig};
 use serde_json::json;
@@ -95,7 +97,8 @@ fn supported(support: GenericEventSupport) -> (kindling_runtime::GenericEventLim
 
 // ---------------------------------------------------------------------------
 // A daemon that answers health but has no generic-event routes (0.4.x), or
-// advertises chosen limits. It counts every request to a generic-event route.
+// advertises chosen limits. It counts every request to a generic-event route,
+// and answers each with the next scripted reply, or 404 once none is left.
 // Like a real daemon, one that starts with the feature names its instance on
 // every response (KINTEG-016); a 0.4.x daemon names none.
 
@@ -103,6 +106,7 @@ struct FakeDaemon {
     socket: PathBuf,
     home: PathBuf,
     health: Arc<Mutex<String>>,
+    generic_replies: Arc<Mutex<VecDeque<(u16, String)>>>,
     generic_requests: Arc<AtomicUsize>,
     health_requests: Arc<AtomicUsize>,
 }
@@ -139,25 +143,28 @@ impl FakeDaemon {
         let generic_requests = Arc::new(AtomicUsize::new(0));
         let health_requests = Arc::new(AtomicUsize::new(0));
         let health = Arc::new(Mutex::new(fake_health(home, &features)));
+        let generic_replies = Arc::new(Mutex::new(VecDeque::new()));
         let instance: Option<&'static str> = features
             .as_array()
             .is_some_and(|f| !f.is_empty())
             .then_some("fake-daemon");
-        let (shared, generic, healths) = (
+        let (shared, replies, generic, healths) = (
             Arc::clone(&health),
+            Arc::clone(&generic_replies),
             Arc::clone(&generic_requests),
             Arc::clone(&health_requests),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let (shared, generic, healths) = (
+                let (shared, replies, generic, healths) = (
                     Arc::clone(&shared),
+                    Arc::clone(&replies),
                     Arc::clone(&generic),
                     Arc::clone(&healths),
                 );
                 std::thread::spawn(move || {
-                    serve_fake(stream, instance, &shared, &generic, &healths)
+                    serve_fake(stream, instance, &shared, &replies, &generic, &healths)
                 });
             }
         });
@@ -165,6 +172,7 @@ impl FakeDaemon {
             socket,
             home: home.to_path_buf(),
             health,
+            generic_replies,
             generic_requests,
             health_requests,
         }
@@ -173,6 +181,16 @@ impl FakeDaemon {
     /// Advertise different features from now on, as a replacement daemon would.
     fn advertise(&self, features: serde_json::Value) {
         *self.health.lock().unwrap() = fake_health(&self.home, &features);
+    }
+
+    /// Answer the next generic-event requests with these statuses and JSON
+    /// bodies, in order.
+    fn script(&self, replies: &[(u16, serde_json::Value)]) {
+        self.generic_replies.lock().unwrap().extend(
+            replies
+                .iter()
+                .map(|(status, body)| (*status, body.to_string())),
+        );
     }
 
     fn generic_requests(&self) -> usize {
@@ -194,6 +212,7 @@ fn serve_fake(
     stream: UnixStream,
     instance: Option<&str>,
     health: &Mutex<String>,
+    generic_replies: &Mutex<VecDeque<(u16, String)>>,
     generic_requests: &AtomicUsize,
     health_requests: &AtomicUsize,
 ) {
@@ -235,10 +254,21 @@ fn serve_fake(
                 health.len()
             )
         } else {
-            if path.starts_with("/v1/generic-events") {
+            let scripted = if path.starts_with("/v1/generic-events") {
                 generic_requests.fetch_add(1, Ordering::SeqCst);
+                generic_replies.lock().unwrap().pop_front()
+            } else {
+                None
+            };
+            match scripted {
+                Some((status, body)) => format!(
+                    "HTTP/1.1 {status} Scripted\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{instance}\r\n{body}",
+                    body.len()
+                ),
+                None => {
+                    format!("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n{instance}\r\n")
+                }
             }
-            format!("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n{instance}\r\n")
         };
         if writer.write_all(response.as_bytes()).is_err() {
             return;
@@ -531,6 +561,302 @@ async fn a_failed_runtime_write_never_reaches_the_spool() {
         "{result:?}"
     );
     assert!(!spool.exists(), "keyed writes never spool");
+    runtime.shutdown().await.unwrap();
+}
+
+// Every failure class leaves the spool alone (#562). A keyed write is never
+// spooled: the caller gets the typed error and decides whether to retry with
+// the same key. Each test watches the runtime's own spool path.
+
+/// Assert that the runtime's spool is as it was: still absent when `before`
+/// is `None`, else byte for byte `before`.
+fn assert_spool_unchanged(spool: &Path, before: Option<&[u8]>, what: &str) {
+    match before {
+        None => assert!(
+            !spool.exists(),
+            "{what}: a keyed write reached the spool at {}",
+            spool.display()
+        ),
+        Some(before) => assert_eq!(
+            std::fs::read(spool).unwrap(),
+            before,
+            "{what}: a keyed write reached the spool"
+        ),
+    }
+}
+
+/// Stop a daemon from [`start_daemon`] and wait for its socket to go.
+#[cfg(feature = "spool")]
+async fn stop_daemon(
+    handle: tokio::task::JoinHandle<Result<(), kindling_server::ServerError>>,
+    socket: &Path,
+) {
+    handle.abort();
+    let _ = handle.await;
+    let _ = std::fs::remove_file(socket);
+    for _ in 0..400 {
+        if !socket.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("daemon socket never disappeared: {}", socket.display());
+}
+
+#[tokio::test]
+async fn a_low_disk_refusal_never_reaches_the_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    cfg.generic_events = settings(None, Some(u64::MAX));
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+
+    let result = runtime
+        .append_generic_event(&event("k1", b"{}"), &opts())
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(AppendEventError::LowDisk {
+                floor_bytes: u64::MAX,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_spool_unchanged(&spool, None, "low disk");
+    runtime.shutdown().await.unwrap();
+}
+
+/// Availability: the daemon is gone. The spool still takes ordinary
+/// observations during the outage, but not the keyed write.
+#[cfg(feature = "spool")]
+#[tokio::test]
+async fn an_unreachable_daemon_never_takes_a_keyed_write_into_the_spool() {
+    use kindling_runtime::{AppendOutcome, ObservationInput, ObservationKind};
+
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("kindling.sock");
+    let daemon = start_daemon(home.path()).await;
+    let cfg = config(home.path(), PROJECT, SpawnStrategy::AttachOnly);
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+    // Reach the daemon once, so the outage is met by the append itself.
+    runtime
+        .append_generic_event(&event("k1", b"{}"), &opts())
+        .await
+        .unwrap();
+    stop_daemon(daemon, &socket).await;
+
+    let outcome = runtime
+        .spooled_client()
+        .append_observation(
+            ObservationInput {
+                id: None,
+                kind: ObservationKind::Message,
+                content: "ordinary observation spooled during the outage".into(),
+                provenance: None,
+                ts: None,
+                scope_ids: ScopeIds::default(),
+                redacted: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, AppendOutcome::Spooled), "{outcome:?}");
+    let before = std::fs::read(&spool).unwrap();
+
+    let result = runtime
+        .append_generic_event(&event("k2", b"{}"), &opts())
+        .await;
+    assert!(
+        matches!(result, Err(AppendEventError::Unavailable { .. })),
+        "{result:?}"
+    );
+    assert_spool_unchanged(&spool, Some(&before), "daemon unavailable");
+    assert_eq!(
+        runtime.spooled_client().pending_count().unwrap(),
+        1,
+        "only the ordinary observation is pending"
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+/// Commit: the store is locked, so the daemon confirms the write did not
+/// commit.
+#[tokio::test]
+async fn a_busy_store_commit_failure_never_reaches_the_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+    // Create the project database, then hold its write lock from outside.
+    runtime
+        .append_generic_event(&event("k1", b"{}"), &opts())
+        .await
+        .unwrap();
+    let external =
+        kindling_store::SqliteKindlingStore::open(&db_path(home.path(), PROJECT)).unwrap();
+    external
+        .connection()
+        .execute_batch("BEGIN IMMEDIATE")
+        .unwrap();
+
+    let result = runtime
+        .append_generic_event(&event("k2", b"{}"), &opts())
+        .await;
+    external.connection().execute_batch("ROLLBACK").unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(AppendEventError::FailedCommit {
+                kind: CommitFailure::Busy,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_spool_unchanged(&spool, None, "store busy");
+    assert_eq!(
+        runtime
+            .lookup_generic_event("example.audit", "k2", &opts())
+            .await
+            .unwrap(),
+        GenericEventLookup::NotFound
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+/// Commit: a storage failure the daemon confirms, and a write whose commit
+/// neither the first answer nor the one re-send could confirm.
+#[tokio::test]
+async fn failed_and_indeterminate_commits_never_reach_the_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::start(home.path(), generic_feature(64));
+    let cfg = config(home.path(), PROJECT, SpawnStrategy::AttachOnly);
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+    fake.script(&[
+        (500, json!({"code": "commit_failed"})),
+        (500, json!({"code": "commit_indeterminate"})),
+        (500, json!({"code": "commit_indeterminate"})),
+    ]);
+
+    let failed = runtime
+        .append_generic_event(&event("k1", b"{}"), &opts())
+        .await;
+    assert!(
+        matches!(
+            failed,
+            Err(AppendEventError::FailedCommit {
+                kind: CommitFailure::Storage,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+    assert_spool_unchanged(&spool, None, "commit failed");
+
+    let indeterminate = runtime
+        .append_generic_event(&event("k1", b"{}"), &opts())
+        .await;
+    assert!(
+        matches!(indeterminate, Err(AppendEventError::Indeterminate { .. })),
+        "{indeterminate:?}"
+    );
+    assert_spool_unchanged(&spool, None, "commit indeterminate");
+    assert_eq!(
+        fake.generic_requests(),
+        3,
+        "both writes were sent, the ambiguous one twice"
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+/// Conflict: the key holds a different event, then a redacted one.
+#[tokio::test]
+async fn a_conflicting_runtime_write_never_reaches_the_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+    let receipt = runtime
+        .append_generic_event(&event("k1", b"{\"a\":1}"), &opts())
+        .await
+        .unwrap();
+
+    let mismatch = runtime
+        .append_generic_event(&event("k1", b"{\"a\":2}"), &opts())
+        .await;
+    assert!(
+        matches!(
+            &mismatch,
+            Err(AppendEventError::Conflict(ConflictKind::Mismatch { existing }))
+                if *existing == receipt
+        ),
+        "{mismatch:?}"
+    );
+    assert_spool_unchanged(&spool, None, "key mismatch");
+
+    runtime
+        .forget_generic_event("example.audit", "k1", &opts())
+        .await
+        .unwrap();
+    let redacted = runtime
+        .append_generic_event(&event("k1", b"{\"a\":1}"), &opts())
+        .await;
+    assert!(
+        matches!(
+            &redacted,
+            Err(AppendEventError::Conflict(ConflictKind::Redacted { existing, .. }))
+                if *existing == receipt
+        ),
+        "{redacted:?}"
+    );
+    assert_spool_unchanged(&spool, None, "key redacted");
+    runtime.shutdown().await.unwrap();
+}
+
+/// Rejection: refused by the runtime before sending, and by the daemon's
+/// secret detector after.
+#[tokio::test]
+async fn a_rejected_runtime_write_never_reaches_the_spool() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = config(home.path(), PROJECT, SpawnStrategy::Embedded);
+    let spool = cfg.effective_spool_path();
+    let runtime = Runtime::start(cfg).await.unwrap();
+    let (limits, _) = supported(runtime.generic_event_support().await.unwrap());
+
+    let oversized = vec![b'x'; limits.max_payload_bytes as usize + 1];
+    let too_large = runtime
+        .append_generic_event(&event("k1", &oversized), &opts())
+        .await;
+    assert!(
+        matches!(
+            too_large,
+            Err(AppendEventError::RejectedPayload(
+                RejectReason::TooLarge { .. }
+            ))
+        ),
+        "{too_large:?}"
+    );
+    assert_spool_unchanged(&spool, None, "payload too large");
+
+    let secret = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    let detected = runtime
+        .append_generic_event(&event("k1", secret.as_bytes()), &opts())
+        .await;
+    assert!(
+        matches!(
+            &detected,
+            Err(AppendEventError::RejectedPayload(RejectReason::SecretDetected { field, .. }))
+                if field == "payload"
+        ),
+        "{detected:?}"
+    );
+    assert_spool_unchanged(&spool, None, "secret detected");
     runtime.shutdown().await.unwrap();
 }
 
