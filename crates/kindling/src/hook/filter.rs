@@ -810,97 +810,127 @@ mod tests {
         assert_eq!(masked, "Authorization: [REDACTED]");
     }
 
+    /// `env` command lines and the executable each must record (#541).
+    const ENV_WRAPPER_CASES: &[(&str, Option<&str>)] = &[
+        // Existing behaviour that must hold.
+        ("ls -la", Some("ls")),
+        ("env", Some("env")),
+        ("env | grep PATH", Some("env")),
+        ("env ls", Some("ls")),
+        ("env FOO=1 ls", Some("ls")),
+        ("env -i ls", Some("ls")),
+        ("env -i FOO=1 ls", Some("ls")),
+        ("env - ls", Some("ls")),
+        ("env -0 -v ls", Some("ls")),
+        ("env --ignore-environment ls", Some("ls")),
+        ("env FOO=1", None),
+        ("env -i", None),
+        // GNU and BSD short options with a separate operand.
+        ("env -u FOO ls", Some("ls")),
+        ("env -C /tmp ls", Some("ls")),
+        ("env -P /usr/bin ls", Some("ls")),
+        ("env -u FOO -u BAR FOO2=1 ls -l", Some("ls")),
+        ("env -i -C /tmp FOO=1 make test", Some("make")),
+        // Attached short operands and clustered flags.
+        ("env -uFOO ls", Some("ls")),
+        ("env -C/tmp ls", Some("ls")),
+        ("env -iu FOO ls", Some("ls")),
+        ("env -iuFOO ls", Some("ls")),
+        ("env -0iv ls", Some("ls")),
+        // GNU long options, with `=` or a separate word.
+        ("env --unset=FOO ls", Some("ls")),
+        ("env --unset FOO ls", Some("ls")),
+        ("env --chdir=/tmp ls", Some("ls")),
+        ("env --chdir /tmp ls", Some("ls")),
+        ("env --null --debug ls", Some("ls")),
+        ("env --default-signal ls", Some("ls")),
+        ("env --default-signal=PIPE ls", Some("ls")),
+        ("env --ignore-signal=INT ls", Some("ls")),
+        ("env --block-signal ls", Some("ls")),
+        ("env --list-signal-handling ls", Some("ls")),
+        // GNU -a/--argv0 renames argv[0]; the executable is still COMMAND.
+        ("env -a name ls", Some("ls")),
+        ("env --argv0=name ls", Some("ls")),
+        ("env --argv0 name ls", Some("ls")),
+        // `--` ends option parsing; assignments may still follow.
+        ("env -- ls", Some("ls")),
+        ("env -u FOO -- ls", Some("ls")),
+        ("env -i -- FOO=1 ls", Some("ls")),
+        // Nested wrappers.
+        ("env -u FOO env -C /tmp ls", Some("ls")),
+        // A later command after a separator is still reached.
+        ("env -u FOO ls && cargo build", Some("ls")),
+        // -S / --split-string hides the command inside a string: decline.
+        ("env -S 'ls -l'", None),
+        ("env -S\"ls -l\"", None),
+        ("env -iS 'ls -l'", None),
+        ("env --split-string='ls -l'", None),
+        ("env --split-string 'ls -l'", None),
+        // Missing or malformed operands: env runs nothing, so decline.
+        ("env -u", None),
+        ("env -C", None),
+        ("env --unset", None),
+        ("env -u ; ls", None),
+        ("env -u && ls", None),
+        // env with arguments but no command: decline, don't record the
+        // command after the operator.
+        ("env -u FOO | grep PATH", None),
+        ("env -C /tmp && make", None),
+        ("env -i | grep PATH", None),
+        ("env FOO=1 ; ls", None),
+        // Unknown or ambiguous options: decline rather than guess.
+        ("env -x FOO ls", None),
+        ("env --unknown FOO ls", None),
+        ("env --uns FOO ls", None),
+        ("env -L user ls", None),
+        // Option parsing stops at the first assignment or a lone `-`, so
+        // a later dash word would be run as the command: decline.
+        ("env FOO=1 -u BAR ls", None),
+        ("env - -u BAR ls", None),
+        ("env -- -u BAR ls", None),
+        ("env --help", None),
+        ("env --version", None),
+    ];
+
     /// `env` options that take an operand must consume it, so the operand is
     /// never recorded as the executable (#541). Anything the parser cannot
     /// place with certainty declines (`None`) rather than guessing.
     #[test]
     fn env_wrapper_skips_option_operands_or_declines() {
-        let cases: &[(&str, Option<&str>)] = &[
-            // Existing behaviour that must hold.
-            ("ls -la", Some("ls")),
-            ("env", Some("env")),
-            ("env | grep PATH", Some("env")),
-            ("env ls", Some("ls")),
-            ("env FOO=1 ls", Some("ls")),
-            ("env -i ls", Some("ls")),
-            ("env -i FOO=1 ls", Some("ls")),
-            ("env - ls", Some("ls")),
-            ("env -0 -v ls", Some("ls")),
-            ("env --ignore-environment ls", Some("ls")),
-            ("env FOO=1", None),
-            ("env -i", None),
-            // GNU and BSD short options with a separate operand.
-            ("env -u FOO ls", Some("ls")),
-            ("env -C /tmp ls", Some("ls")),
-            ("env -P /usr/bin ls", Some("ls")),
-            ("env -u FOO -u BAR FOO2=1 ls -l", Some("ls")),
-            ("env -i -C /tmp FOO=1 make test", Some("make")),
-            // Attached short operands and clustered flags.
-            ("env -uFOO ls", Some("ls")),
-            ("env -C/tmp ls", Some("ls")),
-            ("env -iu FOO ls", Some("ls")),
-            ("env -iuFOO ls", Some("ls")),
-            ("env -0iv ls", Some("ls")),
-            // GNU long options, with `=` or a separate word.
-            ("env --unset=FOO ls", Some("ls")),
-            ("env --unset FOO ls", Some("ls")),
-            ("env --chdir=/tmp ls", Some("ls")),
-            ("env --chdir /tmp ls", Some("ls")),
-            ("env --null --debug ls", Some("ls")),
-            ("env --default-signal ls", Some("ls")),
-            ("env --default-signal=PIPE ls", Some("ls")),
-            ("env --ignore-signal=INT ls", Some("ls")),
-            ("env --block-signal ls", Some("ls")),
-            ("env --list-signal-handling ls", Some("ls")),
-            // GNU -a/--argv0 renames argv[0]; the executable is still COMMAND.
-            ("env -a name ls", Some("ls")),
-            ("env --argv0=name ls", Some("ls")),
-            ("env --argv0 name ls", Some("ls")),
-            // `--` ends option parsing; assignments may still follow.
-            ("env -- ls", Some("ls")),
-            ("env -u FOO -- ls", Some("ls")),
-            ("env -i -- FOO=1 ls", Some("ls")),
-            // Nested wrappers.
-            ("env -u FOO env -C /tmp ls", Some("ls")),
-            // A later command after a separator is still reached.
-            ("env -u FOO ls && cargo build", Some("ls")),
-            // -S / --split-string hides the command inside a string: decline.
-            ("env -S 'ls -l'", None),
-            ("env -S\"ls -l\"", None),
-            ("env -iS 'ls -l'", None),
-            ("env --split-string='ls -l'", None),
-            ("env --split-string 'ls -l'", None),
-            // Missing or malformed operands: env runs nothing, so decline.
-            ("env -u", None),
-            ("env -C", None),
-            ("env --unset", None),
-            ("env -u ; ls", None),
-            ("env -u && ls", None),
-            // env with arguments but no command: decline, don't record the
-            // command after the operator.
-            ("env -u FOO | grep PATH", None),
-            ("env -C /tmp && make", None),
-            ("env -i | grep PATH", None),
-            ("env FOO=1 ; ls", None),
-            // Unknown or ambiguous options: decline rather than guess.
-            ("env -x FOO ls", None),
-            ("env --unknown FOO ls", None),
-            ("env --uns FOO ls", None),
-            ("env -L user ls", None),
-            // Option parsing stops at the first assignment or a lone `-`, so
-            // a later dash word would be run as the command: decline.
-            ("env FOO=1 -u BAR ls", None),
-            ("env - -u BAR ls", None),
-            ("env -- -u BAR ls", None),
-            ("env --help", None),
-            ("env --version", None),
-        ];
-        for (command, expected) in cases {
+        for (command, expected) in ENV_WRAPPER_CASES {
             assert_eq!(
                 extract_command_name(Some(command)).as_deref(),
                 *expected,
                 "command: {command}"
             );
+        }
+    }
+
+    /// kindling-service keeps its own copy of this extractor for clients that
+    /// send it a full command line in `provenance.command`. Run the #541 table
+    /// through the service's public sanitizer and require the same result as
+    /// the hook, so the two copies cannot drift apart again (#653).
+    #[test]
+    fn service_extractor_agrees_with_hook() {
+        for (command, expected) in ENV_WRAPPER_CASES {
+            let mut observation: kindling_types::Observation = serde_json::from_value(json!({
+                "id": "obs-653",
+                "kind": "command",
+                "content": "",
+                "provenance": { "command": command },
+                "ts": 0,
+                "scopeIds": {},
+                "redacted": false,
+            }))
+            .unwrap();
+            kindling_service::filter::sanitize_observation_with_evidence(&mut observation);
+            let service = observation
+                .provenance
+                .get("command")
+                .and_then(|v| v.as_str());
+            let hook = extract_command_name(Some(command));
+            assert_eq!(service, hook.as_deref(), "command: {command}");
+            assert_eq!(service, *expected, "command: {command}");
         }
     }
 }
