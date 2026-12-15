@@ -590,6 +590,65 @@ async fn forget_without_a_connection_is_unavailable() {
     ));
 }
 
+/// A project root that can never name a project directory (empty, or with a
+/// NUL) fails locally, before any connect or spawn, and is never retried. It
+/// is reported as the daemon's own `missing_project` answer would be, not as
+/// an outage (#538).
+#[tokio::test]
+async fn invalid_project_root_is_a_local_validation_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    // A live listener: a request that reached the transport would connect.
+    let listener = TestListener::bind(dir.path()).await;
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let opts = GenericEventOptions::default();
+    for bad in ["", "/tmp/kindling-client-test/project\0with-nul"] {
+        let mut config = client(dir.path()).config().clone();
+        config.project_root = bad.into();
+        let counter = Arc::clone(&spawns);
+        config.spawn = Spawner::custom(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("must not spawn"))
+        });
+        let client = Client::with_config(config);
+
+        match client.append_generic_event(&event(), &opts).await {
+            Err(AppendEventError::RejectedPayload(RejectReason::InvalidEnvelope {
+                field,
+                message,
+            })) => {
+                assert_eq!(field, "project", "append for {bad:?}");
+                assert!(message.contains("x-kindling-project"), "{message:?}");
+            }
+            other => panic!("append for {bad:?}: expected a local rejection, got {other:?}"),
+        }
+        match client
+            .lookup_generic_event("example.audit", "run/entry", &opts)
+            .await
+        {
+            Err(LookupEventError::InvalidRequest { code, message }) => {
+                assert_eq!(code, "missing_project", "lookup for {bad:?}");
+                assert!(message.contains("x-kindling-project"), "{message:?}");
+            }
+            other => panic!("lookup for {bad:?}: expected InvalidRequest, got {other:?}"),
+        }
+        match client
+            .forget_generic_event("example.audit", "run/entry", &opts)
+            .await
+        {
+            Err(ForgetEventError::InvalidRequest { code, message }) => {
+                assert_eq!(code, "missing_project", "forget for {bad:?}");
+                assert!(message.contains("x-kindling-project"), "{message:?}");
+            }
+            other => panic!("forget for {bad:?}: expected InvalidRequest, got {other:?}"),
+        }
+    }
+    assert_eq!(spawns.load(Ordering::SeqCst), 0, "a daemon spawn was tried");
+    assert_no_request(&listener).await;
+}
+
 #[tokio::test]
 async fn forget_maps_terminal_results_without_resending() {
     let dir = tempfile::tempdir().unwrap();

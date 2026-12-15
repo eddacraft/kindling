@@ -266,7 +266,11 @@ pub struct ClientConfig {
     /// [`ClientConfig::defaults`] uses the raw current working directory;
     /// [`ClientConfig::for_cwd`] uses [`crate::resolve_project_root`], the
     /// rule the hooks and CLI use. Empty strings or values containing NUL
-    /// return [`crate::ClientError::InvalidRequest`].
+    /// fail locally, before any connect: [`crate::ClientError::InvalidRequest`]
+    /// from methods returning [`crate::ClientError`], and the keyed
+    /// generic-event methods' own rejection (a `project`
+    /// [`crate::RejectReason::InvalidEnvelope`] on append, `InvalidRequest`
+    /// with code `missing_project` on lookup and forget).
     pub project_root: String,
     /// Schema version the client requires the daemon to report from
     /// `/v1/health`. Defaults to [`EXPECTED_SCHEMA_VERSION`].

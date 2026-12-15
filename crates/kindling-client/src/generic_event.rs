@@ -19,6 +19,8 @@ use crate::{
 const EVENTS: &str = "/v1/generic-events";
 const LOOKUP: &str = "/v1/generic-events/lookup";
 const FORGET: &str = "/v1/generic-events/forget";
+/// The daemon's error code for a request without a usable project header.
+const MISSING_PROJECT: &str = "missing_project";
 
 /// Per-attempt deadline for keyed generic-event operations.
 #[non_exhaustive]
@@ -155,13 +157,24 @@ impl Client {
     /// result. Returns the committed receipt on a new write or replay.
     ///
     /// This API never spools. If recovery is indeterminate, the caller may
-    /// retry with the same key and identical event.
+    /// retry with the same key and identical event. A project root that can
+    /// never be sent (empty, or containing NUL) is rejected locally as
+    /// [`RejectReason::InvalidEnvelope`] with field `project`, without
+    /// connecting.
     #[allow(clippy::result_large_err)] // Keep the typed conflict inline in the public error.
     pub async fn append_generic_event(
         &self,
         event: &GenericEvent,
         opts: &GenericEventOptions,
     ) -> Result<GenericEventReceipt, AppendEventError> {
+        if let Some(message) = self.invalid_project() {
+            return Err(AppendEventError::RejectedPayload(
+                RejectReason::InvalidEnvelope {
+                    field: "project".into(),
+                    message,
+                },
+            ));
+        }
         let body = serde_json::to_string(event).map_err(|_| {
             AppendEventError::RejectedPayload(RejectReason::InvalidEnvelope {
                 field: "envelope".into(),
@@ -201,12 +214,20 @@ impl Client {
     }
 
     /// Look up a keyed generic event in the current project. Lookup never retries.
+    /// A project root that can never be sent (empty, or containing NUL) is
+    /// rejected locally as `InvalidRequest` with code `missing_project`.
     pub async fn lookup_generic_event(
         &self,
         schema_name: &str,
         key: &str,
         opts: &GenericEventOptions,
     ) -> Result<GenericEventLookup, LookupEventError> {
+        if let Some(message) = self.invalid_project() {
+            return Err(LookupEventError::InvalidRequest {
+                code: MISSING_PROJECT.into(),
+                message,
+            });
+        }
         let body =
             key_request_body(schema_name, key).map_err(|_| LookupEventError::InvalidRequest {
                 code: "invalid_envelope".into(),
@@ -258,13 +279,21 @@ impl Client {
     /// Forget a keyed generic event in the current project, keeping its key
     /// reserved. Forget is idempotent: a repeat returns the original
     /// `redactedAt`. After an ambiguous result it re-sends once, and only
-    /// `redacted` or `notFound` settles it.
+    /// `redacted` or `notFound` settles it. A project root that can never be
+    /// sent (empty, or containing NUL) is rejected locally as `InvalidRequest`
+    /// with code `missing_project`, without connecting.
     pub async fn forget_generic_event(
         &self,
         schema_name: &str,
         key: &str,
         opts: &GenericEventOptions,
     ) -> Result<GenericEventForget, ForgetEventError> {
+        if let Some(message) = self.invalid_project() {
+            return Err(ForgetEventError::InvalidRequest {
+                code: MISSING_PROJECT.into(),
+                message,
+            });
+        }
         let body =
             key_request_body(schema_name, key).map_err(|_| ForgetEventError::InvalidRequest {
                 code: "invalid_envelope".into(),
@@ -296,6 +325,14 @@ impl Client {
             "re-send returned HTTP {}",
             raw.status.as_u16()
         )))
+    }
+
+    /// The configured project root, if it can never be sent as a project
+    /// header. Each keyed operation checks it before its first attempt, so the
+    /// mistake is reported as the daemon's `missing_project` answer would be,
+    /// rather than as an outage, and is never retried (#538).
+    fn invalid_project(&self) -> Option<String> {
+        transport::invalid_project(&self.config().project_root)
     }
 
     async fn generic_request(
