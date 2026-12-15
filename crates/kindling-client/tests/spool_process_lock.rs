@@ -85,6 +85,36 @@ fn file_ids(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The exact bytes of a spool file, or `None` when it does not exist.
+///
+/// Comparing snapshots catches a torn or malformed write that [`file_ids`]
+/// would skip, because it keeps only the lines that parse (#561).
+fn snapshot(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("read {}: {err}", path.display()),
+    }
+}
+
+/// Assert that `path` still matches `before`, byte for byte (or is still
+/// absent).
+#[track_caller]
+fn assert_untouched(path: &Path, before: &Option<Vec<u8>>, what: &str) {
+    let after = snapshot(path);
+    let show = |s: &Option<Vec<u8>>| match s {
+        None => "<absent>".to_string(),
+        Some(bytes) => format!("{:?}", String::from_utf8_lossy(bytes)),
+    };
+    assert!(
+        after == *before,
+        "{what}: {} changed\nbefore: {}\nafter:  {}",
+        path.display(),
+        show(before),
+        show(&after),
+    );
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s: OsString = path.as_os_str().to_owned();
     s.push(suffix);
@@ -601,6 +631,7 @@ fn held_lock_bounds_the_append_and_counts_it_lost() {
     let dir = tempfile::tempdir().unwrap();
     let spool = dir.path().join("spool.ndjson");
     let _held = hold_lock(&with_suffix(&spool, ".lock"));
+    let before = snapshot(&spool);
 
     let result = run_child("append", &spool, &[]);
     let elapsed = result["elapsedMs"].as_u64().unwrap();
@@ -610,7 +641,8 @@ fn held_lock_bounds_the_append_and_counts_it_lost() {
         (450..5_000).contains(&elapsed),
         "append waited {elapsed} ms for the lock"
     );
-    assert!(file_ids(&spool).is_empty(), "nothing written unlocked");
+    assert_eq!(before, None);
+    assert_untouched(&spool, &before, "nothing written unlocked");
     assert_eq!(SpooledClient::loss_counters_from_path(&spool).lost, 1);
 }
 
@@ -695,8 +727,9 @@ async fn unopenable_lock_path_fails_open() {
     assert!(error.contains("lock"), "last_error: {error}");
 
     // A drain never rewrites the spool without the lock.
+    let before = snapshot(&spool);
     client.flush().await.unwrap();
-    assert_eq!(file_ids(&spool), vec!["fail-open".to_string()]);
+    assert_untouched(&spool, &before, "no rewrite without the lock");
 }
 
 /// Loss counters add up across processes: one lost append (held lock) in one
@@ -707,8 +740,11 @@ fn loss_counters_add_up_across_processes() {
     let spool = dir.path().join("spool.ndjson");
 
     let held = hold_lock(&with_suffix(&spool, ".lock"));
+    let before = snapshot(&spool);
     let lost = run_child("append", &spool, &[(TAG_ENV, "lost".to_string())]);
     assert_eq!(lost["lost"], json!(1), "{lost}");
+    assert_eq!(before, None);
+    assert_untouched(&spool, &before, "nothing written unlocked");
     drop(held);
 
     write_spool(&spool, &["kept".to_string()]);
@@ -1011,6 +1047,7 @@ fn drain_lock_loser_delivers_directly() {
     write_spool(&spool, &old);
     let daemon = MockDaemon::start(Behaviour::default());
     let _drain = hold_lock(&with_suffix(&spool, ".drain.lock"));
+    let before = snapshot(&spool);
 
     let result = run_child(
         "append",
@@ -1020,6 +1057,7 @@ fn drain_lock_loser_delivers_directly() {
     assert_eq!(result["delivered"], json!(1), "{result}");
     assert_eq!(daemon.received(), vec!["direct-0".to_string()]);
     assert_eq!(file_ids(&spool), old, "backlog untouched");
+    assert_untouched(&spool, &before, "backlog untouched");
 }
 
 /// SIGKILL of a process in the middle of a drain releases the drain lock: the
@@ -1429,6 +1467,7 @@ async fn deadline_caps_the_lock_waits() {
     let spool = dir.path().join("spool.ndjson");
     write_spool(&spool, &backlog("held", 1));
     let _held = hold_lock(&with_suffix(&spool, ".lock"));
+    let before = snapshot(&spool);
     let client = SpooledClient::with_config(down_client(&spool), locked_config(&spool));
 
     let within = Duration::from_millis(50);
@@ -1436,6 +1475,7 @@ async fn deadline_caps_the_lock_waits() {
     assert!(elapsed < SPOOL_LOCK_WAIT, "append took {elapsed:?}");
     assert!(outcome.is_err(), "{outcome:?}");
     assert_eq!(file_ids(&spool), ["held-0"]);
+    assert_untouched(&spool, &before, "nothing written unlocked");
 }
 
 /// Too little time for a request: the event is spooled with no request,
