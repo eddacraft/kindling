@@ -256,7 +256,10 @@ async fn check_receipts(client: &Client, receipts: &BTreeMap<String, GenericEven
 }
 
 /// Settle an append the kill cut off: it either committed or it did not, and
-/// a retry must replay or insert it accordingly.
+/// a retry must replay or insert it accordingly. The settled key is then
+/// looked up, and must be `Found` with the retry's receipt and the payload
+/// that was sent, so the append settled last in a run is checked by key too,
+/// not only counted.
 async fn settle(client: &Client, key: &str) -> GenericEventReceipt {
     let before = client
         .lookup_generic_event(SCHEMA, key, &opts())
@@ -272,6 +275,28 @@ async fn settle(client: &Client, key: &str) -> GenericEventReceipt {
         }
         GenericEventLookup::NotFound => {}
         other => panic!("cut-off key {key} is neither found nor absent: {other:?}"),
+    }
+    let sent = event(key);
+    assert_eq!(
+        retry.key, sent.key,
+        "the retry of {key} answered for another key"
+    );
+    match client
+        .lookup_generic_event(SCHEMA, key, &opts())
+        .await
+        .unwrap_or_else(|err| panic!("lookup of settled key {key} failed: {err:?}"))
+    {
+        GenericEventLookup::Found { receipt, payload } => {
+            assert_eq!(
+                receipt, retry,
+                "the lookup of settled key {key} must return the retry's receipt"
+            );
+            assert_eq!(
+                payload, sent.payload,
+                "the settled row for {key} must hold the payload that was sent"
+            );
+        }
+        other => panic!("settled key {key} is not found after its retry: {other:?}"),
     }
     retry
 }
