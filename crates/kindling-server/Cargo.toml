@@ -28,14 +28,7 @@ kindling-store = { path = "../kindling-store", version = "0.5.0" }
 kindling-service = { path = "../kindling-service", version = "0.5.0" }
 axum = "0.8"
 mime = "0.3"
-tokio = { version = "1", features = [
-    "rt-multi-thread",
-    "macros",
-    "net",
-    "time",
-    "signal",
-    "sync",
-] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 tower = "0.5"
 # OS CSPRNG for the per-daemon TCP auth secret (KINTEG-010). Raw bytes only;
 # no formatting/encoding pulled in.
@@ -57,12 +50,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = [
-    "client",
-    "client-legacy",
-    "http1",
-    "tokio",
-] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
 

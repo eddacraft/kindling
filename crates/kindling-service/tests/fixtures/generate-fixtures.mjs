@@ -40,7 +40,10 @@ const CONTENT_CASES = [
   ['bearer token', 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload'],
   ['bearer lowercase', 'authorization: bearer abcdefghijklmnopqrstuvwxyz123456'],
   ['basic auth', 'Authorization: Basic dXNlcm5hbWU6cGFzc3dvcmQxMjM0NTY='],
-  ['multiple secrets in one string', 'api_key=firstsecret123 then Bearer abcdefghijklmnopqrstu and password: anothersecret99'],
+  [
+    'multiple secrets in one string',
+    'api_key=firstsecret123 then Bearer abcdefghijklmnopqrstu and password: anothersecret99',
+  ],
   ['secret then truncation', 'token=verylongsecretvalue1234 ' + 'x'.repeat(10100)],
   ['exactly at limit', 'y'.repeat(10000)],
   ['one over limit', 'z'.repeat(10001)],
