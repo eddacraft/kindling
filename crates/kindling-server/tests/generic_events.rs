@@ -588,6 +588,107 @@ async fn forget_route_tombstones_once_and_keeps_the_key_reserved() {
     );
 }
 
+/// Drop `router` and `state`, wait until the project's writer connection is
+/// closed, then open fresh daemon state on the same kindling home, as a
+/// restarted daemon would. The new state opens its own connections.
+async fn reopen(home: &std::path::Path, state: AppState, router: Router) -> Router {
+    use std::time::{Duration, Instant};
+
+    let writer = std::sync::Arc::downgrade(&state.service_for(PROJECT_A).unwrap());
+    drop(router);
+    drop(state);
+    // The first recovery pass holds the project until it finishes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while writer.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the first daemon state never closed its project"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    build_router(AppState::new(home.to_path_buf()), None)
+}
+
+#[tokio::test]
+async fn tombstones_and_key_reservation_survive_reopening_the_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let state = AppState::new(home.path().to_path_buf());
+    let router = build_router(state.clone(), None);
+    let key = json!({ "schemaName": "example.audit", "key": "event-1" });
+
+    let (status, receipt) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, first) = post(&router, FORGET, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let redacted_at = first["redactedAt"].as_i64().expect("redactedAt");
+    assert_eq!(
+        first,
+        json!({ "state": "redacted", "receipt": receipt, "redactedAt": redacted_at })
+    );
+
+    let router = reopen(home.path(), state, router).await;
+    // The forget route stamps the wall clock, so wait until it has moved on:
+    // a repeat forget that re-stamped the tombstone would then show it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        <= u128::try_from(redacted_at).unwrap()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wall clock never passed redactedAt"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+
+    let (status, lookup) = post(&router, LOOKUP, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        lookup, first,
+        "the reopened daemon reads the tombstone and its original receipt"
+    );
+
+    let (status, repeat) = post(&router, FORGET, Some(PROJECT_A), key.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        repeat, first,
+        "a repeat forget after reopening keeps the original redactedAt"
+    );
+
+    let reserved = json!({ "existing": receipt, "redactedAt": redacted_at });
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        envelope(),
+        StatusCode::CONFLICT,
+        "key_redacted",
+        reserved.clone(),
+    )
+    .await;
+    let mut different = envelope();
+    different["payload"] = json!("YQ==");
+    assert_error(
+        &router,
+        APPEND,
+        Some(PROJECT_A),
+        different,
+        StatusCode::CONFLICT,
+        "key_redacted",
+        reserved,
+    )
+    .await;
+
+    let (status, after) = post(&router, LOOKUP, Some(PROJECT_A), key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after, first,
+        "a refused append leaves the tombstone as it was"
+    );
+}
+
 #[tokio::test]
 async fn forget_route_rejects_bad_requests_and_reports_unwritten_tombstones() {
     use kindling_service::GenericEventServiceSettings;
