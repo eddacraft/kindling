@@ -619,6 +619,29 @@ mod tests {
     }
 
     #[test]
+    fn bash_env_option_operand_is_not_recorded_as_the_executable() {
+        // #541: the operand of `env -u NAME` was recorded as the executable.
+        let hook = hook_with(
+            "Bash",
+            json!({ "command": "env -u RUST_LOG -C /repo cargo test" }),
+            Some(json!({ "exitCode": 0 })),
+            None,
+        );
+        let p = map_tool_use(&hook).provenance.unwrap();
+        assert_eq!(p["command"], json!("cargo"));
+
+        // `-S` hides the command inside a string: no executable is recorded.
+        let hook = hook_with(
+            "Bash",
+            json!({ "command": "env -S 'cargo test'" }),
+            Some(json!({ "exitCode": 0 })),
+            None,
+        );
+        let p = map_tool_use(&hook).provenance.unwrap();
+        assert!(p.get("command").is_none());
+    }
+
+    #[test]
     fn webfetch_url_sanitizes_credentials_query_and_fragment_in_content_and_provenance() {
         let hook = hook_with(
             "WebFetch",
