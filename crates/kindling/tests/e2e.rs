@@ -42,24 +42,8 @@ struct Daemon {
 impl Daemon {
     async fn start() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let home_path = home.path().to_path_buf();
-        let socket_path = home_path.join("k.sock");
-        let config = kindling_server::ServerConfig {
-            socket_path: socket_path.clone(),
-            kindling_home: home_path.clone(),
-            pid_path: home_path.join("k.pid"),
-            port_path: home_path.join("k.port"),
-            idle_timeout: Duration::from_secs(3600),
-            transport: kindling_server::Transport::default(),
-        };
-        let handle = tokio::spawn(async move { kindling_server::serve(config).await });
-        wait_for_socket(&socket_path).await;
-        Self {
-            socket_path,
-            kindling_home: home_path,
-            _home: home,
-            handle,
-        }
+        let socket_path = home.path().join("k.sock");
+        Self::start_in(socket_path, home).await
     }
 
     /// Start a daemon on a specific socket, with its own fresh kindling home.
@@ -67,7 +51,21 @@ impl Daemon {
     /// `home` alive for the test). Used to bring the daemon back on the same
     /// socket the outage hooks pointed at, so a destination-bound spool replays.
     async fn start_on(socket_path: PathBuf) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        Self::start_in(socket_path, tempfile::tempdir().unwrap()).await
+    }
+
+    /// Serve on `socket_path` with `home` as the kindling home, and open
+    /// `REPO_ROOT`'s database before returning ([`Self::warm_project`]).
+    ///
+    /// A capture hook caps its session-capsule lookup at 500 ms and its whole
+    /// run at 4.5 s, so Claude Code is never stalled. A fresh daemon opens a
+    /// project's database (creating the schema) on the project's first
+    /// request, and on a loaded CI runner that open can take longer than the
+    /// lookup's cap. A hook that raced it would then store its event
+    /// unattached, or spool it, and the test would see a degraded outcome it
+    /// did not ask for (#631). The tests that exercise those degraded paths
+    /// stall the daemon on purpose.
+    async fn start_in(socket_path: PathBuf, home: TempDir) -> Self {
         let home_path = home.path().to_path_buf();
         let config = kindling_server::ServerConfig {
             socket_path: socket_path.clone(),
@@ -79,12 +77,14 @@ impl Daemon {
         };
         let handle = tokio::spawn(async move { kindling_server::serve(config).await });
         wait_for_socket(&socket_path).await;
-        Self {
+        let daemon = Self {
             socket_path,
             kindling_home: home_path,
             _home: home,
             handle,
-        }
+        };
+        daemon.warm_project().await;
+        daemon
     }
 
     /// Open the project DB the daemon routed to for `REPO_ROOT`.
@@ -357,11 +357,10 @@ async fn subagent_stop_stores_last_assistant_message() {
 /// ignored field.
 #[tokio::test]
 async fn subagent_stop_wrong_typed_agent_field_still_captures() {
+    // This test asserts stderr exactly. `Daemon::start` opens the project
+    // database first, so the hook's 500 ms capsule lookup never races the
+    // daemon's first open on a slow machine and logs an extra timeout warning.
     let daemon = Daemon::start().await;
-    // This test asserts stderr exactly. Open the project database first, so
-    // the hook's 500 ms capsule lookup never races the daemon's first open on
-    // a slow machine and logs an extra timeout warning.
-    daemon.warm_project().await;
 
     let cases = [
         (
@@ -2854,7 +2853,6 @@ async fn corrupt_spool_does_not_stop_capture_with_a_healthy_daemon() {
 #[tokio::test]
 async fn capture_hook_meets_its_deadline_when_health_stalls_with_a_backlog() {
     let daemon = Daemon::start().await;
-    daemon.warm_project().await;
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let proxy_socket = dir.path().join("proxy.sock");

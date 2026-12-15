@@ -209,6 +209,12 @@ fn hook_subcommand_wrong_typed_field_still_captures() {
         "the warning names fields, never their values: {stderr:?}"
     );
 
+    // The null-`cwd` hook routes to the fallback project below, which the
+    // daemon has not opened yet. Open it first, as `Daemon::start` did for
+    // `REPO_ROOT`, so the stderr check sees no lookup timeout warning (#631).
+    let fallback_cwd = std::env::current_dir().unwrap();
+    let fallback_root = kindling::hook::project_root(&fallback_cwd.to_string_lossy());
+    daemon.warm_project(&fallback_root);
     let null_cwd =
         json!({ "session_id": SESSION, "cwd": null, "prompt": "hello again" }).to_string();
     let out = daemon.run_umbrella(kindling_bin(), &["hook", "user-prompt-submit"], &null_cwd);
@@ -222,8 +228,6 @@ fn hook_subcommand_wrong_typed_field_still_captures() {
     // The wrong-typed payload routes to `REPO_ROOT`. With `cwd` absent the
     // hook falls back to its process cwd (inherited from this test) and
     // routes to that directory's project instead.
-    let fallback_cwd = std::env::current_dir().unwrap();
-    let fallback_root = kindling::hook::project_root(&fallback_cwd.to_string_lossy());
     for (root, content) in [
         (REPO_ROOT, "hello"),
         (fallback_root.as_str(), "hello again"),
@@ -672,15 +676,21 @@ struct Daemon {
     socket_path: PathBuf,
     kindling_home: PathBuf,
     _home: TempDir,
-    // Held to keep the daemon's runtime alive for the test's lifetime (the
-    // server task runs on it); never read directly.
-    _runtime: tokio::runtime::Runtime,
+    // Keeps the daemon's runtime alive for the test's lifetime (the server
+    // task runs on it); [`Daemon::warm_project`] also drives a request on it.
+    runtime: tokio::runtime::Runtime,
     handle: tokio::task::JoinHandle<Result<(), kindling_server::ServerError>>,
 }
 
 impl Daemon {
     /// Start a daemon on a dedicated multi-thread runtime owned by the test, so
     /// the (synchronous) `Command` child can talk to it concurrently.
+    ///
+    /// `REPO_ROOT`'s database is opened before this returns
+    /// ([`Self::warm_project`]): a capture hook caps its session-capsule
+    /// lookup at 500 ms, and on a loaded CI runner the daemon's first open of
+    /// a project can take longer. A hook that raced it would log a lookup
+    /// timeout warning that the stderr assertions here do not expect (#631).
     fn start() -> Self {
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_path_buf();
@@ -700,13 +710,29 @@ impl Daemon {
             .unwrap();
         let handle = runtime.spawn(async move { kindling_server::serve(config).await });
         wait_for_socket(&socket_path);
-        Self {
+        let daemon = Self {
             socket_path,
             kindling_home: home_path,
             _home: home,
-            _runtime: runtime,
+            runtime,
             handle,
-        }
+        };
+        daemon.warm_project(REPO_ROOT);
+        daemon
+    }
+
+    /// Make the daemon open `project_root`'s database with one capsule
+    /// lookup, as a hook's first request would, with no time limit.
+    fn warm_project(&self, project_root: &str) {
+        let mut config = kindling_client::ClientConfig::defaults().expect("client config");
+        config.socket_path = self.socket_path.clone();
+        config.project_root = project_root.to_string();
+        config.spawn = kindling_client::Spawner::custom(|| {
+            Err(std::io::Error::other("umbrella: never spawn a daemon"))
+        });
+        self.runtime
+            .block_on(kindling_client::Client::with_config(config).get_open_capsule("warm-up"))
+            .expect("warm the project database");
     }
 
     /// Open the project DB the daemon routed to for `REPO_ROOT`.
@@ -726,6 +752,8 @@ impl Daemon {
         use std::io::Write;
         let mut child = Command::new(bin)
             .args(args)
+            // A test HOME, so a hook spool (#346) never lands in the real one.
+            .env("HOME", &self.kindling_home)
             .env("KINDLING_SOCK", &self.socket_path)
             .env("KINDLING_REPO_ROOT", REPO_ROOT)
             .env("TZ", "UTC")
