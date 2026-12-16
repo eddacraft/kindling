@@ -421,14 +421,26 @@ async fn warm_project(ws: &Workspace, root: &Path) {
 async fn embedded_pin_reaches_session_start(daemon_opened_first: bool) {
     let ws = Workspace::new();
     let daemon = start_daemon(&ws).await;
+    let ws = std::sync::Arc::new(ws);
     if daemon_opened_first {
         warm_project(&ws, &ws.alpha).await;
         warm_project(&ws, &ws.beta).await;
+        // Serve alpha's session-start context once before the write, so any
+        // view the daemon could keep from that request already exists.
+        let before = tokio::task::spawn_blocking({
+            let ws = ws.clone();
+            move || ws.session_start_context(&ws.alpha, "alpha-before")
+        })
+        .await
+        .unwrap();
+        assert!(
+            !before.contains("keep the embedded decision"),
+            "no pin exists before the embedded write, got: {before:?}"
+        );
     }
 
     let alpha_db = kindling_store::project_db_path(&ws.kindling_home(), &root_str(&ws.alpha));
     let beta_db = kindling_store::project_db_path(&ws.kindling_home(), &root_str(&ws.beta));
-    let ws = std::sync::Arc::new(ws);
     let (pin, beta_log) = tokio::task::spawn_blocking({
         let ws = ws.clone();
         let (alpha_db, beta_db) = (alpha_db.clone(), beta_db.clone());
