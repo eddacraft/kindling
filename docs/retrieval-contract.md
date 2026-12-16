@@ -470,6 +470,48 @@ By default, **redacted observations are excluded** from retrieval.
 
 **Use case:** Debugging or auditing (to confirm redacted content existed).
 
+### Summaries of forgotten observations
+
+A summary can restate the observations of its capsule, so `forget` also
+redacts summaries (schema revision 10, [#365](https://github.com/eddacraft/kindling/issues/365)).
+A summary is redacted when its capsule holds a redacted observation, whichever
+comes first: the summary is redacted when the observation is forgotten, when
+the summary is written for a capsule that already holds a forgotten
+observation, and when a forgotten observation is linked into the capsule (an
+import can do that). Database triggers do this, so writers that predate
+revision 10 redact summaries too. Its content is overwritten with
+`[redacted]` and it is removed from the summary FTS index. The public
+`Summary` type and the wire format are unchanged; a summary carries no
+redaction flag.
+
+- **Current summary (tier 2):** a redacted summary is skipped and the tier
+  falls back to the newest unredacted closed-capsule summary in scope. When
+  that fallback summary is pinned, the tier is empty, as for any pinned
+  current summary.
+- **Pins (tier 1):** a pin on a redacted summary resolves to nothing, so it
+  is left out of the pins tier and of hook injection (session start,
+  pre-compact), even with `include_redacted`.
+- **Candidates (tier 3):** redacted summaries are never candidates, even with
+  `include_redacted`. Redacted observations still follow `include_redacted`.
+- **Latest summary** (pre-compact, resume and session-start context): a
+  redacted summary is skipped in favour of the next newest one.
+- **Raw accessors** (`get_summary_by_id`, `get_latest_summary_for_capsule`, and
+  the service methods over them) still return a redacted summary, with
+  `[redacted]` content.
+- **Export and import:** redacted summaries are treated like redacted
+  observations. Export leaves them out unless `include_redacted`, and then
+  writes them with their `[redacted]` content. Import writes summaries
+  unchanged, and the triggers redact any whose capsule holds a redacted
+  observation once it is imported.
+
+**Limits.** The rule follows capsule membership only. A summary of a
+different capsule that restates the forgotten content (cross-capsule
+restatement) is not redacted, and neither is an observation that repeats it.
+Once a summary is redacted there is no way to restore it: forgetting is
+one-way, as for observations. A database below revision 10 opened read-only
+(so not migrated) has no redaction column; reads there apply the same rule at
+query time, which is slower, and raw accessors return the original text.
+
 ## Provenance
 
 All retrieval results include **provenance** explaining how they were generated.

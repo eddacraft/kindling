@@ -457,7 +457,11 @@ impl KindlingService {
             self.store()
                 .export_observations(scope, options.include_redacted, options.limit)?;
         let capsules = self.store().export_capsules(scope)?;
-        let summaries = self.store().export_summaries(scope)?;
+        // Redacted summaries (GH-365) follow redacted observations: left out
+        // unless `include_redacted`.
+        let summaries = self
+            .store()
+            .export_summaries(scope, options.include_redacted)?;
         let pins = self.store().export_pins(scope)?;
         // Tombstones are always exported, whatever `include_redacted` says,
         // and `limit` never truncates generic events.

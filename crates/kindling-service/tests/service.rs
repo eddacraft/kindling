@@ -2100,3 +2100,291 @@ fn session_start_context_skips_recovery_notes() {
     assert_eq!(context.recent[0].ts, NOW - 25 * HOUR);
     assert_eq!(context.recent[1].ts, NOW - 26 * HOUR);
 }
+
+// ===== forget redacts summaries (GH-365, SUMM-001) =====
+
+fn retrieve_opts(query: &str, scope: ScopeIds, include_redacted: bool) -> RetrieveOptions {
+    RetrieveOptions {
+        query: query.to_string(),
+        scope_ids: scope,
+        token_budget: None,
+        max_candidates: None,
+        include_redacted: Some(include_redacted),
+        query_mode: None,
+        exclude_session_ids: Vec::new(),
+    }
+}
+
+/// Open a capsule in `scope`, append one observation per entry of
+/// `contents`, and close it at `closed_at` with `summary`. Returns the
+/// capsule id and the observation ids.
+fn summarized_capsule(
+    svc: &KindlingService,
+    scope: &ScopeIds,
+    contents: &[&str],
+    summary: &str,
+    closed_at: i64,
+) -> (String, Vec<String>) {
+    let capsule = svc
+        .open_capsule(OpenCapsuleOptions {
+            kind: CapsuleType::PocketflowNode,
+            intent: summary.to_string(),
+            scope_ids: scope.clone(),
+            id: None,
+        })
+        .expect("open");
+    let ids = contents
+        .iter()
+        .map(|content| {
+            svc.append_observation(
+                obs_input(content, scope.clone()),
+                AppendObservationOptions {
+                    capsule_id: Some(capsule.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .expect("append")
+            .observation
+            .id
+        })
+        .collect();
+    svc.close_capsule_at(
+        &capsule.id,
+        CloseCapsuleOptions {
+            generate_summary: true,
+            summary_content: Some(summary.to_string()),
+            confidence: Some(0.9),
+        },
+        closed_at,
+    )
+    .expect("close");
+    (capsule.id, ids)
+}
+
+#[test]
+fn forget_redacts_the_summary_of_every_capsule_holding_the_observation() {
+    let svc = service();
+    let scope = repo_scope("/r");
+    let (old_cap, _) = summarized_capsule(&svc, &scope, &["harmless"], "older zebra summary", 1000);
+    let (new_cap, ids) = summarized_capsule(
+        &svc,
+        &scope,
+        &["token hunter2 leaked", "other"],
+        "newer summary restating hunter2",
+        2000,
+    );
+
+    svc.forget(&ids[0]).expect("forget");
+
+    // Raw accessors return the summary with its content overwritten.
+    let raw = svc
+        .get_latest_summary(&new_cap)
+        .expect("get")
+        .expect("present");
+    assert_eq!(raw.content, "[redacted]");
+    let by_id = svc.get_summary(&raw.id).expect("get").expect("present");
+    assert_eq!(by_id.content, "[redacted]");
+    // The other capsule's summary is untouched.
+    let kept = svc
+        .get_latest_summary(&old_cap)
+        .expect("get")
+        .expect("present");
+    assert_eq!(kept.content, "older zebra summary");
+
+    // The current-summary tier falls back to the next eligible summary.
+    for include_redacted in [false, true] {
+        let result = svc
+            .retrieve_at(
+                retrieve_opts("hunter2", scope.clone(), include_redacted),
+                3000,
+            )
+            .expect("retrieve");
+        assert_eq!(
+            result.current_summary.as_ref().map(|s| s.id.as_str()),
+            Some(kept.id.as_str()),
+            "include_redacted={include_redacted}"
+        );
+        // No summary candidate is the redacted one, even with includeRedacted,
+        // and its placeholder is not searchable.
+        for query in ["hunter2", "redacted", "restating"] {
+            let result = svc
+                .retrieve_at(retrieve_opts(query, scope.clone(), include_redacted), 3000)
+                .expect("retrieve");
+            assert!(
+                !result.candidates.iter().any(|c| matches!(
+                    &c.entity,
+                    RetrievedEntity::Summary(s) if s.id == raw.id
+                )),
+                "query {query:?} include_redacted={include_redacted}"
+            );
+        }
+    }
+
+    // Pre-compact and resume use the next eligible summary too.
+    let latest = svc.latest_summary(&scope).expect("latest").expect("some");
+    assert_eq!(latest.id, kept.id);
+    let ctx = svc.pre_compact_context_at(&scope, 3000).expect("ctx");
+    assert_eq!(ctx.latest_summary.map(|s| s.id), Some(kept.id));
+}
+
+#[test]
+fn forget_then_close_redacts_the_new_summary() {
+    let svc = service();
+    let scope = repo_scope("/r");
+    let capsule = svc
+        .open_capsule(OpenCapsuleOptions {
+            kind: CapsuleType::PocketflowNode,
+            intent: "c".to_string(),
+            scope_ids: scope.clone(),
+            id: None,
+        })
+        .expect("open");
+    let obs = svc
+        .append_observation(
+            obs_input("password swordfish", scope.clone()),
+            AppendObservationOptions {
+                capsule_id: Some(capsule.id.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("append")
+        .observation;
+    svc.forget(&obs.id).expect("forget");
+    svc.close_capsule_at(
+        &capsule.id,
+        CloseCapsuleOptions {
+            generate_summary: true,
+            summary_content: Some("we used swordfish".to_string()),
+            confidence: Some(0.9),
+        },
+        1000,
+    )
+    .expect("close");
+
+    let summary = svc
+        .get_latest_summary(&capsule.id)
+        .expect("get")
+        .expect("present");
+    assert_eq!(summary.content, "[redacted]");
+    let result = svc
+        .retrieve_at(retrieve_opts("swordfish", scope.clone(), true), 2000)
+        .expect("retrieve");
+    assert!(result.current_summary.is_none());
+    assert!(result.candidates.is_empty(), "{:?}", result.candidates);
+    assert!(svc.latest_summary(&scope).expect("latest").is_none());
+}
+
+#[test]
+fn pinned_redacted_summary_is_neither_injected_nor_retrieved() {
+    let svc = service();
+    let scope = repo_scope("/r");
+    let (_, _) = summarized_capsule(&svc, &scope, &["fine"], "older summary", 1000);
+    let (cap, ids) = summarized_capsule(&svc, &scope, &["secret"], "secret summary", 2000);
+    let summary = svc.get_latest_summary(&cap).expect("get").expect("present");
+    svc.pin_at(
+        CreatePinOptions {
+            target_type: PinTargetType::Summary,
+            target_id: summary.id.clone(),
+            note: Some("keep".to_string()),
+            ttl_ms: None,
+            scope_ids: Some(scope.clone()),
+        },
+        2000,
+    )
+    .expect("pin");
+    svc.forget(&ids[0]).expect("forget");
+
+    for include_redacted in [false, true] {
+        let result = svc
+            .retrieve_at(
+                retrieve_opts("summary", scope.clone(), include_redacted),
+                3000,
+            )
+            .expect("retrieve");
+        assert!(
+            result.pins.is_empty(),
+            "include_redacted={include_redacted}"
+        );
+        assert_eq!(
+            result.current_summary.map(|s| s.content),
+            Some("older summary".to_string())
+        );
+    }
+    let ctx = svc.pre_compact_context_at(&scope, 3000).expect("ctx");
+    assert!(ctx.pins.is_empty(), "{:?}", ctx.pins);
+    let ctx = svc.session_start_context_at(&scope, 10, 3000).expect("ctx");
+    assert!(ctx.pins.is_empty(), "{:?}", ctx.pins);
+}
+
+#[test]
+fn export_and_import_treat_redacted_summaries_like_redacted_observations() {
+    use kindling_service::{ExportBundleOptions, ImportOptions};
+
+    let svc = service();
+    let scope = repo_scope("/r");
+    let (_, _) = summarized_capsule(&svc, &scope, &["fine"], "kept summary", 1000);
+    let (cap, ids) = summarized_capsule(&svc, &scope, &["secret"], "secret summary", 2000);
+    svc.forget(&ids[0]).expect("forget");
+
+    // Left out by default, like redacted observations ...
+    let bundle = svc
+        .export(ExportBundleOptions {
+            exported_at: 3000,
+            ..Default::default()
+        })
+        .expect("export");
+    let contents: Vec<_> = bundle
+        .dataset
+        .summaries
+        .iter()
+        .map(|s| s.content.as_str())
+        .collect();
+    assert_eq!(contents, ["kept summary"]);
+    assert!(bundle.dataset.observations.iter().all(|o| !o.redacted));
+
+    // ... and exported with their placeholder when redacted rows are asked for.
+    let mut bundle = svc
+        .export(ExportBundleOptions {
+            include_redacted: true,
+            exported_at: 3000,
+            ..Default::default()
+        })
+        .expect("export");
+    let redacted = bundle
+        .dataset
+        .summaries
+        .iter()
+        .find(|s| s.capsule_id == cap)
+        .expect("redacted summary exported");
+    assert_eq!(redacted.content, "[redacted]");
+
+    // Imported into a fresh store, the summary of the capsule holding the
+    // redacted observation is redacted again, so retrieval skips it. Restore
+    // the original text first, as a bundle from an older exporter carries it.
+    for summary in &mut bundle.dataset.summaries {
+        if summary.capsule_id == cap {
+            summary.content = "secret summary".to_string();
+        }
+    }
+    let target = service();
+    let result = target
+        .import_at(&bundle, ImportOptions::default(), 3000)
+        .expect("import");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let imported = target
+        .get_latest_summary(&cap)
+        .expect("get")
+        .expect("imported");
+    assert_eq!(imported.content, "[redacted]");
+    let result = target
+        .retrieve_at(retrieve_opts("summary", scope.clone(), true), 4000)
+        .expect("retrieve");
+    assert_eq!(
+        result.current_summary.map(|s| s.content),
+        Some("kept summary".to_string())
+    );
+    assert!(!result
+        .candidates
+        .iter()
+        .any(|c| matches!(&c.entity, RetrievedEntity::Summary(s) if s.capsule_id == cap)));
+}

@@ -53,6 +53,12 @@ target/release/retrieve_corpus <db> <now_ms> <scope|-> <max_candidates> <reps> <
 It opens the database writable, which runs any pending migration, so point it
 at a copy. When comparing two builds, give each its own `CARGO_TARGET_DIR`.
 
+**Retrieval latency budget.** A change on the retrieval path passes when each
+query's p50 stays within 10% of the baseline build's p50 or within +0.2 ms of
+it, whichever is looser, on the same corpus and machine (SUMM-001, #365). Fast
+queries are judged by the absolute bound, where 10% of a sub-millisecond p50 is
+noise.
+
 ## Workload and resource profile
 
 The profiler emits stable-schema JSON suitable for archiving or comparing in

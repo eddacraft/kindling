@@ -24,6 +24,7 @@ pub use durable::{durable_restore_failures, Durable, DurableWriteError};
 pub use error::{StoreError, StoreResult};
 pub use paths::{default_kindling_home, project_db_path, project_id, resolve_db_path};
 pub use schema::{schema_revision, schema_version, wire_version, SchemaVersion, SCHEMA_SQL};
+pub use store::summary_unredacted_sql;
 pub use store::{
     CapsuleStats, DatabaseStats, EvidenceSnippet, MemoryStats, ObservationStats, PinStats,
     SqliteKindlingStore, DEFAULT_SNIPPET_MAX_CHARS,

@@ -218,6 +218,146 @@ fn migrate_009(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+/// Revision 10 (GH-365): the `summaries.redacted` column. Added only when
+/// absent ([`migrate_010`] checks `pragma_table_info` first), so a racing or
+/// interrupted open never fails on a duplicate column.
+const MIGRATION_010_ADD_COLUMN: &str = r#"
+ALTER TABLE summaries ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0, 1));
+"#;
+
+/// The guarded `summaries_fts` triggers, the insert one also redacting a
+/// summary written for a capsule that already holds a redacted observation.
+/// See `schema/schema.sql` for why the redaction lives in the FTS insert
+/// trigger. `CREATE TRIGGER IF NOT EXISTS` can't replace a trigger, so the
+/// three are dropped and recreated, as in migration 009.
+const MIGRATION_010_SUMMARY_FTS_TRIGGERS: &str = r#"
+DROP TRIGGER IF EXISTS summaries_fts_insert;
+DROP TRIGGER IF EXISTS summaries_fts_update;
+DROP TRIGGER IF EXISTS summaries_fts_delete;
+CREATE TRIGGER summaries_fts_insert
+AFTER INSERT ON summaries
+BEGIN
+  INSERT INTO summaries_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE rowid = NEW.rowid
+     AND (redacted = 1 AND content <> '[redacted]'
+          OR redacted = 0 AND EXISTS (
+            SELECT 1 FROM capsule_observations co
+              JOIN observations o ON o.id = co.observation_id
+             WHERE co.capsule_id = NEW.capsule_id AND o.redacted = 1));
+END;
+CREATE TRIGGER summaries_fts_update
+AFTER UPDATE ON summaries
+BEGIN
+  INSERT INTO summaries_fts(summaries_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+  INSERT INTO summaries_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
+END;
+CREATE TRIGGER summaries_fts_delete
+AFTER DELETE ON summaries
+BEGIN
+  INSERT INTO summaries_fts(summaries_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+END;
+"#;
+
+/// A legacy database without `summaries_fts` gets the insert-time redaction
+/// as its own trigger, since there is no FTS trigger to carry it.
+const MIGRATION_010_SUMMARY_INSERT_TRIGGER_NO_FTS: &str = r#"
+CREATE TRIGGER IF NOT EXISTS summaries_redact_insert
+AFTER INSERT ON summaries
+BEGIN
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE rowid = NEW.rowid
+     AND (redacted = 1 AND content <> '[redacted]'
+          OR redacted = 0 AND EXISTS (
+            SELECT 1 FROM capsule_observations co
+              JOIN observations o ON o.id = co.observation_id
+             WHERE co.capsule_id = NEW.capsule_id AND o.redacted = 1));
+END;
+"#;
+
+/// The observation and capsule-link triggers, and the backfill: every summary
+/// of a capsule that already holds a redacted observation is redacted. The
+/// backfill's `redacted = 0` guard makes it idempotent; the FTS update
+/// trigger above drops each redacted summary from the index.
+const MIGRATION_010_REDACTION: &str = r#"
+CREATE TRIGGER IF NOT EXISTS observations_redact_summaries
+AFTER UPDATE OF redacted ON observations
+WHEN NEW.redacted = 1 AND OLD.redacted = 0
+BEGIN
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE redacted = 0
+     AND capsule_id IN (SELECT capsule_id FROM capsule_observations WHERE observation_id = NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS capsule_observations_redact_summaries
+AFTER INSERT ON capsule_observations
+WHEN EXISTS (SELECT 1 FROM observations WHERE id = NEW.observation_id AND redacted = 1)
+BEGIN
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE capsule_id = NEW.capsule_id AND redacted = 0;
+END;
+UPDATE summaries SET redacted = 1, content = '[redacted]'
+ WHERE redacted = 0
+   AND capsule_id IN (
+     SELECT co.capsule_id FROM capsule_observations co
+       JOIN observations o ON o.id = co.observation_id
+      WHERE o.redacted = 1);
+"#;
+
+const MIGRATION_010_RECORD: &str = r#"
+INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+  VALUES (10, '010_summary_redaction', unixepoch('subsec') * 1000);
+"#;
+
+/// Apply migration 010 inside one immediate transaction: add the column if it
+/// is missing, swap in the summary triggers, add the redaction triggers,
+/// backfill, and record row 10. Re-checks row 10 under the lock, so a racing
+/// opener that loses does nothing. Legacy databases without `summaries` or
+/// `capsule_observations` only record the row. `user_version` is not written: every new
+/// trigger only UPDATEs `summaries`, so older writers keep working.
+fn migrate_010(conn: &Connection) -> StoreResult<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let already: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 10)",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_tables: bool = tx.query_row(
+        "SELECT COUNT(*) = 2 FROM sqlite_master
+          WHERE type = 'table' AND name IN ('summaries', 'capsule_observations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !already && !has_tables {
+        // A legacy database without the summary tables only records the row.
+        tx.execute_batch(MIGRATION_010_RECORD)?;
+    } else if !already {
+        let has_column: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('summaries') WHERE name = 'redacted')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_column {
+            tx.execute_batch(MIGRATION_010_ADD_COLUMN)?;
+        }
+        let has_fts: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'summaries_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_fts {
+            tx.execute_batch(MIGRATION_010_SUMMARY_FTS_TRIGGERS)?;
+        } else {
+            tx.execute_batch(MIGRATION_010_SUMMARY_INSERT_TRIGGER_NO_FTS)?;
+        }
+        tx.execute_batch(MIGRATION_010_REDACTION)?;
+        tx.execute_batch(MIGRATION_010_RECORD)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Whether `observations_fts` disagrees with the rows it should index.
 ///
 /// FTS5's `'integrity-check'` can't answer this: it reports every selectively
@@ -624,6 +764,16 @@ fn ensure_schema(
         if !has_rev_9 {
             refresh_open_timeout(conn, budget)?;
             migrate_009(conn)?;
+        }
+        refresh_open_timeout(conn, budget)?;
+        let has_rev_10: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 10)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_rev_10 {
+            refresh_open_timeout(conn, budget)?;
+            migrate_010(conn)?;
         }
     }
     Ok(())

@@ -171,21 +171,21 @@ fn open_rule_user_version_6_and_7_missing_and_present_row_7() {
 #[test]
 fn open_rule_user_version_above_current_revision_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("v10.db");
-    create_legacy_db(&path, 10, 7);
+    let path = dir.path().join("v11.db");
+    create_legacy_db(&path, 11, 7);
 
     assert!(matches!(
         open_database(&path, &StoreOptions { readonly: false }),
         Err(StoreError::SchemaTooNew {
-            found: 10,
-            supported: 9,
+            found: 11,
+            supported: 10,
         })
     ));
     assert!(matches!(
         open_database(&path, &StoreOptions { readonly: true }),
         Err(StoreError::SchemaTooNew {
-            found: 10,
-            supported: 9,
+            found: 11,
+            supported: 10,
         })
     ));
 }

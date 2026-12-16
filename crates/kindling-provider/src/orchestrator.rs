@@ -63,8 +63,11 @@ pub fn retrieve_at(
             PinTargetType::Observation => store
                 .get_observation_by_id(&pin.target_id)?
                 .map(RetrievedEntity::Observation),
+            // A redacted summary (GH-365) resolves to nothing, whatever
+            // `include_redacted` says, so its pin adds no entry and it is
+            // never also offered as the current summary.
             PinTargetType::Summary => store
-                .get_summary_by_id(&pin.target_id)?
+                .get_unredacted_summary_by_id(&pin.target_id)?
                 .map(RetrievedEntity::Summary),
         };
 
@@ -87,7 +90,8 @@ pub fn retrieve_at(
     // summary in scope. Summaries are written when a capsule closes, so an
     // open capsule has none to offer. No entity appears in two tiers: when
     // that summary is already pinned it is returned as a pin, and the tier is
-    // left empty rather than falling back to an older summary.
+    // left empty rather than falling back to an older summary. Redacted
+    // summaries are skipped by the store, so the tier falls back past them.
     // Match on target type too: observation and summary ids can collide.
     let current_summary = store
         .latest_closed_summary_for_scope(&options.scope_ids)?

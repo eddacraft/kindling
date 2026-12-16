@@ -244,16 +244,17 @@ Pin (N) --------- (1) Observation | Summary
 
 ### Database Schema
 
-The **canonical schema** is `schema/schema.sql` at revision 9, as declared
+The **canonical schema** is `schema/schema.sql` at revision 10, as declared
 in `schema/version.json`. The Rust store (`kindling-store`) produces this
 structure when it opens a fresh database. Read the applied revision with
 `SELECT MAX(version) FROM schema_migrations;`. `PRAGMA user_version` reports
 the minimum reader version (6), and `/v1/health` reports the wire version as
-`schemaVersion` (6) alongside `schemaRevision` (9).
+`schemaVersion` (6) alongside `schemaRevision` (10).
 
 Key facts (authoritative source is `schema/schema.sql`):
 
 - **Tables:** `observations`, `observation_meta`, `capsules`, `capsule_observations`, `summaries`, `pins`, `observations_fts`, `summaries_fts`, `generic_events`, `generic_event_usage`, `schema_migrations`.
+- **`summaries.redacted`** (revision 10) is set by triggers, never by the caller, once the summary's capsule holds a redacted observation; the content is then `[redacted]` and the row leaves `summaries_fts`. See the [retrieval contract](retrieval-contract.md#summaries-of-forgotten-observations).
 - **`observation_meta`** (revision 8) is a narrow, trigger-maintained copy of each observation's `rowid`, `id`, `ts`, scope ids and `redacted`. Retrieval's candidate scan joins it instead of the wide `observations` row. It is derived data, not a source of truth.
 - **`generic_events`** (revision 7) holds keyed generic events, unique on `(schema_name, event_key)`: the envelope and schema versions, the scope (`project_id` plus the five scope ids), `digest`, `payload` (`NULL` once forgotten), `committed_at`, `redacted_at` and `detector_version`. It has no foreign key, trigger or FTS coupling to the observation tables. `generic_event_usage` is a one-row, trigger-maintained count of live payload bytes and rows, which the project quota reads.
 - **FTS tokenizer:** `porter unicode61` on both FTS tables. Changing it is a **breaking change** — it invalidates existing indexes and changes search results.
@@ -434,11 +435,13 @@ unless `include_redacted` is set.
 
 - Schema revision is `MAX(schema_migrations.version)`, also advertised as
   `schemaRevision` on `/v1/health`. The stamp lives in `schema/version.json`.
-- Current revision is **9**; `minReader` and wire `schemaVersion` are **6**
+- Current revision is **10**; `minReader` and wire `schemaVersion` are **6**
   (`PRAGMA user_version` stays at 6 so 0.4 binaries can still open the
   database); `minCompatible` is 1.
 - Forward migrations in this line are additive. Forgotten observation content
-  is redacted in place (the row stays).
+  is redacted in place (the row stays). From revision 10 the summary of every
+  capsule holding a forgotten observation is redacted in place too
+  (`summaries.redacted`, content `[redacted]`).
 - Export bundles carry their own version, independent of the SQLite revision
   (see below).
 

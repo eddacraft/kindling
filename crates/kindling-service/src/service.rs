@@ -610,8 +610,9 @@ impl KindlingService {
         })
     }
 
-    /// The single latest summary across `scope`'s capsules, or `None` when
-    /// there is none or its content is empty.
+    /// The single latest unredacted summary across `scope`'s capsules, or
+    /// `None` when there is none or its content is empty. Redacted summaries
+    /// (GH-365) are skipped, so an older one is returned instead.
     ///
     /// This is the summary [`Self::pre_compact_context_at`] carries, and the
     /// one the session-start context adds after compaction or on resume. The
@@ -629,6 +630,7 @@ impl KindlingService {
     /// Mirrors the TS `listActivePins` join: `note` is the pin reason, `content`
     /// is the target observation/summary content (redacted observations carry
     /// their `[redacted]` placeholder; missing targets resolve to `None`).
+    /// Pins on a redacted summary (GH-365) are left out.
     fn resolved_active_pins(
         &self,
         scope: &ScopeIds,
@@ -642,16 +644,23 @@ impl KindlingService {
                         .store
                         .get_observation_by_id(&pin.target_id)?
                         .map(|o| o.content),
-                    PinTargetType::Summary => self
-                        .store
-                        .get_summary_by_id(&pin.target_id)?
-                        .map(|s| s.content),
+                    PinTargetType::Summary => {
+                        // A redacted summary's pin is not injected (GH-365).
+                        match self.store.get_unredacted_summary_by_id(&pin.target_id)? {
+                            Some(summary) => Some(summary.content),
+                            None if self.store.get_summary_by_id(&pin.target_id)?.is_some() => {
+                                return Ok(None);
+                            }
+                            None => None,
+                        }
+                    }
                 };
-                Ok(ResolvedPin {
+                Ok(Some(ResolvedPin {
                     note: pin.reason,
                     content,
-                })
+                }))
             })
+            .filter_map(Result::transpose)
             .collect()
     }
 }
