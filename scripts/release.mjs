@@ -989,7 +989,7 @@ export function checkVersions(root, version) {
     errors.push(`version: cannot read Cargo.toml: ${error.message ?? error}`);
     text = '';
   }
-  const match = /^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"/ms.exec(text);
+  const match = /^\[workspace\.package\][^[]*?^version\s*=\s*"([^"]+)"/ms.exec(text);
   if (!match) {
     errors.push('version: Cargo.toml has no [workspace.package] version');
   } else if (match[1] !== version) {
@@ -1802,7 +1802,6 @@ function parsePythonInt(text) {
 }
 
 export function parseArgs(argv) {
-  const program = 'release.mjs';
   const args = {
     command: 'preflight',
     repoRoot: defaultRepoRoot(),
@@ -1983,7 +1982,7 @@ export function preflight(args) {
   const root = resolvePathLike(args.repoRoot);
   const candidatePath = resolvePath(root, args.candidate);
   const evidencePath = resolvePath(root, args.evidence);
-  let errors = [];
+  const errors = [];
 
   let candidate;
   try {
