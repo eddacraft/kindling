@@ -12,6 +12,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+# The spec-parity test reads `plans/specs/` and `schema/fixtures/`, which the
+# package does not contain. Excluding its source also drops the test target from
+# the published manifest, so every packaged test runs from the `.crate` (#400).
+exclude = ["tests/generic_event_spec_parity.rs"]
 
 [features]
 # Crash-suite failpoints (KINTEG-015d): with KINDLING_FAILPOINT=<name> set, the

@@ -2,7 +2,7 @@
 
 This directory contains the **SQLite schema contract** for kindling: the canonical database layout. The Rust store (`kindling-store`) implements it, and any external tool that reads a kindling database can rely on it. The retired TypeScript store (`@eddacraft/kindling-store-sqlite`, now removed from this repo) was the original second implementation, which is why some comments still say "cross-language".
 
-`kindling-store` embeds a **vendored copy** of these files under `crates/kindling-store/schema/`, and `kindling-client` embeds `version.json` under `crates/kindling-client/schema/`, because `cargo publish` only packages files inside the crate directory. Run `scripts/sync-vendored-schema.sh` after every change here. The `vendored-schema` CI job fails when the copy drifts.
+`kindling-store` embeds a **vendored copy** of these files under `crates/kindling-store/schema/`, `kindling-client` embeds `version.json` under `crates/kindling-client/schema/`, and `kindling-service`'s tests read copies of the frozen `fixtures/generic-event-*-v1.json` under `crates/kindling-service/tests/fixtures/`, because `cargo publish` only packages files inside the crate directory. Run `scripts/sync-vendored-schema.sh` after every change here. The `vendored-schema` CI job fails when a copy drifts.
 
 ## Files
 
