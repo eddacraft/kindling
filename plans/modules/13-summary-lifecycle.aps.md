@@ -1,10 +1,11 @@
 # Summary Lifecycle
 
-| ID   | Owner  | Status |
-| ---- | ------ | ------ |
-| SUMM | @aneki | Draft  |
+| ID   | Owner  | Status   |
+| ---- | ------ | -------- |
+| SUMM | @aneki | Complete |
 
-**Last reviewed:** 2026-12-15.
+**Last reviewed:** 2026-12-16. Both items merged on `main`; the module stays
+in the live index until a release includes them (see the index).
 
 ## Purpose
 
@@ -32,22 +33,22 @@ decision named in each item.
 the session capsule) and #334 (capsule closes at SessionEnd), and the
 current-summary tier from #339/#351. All are merged.
 
-**Exposes:** possibly a schema revision (SUMM-001) and new close behaviour on
+**Exposes:** schema revision 10 (SUMM-001) and new close behaviour on
 `CloseCapsuleOptions`/`PATCH /v1/capsules/{id}/close` (SUMM-002).
 
 ## Ready Checklist
 
 - [x] Problems confirmed on `main` (`54b85c9`)
 - [x] Options and recommendations recorded
-- [ ] Maintainer decisions recorded for SUMM-001 and SUMM-002
+- [x] Maintainer decisions recorded for SUMM-001 and SUMM-002 (council option D for SUMM-001, option A for SUMM-002)
 
 ## Work Items
 
 ### SUMM-001: Forgetting an observation hides summaries that may restate it
 
 - **Issue:** [#365](https://github.com/eddacraft/kindling/issues/365)
-- **Status:** Draft
-- **Still applies:** `KindlingService::forget`
+- **Status:** Complete. Evidence: PR #678, merge `aefac08` (schema revision 10).
+- **Still applies (historical, as shaped 2026-12-15):** `KindlingService::forget`
   (`crates/kindling-service/src/service.rs:489-492`) only calls
   `redact_observation`. The `summaries` table has no redaction state
   (`schema/schema.sql`, revision 9), and tier 2 returns the latest closed
@@ -83,10 +84,20 @@ current-summary tier from #339/#351. All are merged.
     direct summary forgetting needs later.
 - **Decision needed (maintainer):** choose A, B or C; confirm fallback to the
   next eligible summary rather than an empty tier; confirm export behaviour.
+- **Superseded by decision (council option D, 2026-12-15):** the proposed
+  design above is replaced. Redaction covers the whole capsule: database
+  triggers set `summaries.redacted` and overwrite the content whenever any
+  observation linked to the capsule is redacted. This supersedes the bullet
+  expecting redaction only through `evidence_refs`, so a digest is redacted
+  when its capsule holds a forgotten observation, not only when the
+  observation is in the digest's evidence. Shipped as schema revision 10
+  (additive; `minReader` stays 6).
+- **Performance budget:** at most a 10% p50 regression OR +0.2 ms absolute,
+  whichever is looser, on the seeded benchmark.
 - **Expected Outcome:** Forgetting an observation removes its capsule's
   summary from every retrieval and context surface. The seeded benchmark from
-  the issue (220k observations, 1,100 capsules) stays within a 10% p50
-  regression for all four query shapes.
+  the issue (220k observations, 1,100 capsules) stays within the budget above
+  (10% p50 or +0.2 ms absolute, whichever is looser) for all four query shapes.
 - **Validation:** `cargo test -p kindling-store -p kindling-provider -p kindling-service`;
   `cargo test -p kindling-server --test api`; the issue's seeded
   `kindling-bench` comparison against `main`; schema drift gates
@@ -99,8 +110,8 @@ current-summary tier from #339/#351. All are merged.
 ### SUMM-002: Write a deterministic session digest when a capsule closes
 
 - **Issue:** [#348](https://github.com/eddacraft/kindling/issues/348)
-- **Status:** Draft
-- **Still applies:** SessionEnd (`crates/kindling/src/hook/mod.rs:707-732`)
+- **Status:** Complete. Evidence: PR #686, merge `407c019`.
+- **Still applies (historical, as shaped 2026-12-15):** SessionEnd (`crates/kindling/src/hook/mod.rs:707-732`)
   stores a summary only from `input.summary`, which Claude Code never sends
   (`hook/input.rs:168-170`). `close_capsule`
   (`crates/kindling-service/src/service.rs:235-255`) stores nothing when

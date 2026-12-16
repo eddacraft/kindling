@@ -1,10 +1,10 @@
 # Generic-Event Extensions
 
-| ID   | Owner  | Status |
-| ---- | ------ | ------ |
-| GEVX | @aneki | Draft  |
+| ID   | Owner  | Status  |
+| ---- | ------ | ------- |
+| GEVX | @aneki | Blocked |
 
-**Last reviewed:** 2026-12-15.
+**Last reviewed:** 2026-12-16.
 
 ## Purpose
 
@@ -14,8 +14,9 @@ permanent receipt. The
 [generic-event design](../specs/2026-11-18-generic-event-keyed-append-design.md)
 names listing as follow-up work and lists batch operations as a 0.5.0
 non-goal. Both items add a schema revision, routes, capability entries and
-public Rust API, so both stay `Draft` until the maintainer records the
-decisions named below.
+public Rust API. GEVX-001's design is approved but its build is gated, and
+GEVX-002 is blocked on a downstream retention ADR amendment; both are
+`Blocked`.
 
 ## In Scope
 
@@ -23,7 +24,9 @@ decisions named below.
   sequence, Rust client and runtime methods.
 - `generic-event-prune@1`: `POST /v1/generic-events/prune`, tombstones linked
   to their receipt, Rust client and runtime methods.
-- One shared additive schema revision (the next after revision 9).
+- Schema revisions: 7-9 shipped in 0.5.0 and SUMM-001 took 10, so GEVX-001
+  takes the next free revision. GEVX-002 ships in its own later revision, not
+  shared with GEVX-001.
 
 ## Out of Scope
 
@@ -47,16 +50,40 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
 ## Ready Checklist
 
 - [x] Requests and designs linked
-- [x] Both still unimplemented on `main` (`54b85c9`)
-- [ ] Maintainer decisions recorded for GEVX-001 and GEVX-002
-- [ ] Design spec written once decisions are recorded
+- [x] Both still unimplemented on `main` (`407c019`)
+- [x] GEVX-001 decisions recorded (operator, 2026-12-15, on #295)
+- [ ] GEVX-002 decisions recorded (blocked on a downstream retention ADR amendment)
+- [ ] Design spec written once the GEVX-001 gate lifts
 
 ## Work Items
 
 ### GEVX-001: List and paginate generic events (`generic-event-list@1`)
 
 - **Issue:** [#295](https://github.com/eddacraft/kindling/issues/295)
-- **Status:** Draft
+- **Status:** Blocked. Design APPROVED by the operator (2026-12-15, after a
+  council design pass); the build is gated.
+- **Gate:** anvil pins kindling 0.5.x and KFIT-007 or KFIT-010 leaves Draft.
+  Until both hold, no build starts.
+- **Approved decisions** ([#295](https://github.com/eddacraft/kindling/issues/295)):
+  - Ordering: `change_seq` maintained by triggers (AFTER INSERT stamp;
+    re-stamp when `redacted_at` goes NULL to non-NULL), backfilled in
+    `(committed_at, event_id)` order, with a counter in `generic_event_usage`
+    that `RAISE(ABORT)`s if its row is missing. `recursive_triggers` pinned OFF
+    with a test.
+  - Time range: half-open `[since, until)`, for one-off listing only. A
+    follower must page by cursor, because forgets move `change_seq` but not
+    `committed_at`.
+  - A digest mismatch returns a per-entry `digestMismatch` state and paging
+    continues, instead of failing the whole page.
+  - Limits: 1000 events, 4 MiB and 32 filters per page.
+  - The next free schema revision carries list alone. It is additive
+    (`user_version` stays 6), written as a Rust migration in the `migrate_009`
+    pattern, with a two-opener race test. (The operator note said 10; SUMM-001
+    took 10 first, so this is the next free revision at build time.)
+  - Cursor: carries a store epoch, the project id and a filter digest. An
+    invalid cursor or one from another store returns `cursor_invalid`. Each
+    page is read in one transaction.
+  - Wording: "each change appears once; the final view converges".
 - **Still applies:** `crates/kindling-server/src/generic_events.rs:28-34`
   routes only append, lookup and forget. The schema (revision 9,
   `schema/schema.sql:30-39`) has no change sequence.
@@ -70,9 +97,9 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
     forget moves to the end of the log. Triggers keep sequence numbers correct
     for a 0.5.x writer that does not know the column. It is not exported;
     imported rows get fresh numbers.
-  - Revision 7 shipped in 0.5.0, so the column, counter, indexes and backfill
-    (in `(committed_at, event_id)` order) land in the next additive revision
-    with `minReader` unchanged.
+  - Revisions 7-9 shipped in 0.5.0 and SUMM-001 took 10, so the column,
+    counter, indexes and backfill (in `(committed_at, event_id)` order) land in
+    the next free additive revision with `minReader` unchanged.
   - `POST /v1/generic-events/list` takes optional `schemaNames`, a
     `[since, until)` `committedAt` range, an opaque versioned cursor, `limit`
     and `includePayload`. It returns `found` and `redacted` entries, a cursor
@@ -119,11 +146,13 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
 ### GEVX-002: Prune generic events and append a receipt atomically (`generic-event-prune@1`)
 
 - **Issue:** [#296](https://github.com/eddacraft/kindling/issues/296)
-- **Status:** Draft
+- **Status:** Blocked on a downstream retention ADR amendment (requested
+  2026-12-15; tracked in downstream issue #8761, a private repository). The
+  design is to be re-shaped once the amendment lands.
 - **Still applies:** the only removal is single-row forget
   (`/v1/generic-events/forget`, `generic_events.rs:32`). There is no
   multi-row operation and no `redacted_by` column. anvil has blocked prune
-  (anvil ADR-116 §4) until this exists.
+  until this exists.
 - **Intent:** A consumer removes a bounded set of generic events and appends a
   permanent receipt in one durable transaction: all of it commits or none of it
   does.
@@ -156,10 +185,10 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
   1. Approve tombstone semantics and a separate `generic-event-prune@1`
      feature (recommended).
   2. Is logical removal enough, or must the bytes leave the disk (WAL, free
-     pages)? If anvil ADR-116 needs physical erasure, that follow-up becomes a
+     pages)? If the downstream retention policy needs physical erasure, that follow-up becomes a
      dependency. Recommended: ship logical removal and confirm with anvil.
-  3. Ship `redacted_by` in the same schema revision as GEVX-001's
-     `change_seq` (recommended: one revision, one migration).
+  3. Ship `redacted_by` in its own revision after GEVX-001's (superseded: the
+     earlier single-revision recommendation is superseded).
   4. `maxRemoveKeys` 256 (recommended) or another value.
 - **Expected Outcome:** A prune naming any missing or already-removed key
   changes nothing and reports every failing key. A valid prune tombstones each
@@ -169,6 +198,7 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
   with a different set is a `key_conflict`.
 - **Validation:** as GEVX-001, plus the keyed-append crash suite with the
   prune failpoints (`cargo test -p kindling-store -p kindling-server --features test-failpoints`)
-- **Dependencies:** GEVX-001 (shared schema revision and change sequence)
+- **Dependencies:** GEVX-001 (change sequence). It ships in its own schema
+  revision after GEVX-001's, not shared with it.
 - **Files:** as GEVX-001, plus `crates/kindling-service/src/export.rs`
 - **Confidence:** medium

@@ -1,10 +1,11 @@
 # Engine Hardening
 
-| ID     | Owner  | Status      |
-| ------ | ------ | ----------- |
-| HARDEN | @aneki | In Progress |
+| ID     | Owner  | Status   |
+| ------ | ------ | -------- |
+| HARDEN | @aneki | Complete |
 
-**Last reviewed:** 2026-12-15.
+**Last reviewed:** 2026-12-16. All six items merged on `main`; the module stays
+in the live index until a release includes them (see the index).
 
 ## Purpose
 
@@ -42,14 +43,14 @@ behaviour for inputs that are out of contract today; their items say so.
 
 - [x] Each item cites the issue and the current source it touches
 - [x] Test-only and internal items are Ready
-- [ ] Maintainer decisions recorded for HARDEN-001, HARDEN-002 and HARDEN-006
+- [x] Maintainer decisions recorded for HARDEN-001, HARDEN-002 and HARDEN-006
 
 ## Work Items
 
 ### HARDEN-001: Bound the Rust client's response buffering
 
 - **Issue:** [#512](https://github.com/eddacraft/kindling/issues/512)
-- **Status:** Draft
+- **Status:** Complete. Evidence: PR #673, merge `79e3d48`.
 - **Still applies:** `crates/kindling-client/src/transport.rs:376-381` collects
   the whole response body with `.collect()` and no byte cap. `send_http`
   (`transport.rs:291-314`) bounds time only.
@@ -92,7 +93,7 @@ behaviour for inputs that are out of contract today; their items say so.
 ### HARDEN-002: Preserve permissions on caller-supplied socket directories
 
 - **Issue:** [#515](https://github.com/eddacraft/kindling/issues/515)
-- **Status:** Draft
+- **Status:** Complete. Evidence: PR #679, merge `ae964ac`.
 - **Still applies:** `crates/kindling-server/src/lib.rs:649-658` runs
   `create_dir_all(parent)` and then always sets the parent to `0700`, even when
   `--socket` names an existing directory the caller owns. For a directory such
@@ -137,7 +138,7 @@ behaviour for inputs that are out of contract today; their items say so.
 ### HARDEN-003: Cover a stalled request-body upload in client timeout tests
 
 - **Issue:** [#425](https://github.com/eddacraft/kindling/issues/425)
-- **Status:** Ready
+- **Status:** Complete. Evidence: PR #681, merge `fab6311`.
 - **Still applies:**
   `crates/kindling-client/tests/request_timeout.rs:135-140` sends a small
   `append_observation` body to a listener that never reads. The body fits in
@@ -162,7 +163,7 @@ behaviour for inputs that are out of contract today; their items say so.
 ### HARDEN-004: Make packaged kindling-service tests self-contained
 
 - **Issue:** [#400](https://github.com/eddacraft/kindling/issues/400)
-- **Status:** Ready
+- **Status:** Complete. Evidence: PR #680, merge `cb25b28` (delivered by another session).
 - **Still applies:**
   `crates/kindling-service/tests/generic_event_contract.rs:21-28` walks two
   levels up from `CARGO_MANIFEST_DIR` to read
@@ -203,7 +204,7 @@ behaviour for inputs that are out of contract today; their items say so.
 ### HARDEN-005: Exercise embedded pin writes through the SessionStart hook
 
 - **Issue:** [#397](https://github.com/eddacraft/kindling/issues/397)
-- **Status:** Ready
+- **Status:** Complete. Evidence: PR #683, merge `edc1047`.
 - **Still applies:**
   `crates/kindling/tests/pin_scope.rs:289-393`
   (`embedded_pin_with_explicit_db_is_scoped_to_the_project`) checks embedded
@@ -232,7 +233,7 @@ behaviour for inputs that are out of contract today; their items say so.
 ### HARDEN-006: Reject array-shaped v1 request bodies
 
 - **Issue:** [#301](https://github.com/eddacraft/kindling/issues/301)
-- **Status:** Draft
+- **Status:** Complete. Evidence: PR #674, merge `5903dc1`.
 - **Still applies:** every body-taking handler in
   `crates/kindling-server/src/handlers.rs` (lines 167, 181, 235, 253, 266, 277,
   338, 373) uses `axum::Json<T>` over a derived struct. serde binds a JSON
