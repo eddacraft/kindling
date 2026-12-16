@@ -124,9 +124,10 @@ downstream apps store through the daemon. Their trust boundary:
   and any directory the daemon creates for the socket are `0700`. A directory
   you name with `--socket` that already exists keeps its mode: the daemon binds
   the socket in a private `0700` subdirectory, sets it to `0600`, and only then
-  links it into place, so no other user can connect while it starts. Do not
-  put the socket in a directory that other users can write to unless it has
-  the sticky bit (as `/tmp` does), or they can replace the socket. The
+  links it into place, so no other user can connect while it starts. Put
+  the socket in a directory owned by you or by root. If other users can write
+  to it, it must have the sticky bit (as `/tmp` does), or they can replace the
+  socket. The
   loopback TCP transport requires TLS and a per-daemon bearer for data
   access. Keep the rendezvous files in a user-controlled directory. The
   `X-Kindling-Project` header routes a request to a project database.

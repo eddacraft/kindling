@@ -782,17 +782,37 @@ fn bind_private_socket(
         .unwrap_or_else(|| std::path::Path::new("."));
     // `mkdir` with a random name: it fails rather than follow anything an
     // attacker planted, and tempfile retries on a name collision. The short
-    // names keep the staging path within the socket path-length limit.
+    // names keep the staging path within the socket path-length limit: it is
+    // at most 11 bytes longer than `<parent>/<name>` (`/.kXXXXXX/s`).
     let staging = tempfile::Builder::new()
-        .prefix(".kb")
+        .prefix(".k")
         .rand_bytes(6)
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let staged = staging.path().join("s");
+    // Restore owner bits a restrictive umask stripped from the `mkdir`.
+    std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700))?;
+    // tempfile makes its path absolute; bind through `parent` as given, so a
+    // relative socket path stays relative and short.
+    let staged = match staging.path().file_name() {
+        Some(name) => parent.join(name).join("s"),
+        None => staging.path().join("s"),
+    };
     let listener = tokio::net::UnixListener::bind(&staged)?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
     let bound = unix_socket_identity(&staged)?;
-    std::fs::hard_link(&staged, path)?;
+    std::fs::hard_link(&staged, path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "socket path {} is occupied by something that is not a socket: {e}",
+                    path.display()
+                ),
+            )
+        } else {
+            e
+        }
+    })?;
     // Best effort: the socket is already in place and owned by the caller's
     // cleanup, so a failure here only leaves an empty private directory.
     let _ = staging.close();

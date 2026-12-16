@@ -309,3 +309,30 @@ async fn a_failed_bind_in_a_caller_directory_leaves_nothing_behind() {
         "the bind directory is removed on failure"
     );
 }
+
+#[tokio::test]
+async fn a_symlink_at_the_socket_path_is_left_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    let target = caller.path().join("target");
+    std::fs::write(&target, b"victim").unwrap();
+    let mut cfg = config(home.path(), Duration::from_millis(200));
+    cfg.socket_path = caller.path().join("k.sock");
+    std::os::unix::fs::symlink(&target, &cfg.socket_path).unwrap();
+
+    let err = serve(cfg.clone())
+        .await
+        .expect_err("startup fails when a symlink occupies the socket path");
+    assert!(matches!(err, ServerError::Io(_)));
+    assert_eq!(
+        std::fs::read_link(&cfg.socket_path).unwrap(),
+        target,
+        "the symlink is not replaced"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"victim");
+    assert_eq!(
+        entries(caller.path()),
+        vec!["k.sock".to_owned(), "target".to_owned()],
+        "the bind directory is removed on failure"
+    );
+}
