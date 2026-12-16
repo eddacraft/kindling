@@ -236,7 +236,9 @@ interface IntentEvent {
 ### KINTENT-007: Decide and record the intent-event disposition (GH-215)
 
 - **Issue:** [#215](https://github.com/eddacraft/kindling/issues/215)
-- **Status:** Draft
+- **Status:** Draft. On hold by the operator (2026-12-15), pending the
+  operator's decision. The council recommendation on #215 is to retire the
+  intent-capture contract with no replacement; it is not yet accepted.
 - **Still applies:** on `main` (`54b85c9`) there is no `IntentEvent` type,
   intent store or `kindling intent` subcommand. The CLI verbs in
   `crates/kindling/src/cli.rs` are init, log, capsule, status, stats, search,
