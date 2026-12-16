@@ -199,6 +199,8 @@ Every request body is a JSON object: an array body is rejected (422 on the v1 ro
 | POST   | `/v1/generic-events/lookup`   | look up a keyed generic event                       |
 | POST   | `/v1/generic-events/forget`   | forget a keyed generic event (idempotent)           |
 
+`PATCH /v1/capsules/:id/close`, `POST /v1/context/session-start` and `POST /v1/context/pre-compact` take an optional body. A request with no `Content-Type` has no body and uses the defaults. A JSON `Content-Type` needs a JSON object body, so a JSON `Content-Type` with an empty body is a `400`. Any other `Content-Type` is a `415`.
+
 `POST /v1/context/session-start` takes an optional body `{ maxResults?, scopeIds?, source? }` and returns `{ "additionalContext": string | null }`. `source` is the Claude Code SessionStart `source`. Exactly `"compact"` or `"resume"` appends `## Session Summary` and the latest summary in scope (clamped to 500 UTF-16 units) to the session-start block, which lists each pin once. Any other value, including unknown ones, `null`, a different case or no `source`, returns the session-start block unchanged. `POST /v1/context/pre-compact` (`{ scopeIds? }`) returns the pins and the latest summary for other callers.
 
 #### Keyed generic events
