@@ -792,7 +792,10 @@ fn bind_private_socket(
     // Restore owner bits a restrictive umask stripped from the `mkdir`.
     std::fs::set_permissions(staging.path(), std::fs::Permissions::from_mode(0o700))?;
     // tempfile makes its path absolute; bind through `parent` as given, so a
-    // relative socket path stays relative and short.
+    // relative socket path stays relative and short. This assumes the cwd
+    // does not change before `bind`; if a host thread does change it, bind
+    // fails (no such staging directory there) and the staging dir is still
+    // removed through its absolute path.
     let staged = match staging.path().file_name() {
         Some(name) => parent.join(name).join("s"),
         None => staging.path().join("s"),
