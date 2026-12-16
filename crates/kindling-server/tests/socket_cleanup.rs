@@ -156,3 +156,183 @@ async fn startup_replaces_a_stale_socket() {
     assert!(joined.expect("serve task").is_ok());
     assert!(!cfg.socket_path.exists());
 }
+
+// --- Socket directory permissions (HARDEN-002, #515) ---
+
+use std::os::unix::fs::PermissionsExt;
+
+fn mode(path: &std::path::Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+async fn wait_for_socket(path: &std::path::Path) {
+    for _ in 0..400 {
+        if path
+            .symlink_metadata()
+            .map(|meta| meta.file_type().is_socket())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("daemon socket never appeared at {}", path.display());
+}
+
+/// Serve with the socket in `socket_dir` (a directory the caller supplied),
+/// check it while running, and let it shut down on idle.
+async fn serve_in_caller_dir(dir_mode: u32) {
+    let home = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(caller.path(), std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    let mut cfg = config(home.path(), Duration::from_millis(600));
+    cfg.socket_path = caller.path().join("k.sock");
+
+    let serve_cfg = cfg.clone();
+    let handle = tokio::spawn(async move { serve(serve_cfg).await });
+    wait_for_socket(&cfg.socket_path).await;
+
+    assert_eq!(
+        mode(caller.path()),
+        dir_mode,
+        "the caller's directory keeps its mode"
+    );
+    assert_eq!(mode(&cfg.socket_path), 0o600, "the socket is owner-only");
+    assert_eq!(
+        entries(caller.path()),
+        vec!["k.sock".to_owned()],
+        "no bind directory is left next to the socket"
+    );
+    tokio::net::UnixStream::connect(&cfg.socket_path)
+        .await
+        .expect("the renamed socket accepts connections");
+
+    let joined = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("idle shutdown");
+    assert!(joined.expect("serve task").is_ok());
+    assert_eq!(mode(caller.path()), dir_mode);
+    assert!(
+        entries(caller.path()).is_empty(),
+        "shutdown removes the socket"
+    );
+}
+
+#[tokio::test]
+async fn caller_supplied_0755_directory_keeps_its_mode() {
+    serve_in_caller_dir(0o755).await;
+}
+
+#[tokio::test]
+async fn caller_supplied_sticky_1777_directory_keeps_its_mode() {
+    serve_in_caller_dir(0o1777).await;
+}
+
+#[tokio::test]
+async fn a_directory_kindling_creates_is_0700() {
+    let home = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(caller.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let created = caller.path().join("a").join("b");
+    let mut cfg = config(home.path(), Duration::from_millis(300));
+    cfg.socket_path = created.join("k.sock");
+
+    let serve_cfg = cfg.clone();
+    let handle = tokio::spawn(async move { serve(serve_cfg).await });
+    wait_for_socket(&cfg.socket_path).await;
+    assert_eq!(mode(&created), 0o700);
+    assert_eq!(mode(&caller.path().join("a")), 0o700);
+    assert_eq!(
+        mode(caller.path()),
+        0o755,
+        "an existing ancestor is untouched"
+    );
+    assert_eq!(mode(&cfg.socket_path), 0o600);
+    assert_eq!(entries(&created), vec!["k.sock".to_owned()]);
+
+    let joined = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("idle shutdown");
+    assert!(joined.expect("serve task").is_ok());
+}
+
+#[tokio::test]
+async fn the_kindling_home_is_kept_at_0700() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = config(home.path(), Duration::from_millis(300));
+
+    let serve_cfg = cfg.clone();
+    let handle = tokio::spawn(async move { serve(serve_cfg).await });
+    wait_for_socket(&cfg.socket_path).await;
+    assert_eq!(mode(home.path()), 0o700, "the kindling home stays private");
+    assert_eq!(mode(&cfg.socket_path), 0o600);
+
+    let joined = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("idle shutdown");
+    assert!(joined.expect("serve task").is_ok());
+}
+
+#[tokio::test]
+async fn a_failed_bind_in_a_caller_directory_leaves_nothing_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(caller.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let mut cfg = config(home.path(), Duration::from_millis(200));
+    cfg.socket_path = caller.path().join("k.sock");
+    let marker = b"not-a-socket";
+    std::fs::write(&cfg.socket_path, marker).unwrap();
+
+    let err = serve(cfg.clone())
+        .await
+        .expect_err("startup fails when a regular file occupies the socket path");
+    assert!(matches!(err, ServerError::Io(_)));
+    assert_eq!(std::fs::read(&cfg.socket_path).unwrap(), marker);
+    assert_eq!(mode(caller.path()), 0o1777);
+    assert_eq!(
+        entries(caller.path()),
+        vec!["k.sock".to_owned()],
+        "the bind directory is removed on failure"
+    );
+}
+
+#[tokio::test]
+async fn a_symlink_at_the_socket_path_is_left_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let caller = tempfile::tempdir().unwrap();
+    let target = caller.path().join("target");
+    std::fs::write(&target, b"victim").unwrap();
+    let mut cfg = config(home.path(), Duration::from_millis(200));
+    cfg.socket_path = caller.path().join("k.sock");
+    std::os::unix::fs::symlink(&target, &cfg.socket_path).unwrap();
+
+    let err = serve(cfg.clone())
+        .await
+        .expect_err("startup fails when a symlink occupies the socket path");
+    assert!(matches!(err, ServerError::Io(_)));
+    assert_eq!(
+        std::fs::read_link(&cfg.socket_path).unwrap(),
+        target,
+        "the symlink is not replaced"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"victim");
+    assert_eq!(
+        entries(caller.path()),
+        vec!["k.sock".to_owned(), "target".to_owned()],
+        "the bind directory is removed on failure"
+    );
+}
