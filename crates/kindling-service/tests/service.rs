@@ -431,32 +431,59 @@ fn close_capsule_without_generate_summary_stores_no_digest() {
     assert!(svc.get_latest_summary(&capsule).unwrap().is_none());
 }
 
-/// The digest masks secrets with the service-boundary rules even when an
-/// observation reached the store unmasked (here written straight to the
-/// store, as an import of an old bundle could).
+/// Write `observation` straight to the store and link it to `capsule`,
+/// skipping the service boundary's cleanup, as an import can.
+fn insert_unsanitized(
+    svc: &KindlingService,
+    capsule: &str,
+    observation: kindling_types::Observation,
+) {
+    let id = observation.id.clone();
+    svc.store()
+        .insert_observation(&observation)
+        .expect("insert raw");
+    svc.store()
+        .attach_observation_to_capsule(capsule, &id)
+        .expect("attach");
+}
+
+fn raw_observation(
+    id: &str,
+    kind: ObservationKind,
+    content: &str,
+    provenance: serde_json::Value,
+    session: &str,
+) -> kindling_types::Observation {
+    kindling_types::Observation {
+        id: id.to_string(),
+        kind,
+        content: content.to_string(),
+        provenance: provenance.as_object().cloned().unwrap(),
+        ts: 1,
+        scope_ids: session_scope(session),
+        redacted: false,
+    }
+}
+
+/// The digest applies the service boundary's content cleanup to every line,
+/// so an observation that reached the store without it (written straight to
+/// the store here, as an import could) is masked in the digest: secrets.
 #[test]
 fn close_capsule_digest_masks_secrets() {
     let svc = service();
     let capsule = open_session(&svc, "dg5");
     let raw = "deploy with sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz1234 now";
-    let observation = kindling_types::Observation {
-        id: "raw-secret".to_string(),
-        kind: ObservationKind::Message,
-        content: raw.to_string(),
-        provenance: serde_json::json!({"role": "user"})
-            .as_object()
-            .cloned()
-            .unwrap(),
-        ts: 1,
-        scope_ids: session_scope("dg5"),
-        redacted: false,
-    };
-    svc.store()
-        .insert_observation(&observation)
-        .expect("insert raw");
-    svc.store()
-        .attach_observation_to_capsule(&capsule, "raw-secret")
-        .expect("attach");
+    insert_unsanitized(
+        &svc,
+        &capsule,
+        raw_observation(
+            "raw-secret",
+            ObservationKind::Message,
+            raw,
+            serde_json::json!({"role": "user"}),
+            "dg5",
+        ),
+    );
     close_with_digest(&svc, &capsule);
 
     let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
@@ -472,6 +499,59 @@ fn close_capsule_digest_masks_secrets() {
         "{}",
         summary.content
     );
+}
+
+/// The same cleanup strips URL credentials and scrubs command variable
+/// assignments, matching what the boundary stores for the same content.
+#[test]
+fn close_capsule_digest_strips_url_credentials_and_command_assignments() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg8");
+    insert_unsanitized(
+        &svc,
+        &capsule,
+        raw_observation(
+            "raw-url",
+            ObservationKind::Message,
+            "clone https://alice:hunter2@git.example.com/repo.git?token=sekrit",
+            serde_json::json!({"role": "user"}),
+            "dg8",
+        ),
+    );
+    insert_unsanitized(
+        &svc,
+        &capsule,
+        raw_observation(
+            "raw-cmd",
+            ObservationKind::Command,
+            "Tool: Bash\n\n$ NPM_TOKEN=abc123secretvalue npm publish",
+            serde_json::json!({"toolName": "Bash", "exitCode": 1}),
+            "dg8",
+        ),
+    );
+    close_with_digest(&svc, &capsule);
+
+    let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
+    for leaked in ["alice", "hunter2", "sekrit", "abc123secretvalue"] {
+        assert!(
+            !summary.content.contains(leaked),
+            "{leaked} in {}",
+            summary.content
+        );
+    }
+    assert!(
+        summary
+            .content
+            .contains("- $ NPM_TOKEN=[REDACTED] npm publish (exit 1)"),
+        "{}",
+        summary.content
+    );
+    assert!(
+        summary.content.contains("git.example.com/repo.git"),
+        "{}",
+        summary.content
+    );
+    assert_eq!(summary.evidence_refs, ["raw-cmd", "raw-url"]);
 }
 
 /// A capsule holding a forgotten observation: the digest leaves it out, and

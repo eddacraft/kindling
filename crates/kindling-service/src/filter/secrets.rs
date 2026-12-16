@@ -104,23 +104,30 @@ pub fn mask_secrets_with_evidence(content: &str) -> (String, RedactionEvidence) 
 /// the combined [`RedactionEvidence`] produced by secret masking across those
 /// fields.
 pub fn sanitize_observation_with_evidence(observation: &mut Observation) -> RedactionEvidence {
-    let sanitize_cmd = observation.kind == ObservationKind::Command
-        || observation.content.starts_with("$ ")
-        || observation.content.contains("\n\n$ ");
-
     let (_, mut redaction) = mask_secrets_with_evidence(&observation.content);
-    let url_clean = sanitize_urls_in_text(&observation.content);
-    let cmd_clean = if sanitize_cmd {
-        sanitize_command_assignments(&url_clean)
-    } else {
-        url_clean
-    };
-    observation.content = mask_secrets(&cmd_clean);
+    observation.content = sanitize_observation_content(&observation.content, observation.kind);
 
     observation.provenance = sanitize_provenance_map(&observation.provenance, &mut redaction);
     observation.scope_ids = sanitize_scope_ids(&observation.scope_ids, &mut redaction);
 
     redaction
+}
+
+/// The content pass of [`sanitize_observation_with_evidence`]: URL
+/// credentials, query strings and fragments are stripped; for a `command`
+/// observation, or text that shows a `$ ` command line, shell variable
+/// assignments are scrubbed; then secrets are masked. The closing digest
+/// (SUMM-002) runs every line's source text through this too.
+pub(crate) fn sanitize_observation_content(content: &str, kind: ObservationKind) -> String {
+    let sanitize_cmd =
+        kind == ObservationKind::Command || content.starts_with("$ ") || content.contains("\n\n$ ");
+    let url_clean = sanitize_urls_in_text(content);
+    let cmd_clean = if sanitize_cmd {
+        sanitize_command_assignments(&url_clean)
+    } else {
+        url_clean
+    };
+    mask_secrets(&cmd_clean)
 }
 
 fn merge_evidence(target: &mut RedactionEvidence, other: RedactionEvidence) {

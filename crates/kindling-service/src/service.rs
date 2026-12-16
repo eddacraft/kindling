@@ -44,7 +44,8 @@ pub struct OpenCapsuleOptions {
 ///   and no evidence refs.
 /// - `summary_content` absent: a deterministic, model-free digest of the
 ///   capsule's unredacted observations (files touched, failed commands,
-///   errors, recent prompts, subagent results), secret-masked and bounded, with
+///   errors, recent prompts, subagent results), cleaned as at the service
+///   boundary and bounded, with
 ///   `evidence_refs` naming the observations it used and a fixed confidence of
 ///   `0.5` (`confidence` is ignored). Nothing is stored when the digest would
 ///   be empty.

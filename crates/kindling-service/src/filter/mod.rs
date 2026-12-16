@@ -24,6 +24,7 @@ pub use rules::{
     DetectorRuleSpec, SecretDetectionHit, GENERIC_EVENT_DETECTOR_VERSION, GENERIC_EVENT_V1_RULES,
     OBSERVATION_MASKING_RULES,
 };
+pub(crate) use secrets::sanitize_observation_content;
 pub use secrets::{
     contains_secrets, mask_secrets, mask_secrets_with_evidence, sanitize_observation_with_evidence,
     sanitize_url,

@@ -17,17 +17,23 @@
 //! 5. **Subagent results**: `node_end` observations, at most
 //!    [`MAX_SUBAGENT_RESULTS`].
 //!
-//! Each section keeps its most recent entries, listed oldest first. Each line
-//! is whitespace-collapsed, secret-masked with the service-boundary rules
-//! ([`mask_secrets`]) and only then cut to a per-line limit, so a cut never
-//! leaves half a secret unmasked. The whole digest stays within
-//! [`MAX_DIGEST_CHARS`]; lines that would pass it are dropped, last section
-//! first. Redacted observations are skipped.
+//! Each section keeps its most recent entries, listed oldest first. Every
+//! source text goes through the service boundary's content cleanup
+//! ([`sanitize_observation_content`]: URL credentials, query strings and
+//! fragments stripped, shell variable assignments scrubbed in commands,
+//! secrets masked), so an observation that reached the store without it (an
+//! import, a direct store write) is cleaned too. Each line is then
+//! whitespace-collapsed, cleaned again and only then cut to a per-line limit,
+//! so a cut never leaves half a secret behind. The whole digest stays within
+//! [`MAX_DIGEST_CHARS`]: sections fill the budget in order, and a section that
+//! does not fit keeps its newest lines and drops its oldest. `evidence_refs`
+//! names exactly the observations whose lines were written. Redacted
+//! observations are skipped.
 
 use kindling_types::{Id, Observation, ObservationKind};
 use serde_json::Value;
 
-use crate::filter::mask_secrets;
+use crate::filter::sanitize_observation_content;
 
 /// Confidence recorded on a digest: a fixed value that marks derived text.
 pub const DIGEST_CONFIDENCE: f64 = 0.5;
@@ -68,7 +74,15 @@ struct Line<'a> {
 /// Build the digest from `observations`, given in capsule order (oldest
 /// first). Returns `None` when no section has an entry, so nothing is stored.
 pub fn build_digest(observations: &[Observation]) -> Option<Digest> {
-    let live: Vec<&Observation> = observations.iter().filter(|o| !o.redacted).collect();
+    let cleaned: Vec<Observation> = observations
+        .iter()
+        .filter(|o| !o.redacted)
+        .map(|o| Observation {
+            content: sanitize_observation_content(&o.content, o.kind),
+            ..o.clone()
+        })
+        .collect();
+    let live: Vec<&Observation> = cleaned.iter().collect();
 
     let sections: [(&str, Vec<Line<'_>>); 5] = [
         ("Files touched", files_touched(&live)),
@@ -81,28 +95,34 @@ pub fn build_digest(observations: &[Observation]) -> Option<Digest> {
     let mut content = String::from(HEADER);
     let mut evidence_refs: Vec<Id> = Vec::new();
     let mut any = false;
+    let mut used = content.chars().count();
     for (title, lines) in sections {
-        let mut wrote_title = false;
-        for line in lines {
-            let entry = format!("- {}", line.text);
-            let heading = if wrote_title {
-                String::new()
-            } else {
-                format!("\n\n{title}:")
-            };
-            let added = heading.chars().count() + 1 + entry.chars().count();
-            if content.chars().count() + added > MAX_DIGEST_CHARS {
+        // Fill the remaining budget from the newest line backwards, so a cut
+        // drops the section's oldest lines; then write them oldest first.
+        let heading = format!("\n\n{title}:");
+        let mut cost = heading.chars().count();
+        let mut keep = 0;
+        for line in lines.iter().rev() {
+            let next = cost + 3 + line.text.chars().count(); // "\n- " + text
+            if used + next > MAX_DIGEST_CHARS {
                 break;
             }
-            content.push_str(&heading);
-            content.push('\n');
-            content.push_str(&entry);
-            wrote_title = true;
-            any = true;
+            cost = next;
+            keep += 1;
+        }
+        if keep == 0 {
+            continue;
+        }
+        content.push_str(&heading);
+        for line in &lines[lines.len() - keep..] {
+            content.push_str("\n- ");
+            content.push_str(&line.text);
             if !evidence_refs.contains(line.source) {
                 evidence_refs.push(line.source.clone());
             }
         }
+        used += cost;
+        any = true;
     }
 
     any.then_some(Digest {
@@ -124,7 +144,7 @@ fn files_touched<'a>(live: &[&'a Observation]) -> Vec<Line<'a>> {
     last_n(latest, MAX_FILES)
         .into_iter()
         .map(|(path, source)| Line {
-            text: clean(&path, SHORT_LINE_CHARS),
+            text: clean(&path, ObservationKind::FileDiff, SHORT_LINE_CHARS),
             source,
         })
         .collect()
@@ -150,7 +170,7 @@ fn failed_commands<'a>(live: &[&'a Observation]) -> Vec<Line<'a>> {
                 _ => command.to_string(),
             };
             Some(Line {
-                text: clean(&text, SHORT_LINE_CHARS),
+                text: clean(&text, ObservationKind::Command, SHORT_LINE_CHARS),
                 source: &obs.id,
             })
         })
@@ -180,7 +200,7 @@ fn errors<'a>(live: &[&'a Observation]) -> Vec<Line<'a>> {
                 _ => return None,
             };
             Some(Line {
-                text: clean(&text, SHORT_LINE_CHARS),
+                text: clean(&text, obs.kind, SHORT_LINE_CHARS),
                 source: &obs.id,
             })
         })
@@ -196,7 +216,7 @@ fn recent_prompts<'a>(live: &[&'a Observation]) -> Vec<Line<'a>> {
                 && o.provenance.get("role").and_then(Value::as_str) == Some("user")
         })
         .map(|obs| Line {
-            text: clean(&obs.content, LONG_LINE_CHARS),
+            text: clean(&obs.content, ObservationKind::Message, LONG_LINE_CHARS),
             source: &obs.id,
         })
         .collect();
@@ -208,7 +228,7 @@ fn subagent_results<'a>(live: &[&'a Observation]) -> Vec<Line<'a>> {
         .iter()
         .filter(|o| o.kind == ObservationKind::NodeEnd)
         .map(|obs| Line {
-            text: clean(&obs.content, LONG_LINE_CHARS),
+            text: clean(&obs.content, ObservationKind::NodeEnd, LONG_LINE_CHARS),
             source: &obs.id,
         })
         .collect();
@@ -250,10 +270,11 @@ fn last_n<T>(mut items: Vec<T>, n: usize) -> Vec<T> {
     items
 }
 
-/// Collapse whitespace, mask secrets, then cut to `max_chars` characters.
-fn clean(text: &str, max_chars: usize) -> String {
+/// Collapse whitespace, apply the boundary content cleanup (as `kind`), then
+/// cut to `max_chars` characters.
+fn clean(text: &str, kind: ObservationKind, max_chars: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let masked = mask_secrets(&collapsed);
+    let masked = sanitize_observation_content(&collapsed, kind);
     if masked.chars().count() <= max_chars {
         return masked;
     }
@@ -431,25 +452,89 @@ mod tests {
                 &format!("f{i:03}"),
                 ObservationKind::FileDiff,
                 "",
-                json!({"filePath": format!("src/{}/{i}.rs", "d".repeat(150))}),
+                json!({"filePath": format!("src/{}/file{i:03}.rs", "d".repeat(150))}),
             ));
             observations.push(obs(
                 &format!("p{i:03}"),
                 ObservationKind::Message,
-                &"word ".repeat(200),
+                &format!("prompt{i:03} {}", "word ".repeat(200)),
                 json!({"role": "user"}),
             ));
         }
         let digest = build_digest(&observations).expect("digest");
         assert!(digest.content.chars().count() <= MAX_DIGEST_CHARS);
-        let files = digest.evidence_refs.iter().filter(|id| id.starts_with('f'));
-        assert!(files.count() <= MAX_FILES);
-        let prompts = digest.evidence_refs.iter().filter(|id| id.starts_with('p'));
-        assert!(prompts.count() <= MAX_PROMPTS);
-        // Every evidence id names a line actually in the digest.
-        assert!(digest.content.contains("199.rs"));
         for line in digest.content.lines().filter(|l| l.starts_with("- ")) {
             assert!(line.chars().count() <= LONG_LINE_CHARS + 2, "{line}");
         }
+
+        // The section caps keep the newest entries: files 180..=199 and at
+        // most prompts 195..=199.
+        let files: Vec<String> = (180..200).map(|i| format!("f{i:03}")).collect();
+        assert_eq!(&digest.evidence_refs[..MAX_FILES], files.as_slice());
+        // The character budget then cuts the prompts section from its oldest
+        // end, so the newest prompt is kept.
+        let prompts = &digest.evidence_refs[MAX_FILES..];
+        assert!(
+            !prompts.is_empty() && prompts.len() < MAX_PROMPTS,
+            "{prompts:?}"
+        );
+        assert_eq!(prompts.last().map(String::as_str), Some("p199"));
+        assert_eq!(digest.evidence_refs.len(), MAX_FILES + prompts.len());
+
+        // evidence_refs names exactly the observations whose lines appear.
+        for i in 0..200 {
+            for (id, marker) in [
+                (format!("f{i:03}"), format!("file{i:03}.rs")),
+                (format!("p{i:03}"), format!("prompt{i:03}")),
+            ] {
+                assert_eq!(
+                    digest.evidence_refs.contains(&id),
+                    digest.content.contains(&marker),
+                    "{id} in evidence iff {marker} in the digest"
+                );
+            }
+        }
+    }
+
+    /// Observations stored without the service-boundary cleanup (an import,
+    /// a direct store write) are cleaned in the digest: URL credentials and
+    /// queries are stripped and command assignments scrubbed, as at the
+    /// boundary.
+    #[test]
+    fn lines_get_the_boundary_url_and_command_cleanup() {
+        let digest = build_digest(&[
+            obs(
+                "c1",
+                ObservationKind::Command,
+                "Tool: Bash\n\n$ GITHUB_TOKEN=abc123secretvalue cargo publish",
+                json!({"toolName": "Bash", "exitCode": 1}),
+            ),
+            obs(
+                "p1",
+                ObservationKind::Message,
+                "fetch https://alice:hunter2@example.com/repo?key=sekrit please",
+                json!({"role": "user"}),
+            ),
+        ])
+        .expect("digest");
+        for leaked in ["abc123secretvalue", "alice", "hunter2", "sekrit"] {
+            assert!(
+                !digest.content.contains(leaked),
+                "{leaked} in {}",
+                digest.content
+            );
+        }
+        assert!(
+            digest
+                .content
+                .contains("$ GITHUB_TOKEN=[REDACTED] cargo publish (exit 1)"),
+            "{}",
+            digest.content
+        );
+        assert!(
+            digest.content.contains("example.com/repo"),
+            "{}",
+            digest.content
+        );
     }
 }

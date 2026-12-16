@@ -153,8 +153,9 @@ Retrieval results are organized in a **three-tier structure**:
 **Closing digest.** When a capsule closes with `generateSummary` and no
 `summaryContent`, the stored summary is a deterministic digest of the
 capsule's unredacted observations: files touched, failed commands, errors,
-recent user prompts and subagent results, in that order, secret-masked and
-bounded to 4,000 characters. Its `evidenceRefs` list the observations it
+recent user prompts and subagent results, in that order, cleaned as at the
+service boundary (secrets, URL credentials and command variable values
+masked) and bounded to 4,000 characters. Its `evidenceRefs` list the observations it
 quotes and its `confidence` is always `0.5`, which marks derived text. The
 Claude Code `SessionEnd` hook requests one, so a Claude Code session's digest
 becomes the next session's current summary. See
