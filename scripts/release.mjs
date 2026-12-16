@@ -1656,18 +1656,8 @@ export function checkOwnerAuthorization(record, check) {
   const name = 'owner_authorization';
   check.binding(record, name);
   check.timestamp(record, 'authorized_at', name, true);
-  const authorizedBy = check.nonPlaceholderString(
-    record,
-    'authorized_by',
-    name,
-    'maintainer',
-  );
-  check.nonPlaceholderString(
-    record,
-    'reference',
-    name,
-    'a protected owner-authorization record',
-  );
+  const authorizedBy = check.nonPlaceholderString(record, 'authorized_by', name, 'maintainer');
+  check.nonPlaceholderString(record, 'reference', name, 'a protected owner-authorization record');
   const decision = get(record, 'decision');
   if (decision === 'hold') {
     const holdReasonRaw = get(record, 'hold_reason');
