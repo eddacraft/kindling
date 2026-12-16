@@ -392,6 +392,143 @@ fn embedded_pin_with_explicit_db_is_scoped_to_the_project() {
     );
 }
 
+/// Make the workspace daemon open `root`'s routed database with one untimed
+/// capsule lookup, as a hook's first request would. SessionStart caps each
+/// request at 3 s, and a fresh daemon opens a project's database on its first
+/// request, so an unwarmed hook could race that open on a loaded runner (#631).
+#[cfg(unix)]
+async fn warm_project(ws: &Workspace, root: &Path) {
+    let mut config = kindling_client::ClientConfig::defaults().expect("client config");
+    config.socket_path = ws.kindling_home().join("kindling.sock");
+    config.project_root = root_str(root);
+    config.spawn = kindling_client::Spawner::custom(|| {
+        Err(std::io::Error::other("pin_scope: never spawn a daemon"))
+    });
+    kindling_client::Client::with_config(config)
+        .get_open_capsule("warm-up")
+        .await
+        .expect("warm the project database");
+}
+
+/// Embedded with `--db` set to each project's routed database (the plugin's
+/// `/kindling:memory-pin` shape), with a daemon serving the hooks: the real
+/// SessionStart hook injects the pin in its own project and not in the other.
+///
+/// With `daemon_opened_first`, the daemon already holds both databases open
+/// when the embedded CLI writes, so the hook must see a write made by another
+/// process rather than a stale view.
+#[cfg(unix)]
+async fn embedded_pin_reaches_session_start(daemon_opened_first: bool) {
+    let ws = Workspace::new();
+    let daemon = start_daemon(&ws).await;
+    let ws = std::sync::Arc::new(ws);
+    if daemon_opened_first {
+        warm_project(&ws, &ws.alpha).await;
+        warm_project(&ws, &ws.beta).await;
+        // Serve alpha's session-start context once before the write, so any
+        // view the daemon could keep from that request already exists.
+        let before = tokio::task::spawn_blocking({
+            let ws = ws.clone();
+            move || ws.session_start_context(&ws.alpha, "alpha-before")
+        })
+        .await
+        .unwrap();
+        assert!(
+            !before.contains("keep the embedded decision"),
+            "no pin exists before the embedded write, got: {before:?}"
+        );
+    }
+
+    let alpha_db = kindling_store::project_db_path(&ws.kindling_home(), &root_str(&ws.alpha));
+    let beta_db = kindling_store::project_db_path(&ws.kindling_home(), &root_str(&ws.beta));
+    let (pin, beta_log) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        let (alpha_db, beta_db) = (alpha_db.clone(), beta_db.clone());
+        move || {
+            let alpha_db = alpha_db.to_str().unwrap();
+            let beta_db = beta_db.to_str().unwrap();
+            let log = ws.run(
+                &ws.alpha,
+                &["log", "alpha decision", "--db", alpha_db, "--json"],
+            );
+            assert_success(&log);
+            let obs_id = json_stdout(&log)["id"].as_str().unwrap().to_string();
+            let pin = ws.run(
+                &ws.alpha,
+                &[
+                    "pin",
+                    "observation",
+                    &obs_id,
+                    "--note",
+                    "keep the embedded decision",
+                    "--db",
+                    alpha_db,
+                    "--json",
+                ],
+            );
+            // Something in beta too, so beta's injection is not empty merely
+            // because beta has no memory at all.
+            let beta_log = ws.run(&ws.beta, &["log", "beta work", "--db", beta_db]);
+            (pin, beta_log)
+        }
+    })
+    .await
+    .unwrap();
+    assert_success(&pin);
+    assert_success(&beta_log);
+    assert_eq!(
+        json_stdout(&pin)["scopeIds"]["repoId"],
+        json!(root_str(&ws.alpha))
+    );
+
+    if !daemon_opened_first {
+        warm_project(&ws, &ws.alpha).await;
+        warm_project(&ws, &ws.beta).await;
+    }
+    let (alpha_ctx, beta_ctx) = tokio::task::spawn_blocking({
+        let ws = ws.clone();
+        move || {
+            (
+                ws.session_start_context(&ws.alpha, "alpha-next"),
+                ws.session_start_context(&ws.beta, "beta-next"),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    daemon.abort();
+    let _ = daemon.await;
+
+    assert!(
+        alpha_ctx.contains("## Pinned Items") && alpha_ctx.contains("keep the embedded decision"),
+        "alpha's session start should inject the embedded pin, got: {alpha_ctx:?}"
+    );
+    assert!(
+        beta_ctx.contains("beta work"),
+        "beta's session start should inject beta's own memory, got: {beta_ctx:?}"
+    );
+    assert!(
+        !beta_ctx.contains("Pinned Items") && !beta_ctx.contains("keep the embedded decision"),
+        "beta's session start must not inject alpha's pin, got: {beta_ctx:?}"
+    );
+}
+
+/// The embedded CLI creates each project's routed database before the daemon
+/// opens it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_pin_in_the_routed_db_is_injected_by_session_start() {
+    embedded_pin_reaches_session_start(false).await;
+}
+
+/// The daemon already holds each project's database open when the embedded
+/// CLI writes the pin.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_pin_written_while_the_daemon_holds_the_db_is_injected() {
+    embedded_pin_reaches_session_start(true).await;
+}
+
 /// Over the daemon from a subdirectory: the pin is scoped to the repository
 /// root, not the subdirectory, so the root's session start injects it.
 #[cfg(unix)]
