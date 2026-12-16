@@ -1458,45 +1458,71 @@ const NO_BODY_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/observations/{id}/forget"),
 ];
 
-/// Collect `(METHOD, path)` for every `.route(` call in a source file.
+/// Collect `(METHOD, path)` for every method on every `.route(` call in a
+/// source file, chained methods (`post(a).get(b)`) included.
 fn declared_routes(source: &str) -> Vec<(String, String)> {
     let mut routes = Vec::new();
     for (start, _) in source.match_indices(".route(") {
         let rest = &source[start + ".route(".len()..];
-        let open = rest.find('"').expect("route path literal");
-        let close = open + 1 + rest[open + 1..].find('"').expect("closing quote");
-        let path = rest[open + 1..close].to_string();
-        let after = &rest[close..];
-        let method = ["get", "post", "patch", "delete", "put"]
-            .iter()
-            .filter_map(|m| {
-                after
-                    .match_indices(&format!("{m}("))
-                    .find(|(i, _)| {
-                        *i == 0
-                            || !after.as_bytes()[i - 1].is_ascii_alphanumeric()
-                                && after.as_bytes()[i - 1] != b'_'
-                    })
-                    .map(|(i, _)| (i, m.to_ascii_uppercase()))
+        // The argument list runs to the matching close paren.
+        let mut depth = 1;
+        let end = rest
+            .char_indices()
+            .find(|&(_, ch)| {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
             })
-            .min()
-            .expect("route method")
-            .1;
-        routes.push((method, path));
+            .expect("closing paren")
+            .0;
+        let args = &rest[..end];
+        let open = args.find('"').expect("route path literal");
+        let close = open + 1 + args[open + 1..].find('"').expect("closing quote");
+        let path = args[open + 1..close].to_string();
+        let after = &args[close..];
+        let mut methods = 0;
+        for method in [
+            "get", "post", "patch", "delete", "put", "head", "options", "any",
+        ] {
+            for (i, _) in after.match_indices(&format!("{method}(")) {
+                let prev = i.checked_sub(1).map(|j| after.as_bytes()[j]);
+                if prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_') {
+                    routes.push((method.to_ascii_uppercase(), path.clone()));
+                    methods += 1;
+                }
+            }
+        }
+        assert!(methods > 0, "no method found for route {path}");
     }
     routes
 }
 
 /// GH-301 guard: every route the router declares is either in a body-route
 /// table (and so covered by an array-body test) or in the explicit no-body
-/// list. A new route fails here until it is placed in one of them.
+/// list. A new route fails here until it is placed in one of them. Routes
+/// added any other way (`route_service`, `nest`, another `merge`) fail too.
 #[test]
 fn every_route_is_in_a_body_table_or_the_no_body_list() {
     let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src/");
     let lib = std::fs::read_to_string(format!("{src}lib.rs")).unwrap();
     let generic = std::fs::read_to_string(format!("{src}generic_events.rs")).unwrap();
     let build_router = &lib[lib.find("pub fn build_router").expect("build_router")..];
-    let build_router = &build_router[..build_router.find(".layer(").expect("router layers")];
+    let build_router = &build_router[..build_router.find("\n}\n").expect("end of build_router")];
+
+    for source in [build_router, generic.as_str()] {
+        for form in [".route_service(", ".nest(", ".nest_service(", ".fallback("] {
+            assert!(!source.contains(form), "unguarded router form {form}");
+        }
+    }
+    assert_eq!(
+        build_router.matches(".merge(").count(),
+        1,
+        "only generic_events::routes() may be merged"
+    );
+    assert!(build_router.contains(".merge(generic_events::routes())"));
 
     let mut declared = declared_routes(build_router);
     declared.extend(declared_routes(&generic));
