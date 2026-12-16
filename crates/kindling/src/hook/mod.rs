@@ -694,7 +694,9 @@ async fn open_capsule_id(
     lookup
 }
 
-/// SessionEnd: close the session's open capsule. No-op (success) when the
+/// SessionEnd: close the session's open capsule with a summary: the payload's
+/// `summary` when present, otherwise the service's digest of the capsule's
+/// observations. No-op (success) when the
 /// payload has no session id or no capsule is open. Only this session's
 /// capsule is closed, so concurrent sessions in the project are unaffected.
 ///
@@ -720,12 +722,12 @@ async fn session_end(input: &HookInput, client: &Client) -> Result<Option<String
         return Ok(None);
     };
 
-    // The daemon's close body takes `generate_summary` + `summary_content`;
-    // store a summary only when the caller supplied one.
-    let summary = input.summary.clone();
+    // Always ask for a summary. A `summary` in the payload is stored as given;
+    // Claude Code sends none, so the service builds the deterministic digest
+    // of the capsule's observations instead (SUMM-002, #348).
     let body = CloseCapsuleBody {
-        generate_summary: Some(summary.is_some()),
-        summary_content: summary,
+        generate_summary: Some(true),
+        summary_content: input.summary.clone(),
         confidence: None,
     };
     client.close_capsule(&capsule.id, body).await?;

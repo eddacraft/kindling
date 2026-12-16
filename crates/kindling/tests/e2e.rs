@@ -808,6 +808,122 @@ async fn session_end_stores_a_supplied_summary() {
     daemon.join().await;
 }
 
+/// SUMM-002 (#348): Claude Code's SessionEnd payload carries no summary, so
+/// session-end asks the service for the digest of the session's observations.
+/// It becomes the scope's current summary, and the next resumed session's
+/// SessionStart injects it.
+#[tokio::test]
+async fn session_end_without_summary_stores_a_digest_that_resume_injects() {
+    let daemon = Daemon::start().await;
+    let ctx = |extra: Value| {
+        let mut v = json!({ "session_id": SESSION, "cwd": REPO_ROOT });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    };
+
+    let (ok, _) = daemon
+        .run_hook("session-start", &ctx(json!({ "source": "startup" })))
+        .await;
+    assert!(ok);
+    let events = [
+        (
+            "user-prompt-submit",
+            json!({ "prompt": "fix the flaky parser test" }),
+        ),
+        (
+            "post-tool-use",
+            json!({
+                "tool_name": "Edit", "tool_use_id": "toolu_edit",
+                "tool_input": { "file_path": "/repo/src/parser.rs", "old_string": "a", "new_string": "b" }
+            }),
+        ),
+        (
+            "post-tool-use",
+            json!({
+                "tool_name": "Bash", "tool_use_id": "toolu_bash",
+                "tool_input": { "command": "cargo test -p parser" },
+                "tool_response": { "stdout": "", "stderr": "1 failed", "exitCode": 101 }
+            }),
+        ),
+        (
+            "subagent-stop",
+            json!({ "agent_type": "Explore", "last_assistant_message": "parser.rs owns the tokenizer" }),
+        ),
+    ];
+    for (hook, extra) in events {
+        let (ok, _) = daemon.run_hook(hook, &ctx(extra)).await;
+        assert!(ok, "{hook} exits 0");
+    }
+
+    // The documented SessionEnd payload: no summary field.
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-end",
+            &ctx(json!({ "hook_event_name": "SessionEnd", "reason": "prompt_input_exit" })),
+        )
+        .await;
+    assert!(ok, "session-end exits 0");
+    assert!(stdout.is_empty());
+
+    let store = daemon.open_store();
+    let capsule = &capsules_for(&store, SESSION)[0];
+    assert_eq!(capsule.status, CapsuleStatus::Closed);
+    let summary = store
+        .get_latest_summary_for_capsule(&capsule.id)
+        .expect("get summary")
+        .expect("a digest is stored");
+    assert_eq!(summary.confidence, 0.5);
+    for needle in [
+        "Session digest",
+        "Files touched:\n- /repo/src/parser.rs",
+        "Failed commands:\n- $ cargo test -p parser (exit 101)",
+        "Recent prompts:\n- fix the flaky parser test",
+        "Subagent results:\n- Subagent: Explore Output: parser.rs owns the tokenizer",
+    ] {
+        assert!(
+            summary.content.contains(needle),
+            "{needle:?} in {}",
+            summary.content
+        );
+    }
+    let attached = store
+        .get_capsule(&capsule.id)
+        .expect("get capsule")
+        .expect("capsule")
+        .observation_ids;
+    assert_eq!(summary.evidence_refs.len(), 4, "{summary:?}");
+    assert!(
+        summary.evidence_refs.iter().all(|id| attached.contains(id)),
+        "evidence refs {:?} are the capsule's observations {attached:?}",
+        summary.evidence_refs
+    );
+
+    // The next session in the project resumes and gets the digest injected.
+    let (ok, stdout) = daemon
+        .run_hook(
+            "session-start",
+            &json!({ "session_id": "next", "cwd": REPO_ROOT, "source": "resume" }).to_string(),
+        )
+        .await;
+    assert!(ok);
+    let v: Value = serde_json::from_str(&stdout).expect("stdout is JSON");
+    let injected = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext string");
+    assert!(
+        injected.contains("## Session Summary\nSession digest"),
+        "digest injected: {injected}"
+    );
+    assert!(
+        injected.contains("cargo test -p parser (exit 101)"),
+        "{injected}"
+    );
+
+    daemon.join().await;
+}
+
 /// A repeated SessionStart for a session whose capsule is still open (compact,
 /// resume) reuses it. After session-end, a resumed session gets a new capsule:
 /// a capsule never reopens.

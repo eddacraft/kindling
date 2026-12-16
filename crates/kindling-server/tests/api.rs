@@ -756,6 +756,70 @@ async fn session_start_context_empty_returns_null() {
     assert!(resp.json()["additionalContext"].is_null());
 }
 
+/// SUMM-002: over the daemon, `generateSummary` without `summaryContent`
+/// stores the same closing digest as the embedded service, with evidence refs
+/// and confidence 0.5.
+#[tokio::test]
+async fn close_with_generate_summary_and_no_content_stores_a_digest() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    let scope = json!({ "sessionId": "digest" });
+    let resp = c
+        .send(
+            "POST",
+            "/v1/capsules",
+            Some(PROJECT_A),
+            Some(json!({ "kind": "session", "intent": "work", "scopeIds": scope })),
+        )
+        .await;
+    let capsule_id = resp.json()["id"].as_str().unwrap().to_string();
+    let resp = c
+        .send(
+            "POST",
+            "/v1/observations",
+            Some(PROJECT_A),
+            Some(json!({
+                "kind": "message",
+                "content": "tidy the release notes",
+                "provenance": { "role": "user" },
+                "scopeIds": scope,
+                "capsuleId": capsule_id,
+            })),
+        )
+        .await;
+    let obs_id = resp.json()["id"].as_str().unwrap().to_string();
+
+    let resp = c
+        .send(
+            "PATCH",
+            &format!("/v1/capsules/{capsule_id}/close"),
+            Some(PROJECT_A),
+            Some(json!({ "generateSummary": true })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+
+    let resp = c
+        .send(
+            "POST",
+            "/v1/retrieve",
+            Some(PROJECT_A),
+            Some(json!({ "query": "release", "scopeIds": scope })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    let summary = &resp.json()["currentSummary"];
+    assert_eq!(
+        summary["content"],
+        "Session digest (built by kindling from this capsule's observations; not model-written)\n\
+         \n\
+         Recent prompts:\n\
+         - tidy the release notes"
+    );
+    assert_eq!(summary["evidenceRefs"], json!([obs_id]));
+    assert_eq!(summary["confidence"], json!(0.5));
+}
+
 #[tokio::test]
 async fn pre_compact_context_exact_markdown() {
     let daemon = TestDaemon::start().await;

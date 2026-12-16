@@ -657,6 +657,34 @@ impl SqliteKindlingStore {
             .transpose()
     }
 
+    /// Non-redacted observations linked to `capsule_id`, in capsule order
+    /// (`capsule_observations.seq` ascending), keeping only the most recent
+    /// `limit` links. Used to build the closing digest (SUMM-002).
+    pub fn capsule_observations_recent(
+        &self,
+        capsule_id: &str,
+        limit: u32,
+    ) -> StoreResult<Vec<Observation>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, content, provenance, ts, scope_ids, redacted FROM (
+               SELECT o.id, o.kind, o.content, o.provenance, o.ts, o.scope_ids,
+                      o.redacted, co.seq
+                 FROM capsule_observations co
+                 JOIN observations o ON o.id = co.observation_id
+                WHERE co.capsule_id = ?1 AND o.redacted = 0
+                ORDER BY co.seq DESC, o.id DESC
+                LIMIT ?2
+             )
+             ORDER BY seq ASC, id ASC",
+        )?;
+        let rows = stmt.query_map((capsule_id, i64::from(limit)), RawObservation::from_row)?;
+        rows.map(|row| {
+            row.map_err(StoreError::from)
+                .and_then(RawObservation::into_observation)
+        })
+        .collect()
+    }
+
     /// Non-redacted observations filtered by scope and time range, newest
     /// first, capped at `limit` (TS default is 100).
     pub fn query_observations(

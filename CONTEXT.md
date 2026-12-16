@@ -64,7 +64,12 @@ searchable) until the next SessionStart opens a new capsule.
 **Summary**
 : A condensed description of a capsule. It has `content`, a `confidence` in
 `[0, 1]`, and `evidenceRefs` (the observation ids it was derived from). kindling
-stores summaries. It does not judge them.
+stores summaries. It does not judge them. A caller supplies the text, or asks
+for a summary without text and the service writes a **closing digest**: a
+fixed-format, model-free list of the capsule's files touched, failed commands,
+errors, recent prompts and subagent results, with confidence `0.5`. The Claude
+Code `SessionEnd` hook asks for one. (Not the same as a generic event's
+**digest**, below.)
 _Code:_ `Summary`, tables `summaries` and `summaries_fts`.
 
 **Pin**

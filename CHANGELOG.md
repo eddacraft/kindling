@@ -14,6 +14,11 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Claude Code sessions now leave a summary when they end (#348).** Nothing wrote a summary for a Claude Code session, because Claude Code's `SessionEnd` payload carries none, so the current summary and the summary injected on resume and after compaction were always empty. Closing a capsule with `generateSummary: true` and no `summaryContent` now stores a **closing digest**: a fixed-format, model-free list of the capsule's files touched, failed commands, errors, recent prompts and subagent results, built from its own observations. Secrets are masked, the text is at most 4,000 characters, the same observations always give the same text, `evidenceRefs` names the observations it quotes, and `confidence` is `0.5`. Nothing is stored for a capsule with nothing to list, and a capsule that holds a forgotten observation gets a `[redacted]` digest (#365). The `SessionEnd` hook now always asks for a summary; a `summary` in its payload is still stored as given. See [the retrieval contract](docs/retrieval-contract.md#tier-2-current-summary-non-evictable).
+  - **Upgrade note:** `PATCH /v1/capsules/{id}/close` (and `closeCapsule`, `CloseCapsuleOptions`, `CloseCapsuleBody`) with `generateSummary: true` and no `summaryContent` used to store nothing; it now stores the digest. Its `confidence` is always `0.5`; a `confidence` you pass applies only to `summaryContent`. Pass `generateSummary: false` (the default) to close without a summary.
+
 ### Fixed
 
 - **`kindling serve --socket` no longer changes the permissions of a directory you supplied (#515).** The daemon set the socket's parent directory to `0700` every time it started, so a socket in an existing shared directory such as `/tmp` failed to start, and a directory you own was silently narrowed. An existing directory now keeps its mode. The socket is still `0600`, and no other user can connect to it while the daemon starts: it is bound in a private subdirectory and moved into place once it is `0600`. The kindling home and any directory the daemon creates are still `0700`. The private bind path is up to 11 bytes longer than the socket path, so a socket path within 11 bytes of the operating system's Unix socket path limit (about 104 to 108 bytes) no longer works; use a shorter path. See SECURITY.md.

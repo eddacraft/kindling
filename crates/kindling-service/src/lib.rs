@@ -22,6 +22,7 @@
 //! format so exports round-trip across the two implementations.
 
 mod context;
+mod digest;
 mod error;
 mod export;
 pub mod filter;

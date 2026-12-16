@@ -16,6 +16,7 @@ use kindling_types::{
 };
 
 use crate::context::{PreCompactContext, ResolvedPin, SessionStartContext};
+use crate::digest;
 use crate::error::{ServiceError, ServiceResult};
 use crate::validation;
 
@@ -36,16 +37,25 @@ pub struct OpenCapsuleOptions {
 
 /// Options for [`KindlingService::close_capsule`].
 ///
-/// Mirrors `CloseCapsuleOptions` in the TS service. A summary is generated and
-/// persisted only when `generate_summary` is set AND `summary_content` is
-/// present.
+/// Mirrors `CloseCapsuleOptions` in the TS service, except for the digest. When
+/// `generate_summary` is set, the capsule closes with one summary:
+///
+/// - `summary_content` present: that text, with `confidence` (default `1.0`)
+///   and no evidence refs.
+/// - `summary_content` absent: a deterministic, model-free digest of the
+///   capsule's unredacted observations (files touched, failed commands,
+///   errors, recent prompts, subagent results), secret-masked and bounded, with
+///   `evidence_refs` naming the observations it used and a fixed confidence of
+///   `0.5` (`confidence` is ignored). Nothing is stored when the digest would
+///   be empty.
 #[derive(Debug, Clone, Default)]
 pub struct CloseCapsuleOptions {
-    /// Whether to generate a closing summary.
+    /// Whether to store a closing summary (see the type docs).
     pub generate_summary: bool,
-    /// Content for the generated summary.
+    /// Summary text; when absent the service builds a digest.
     pub summary_content: Option<String>,
-    /// Summary confidence; defaults to `1.0` (the TS service default).
+    /// Confidence for `summary_content`; defaults to `1.0` (the TS service
+    /// default). A digest always records `0.5`.
     pub confidence: Option<f64>,
 }
 
@@ -232,27 +242,36 @@ impl KindlingService {
         }
 
         // Validate before taking the write transaction. Persist together with close.
-        let summary = if options.generate_summary {
-            if let Some(content) = options.summary_content {
-                let summary = validation::validate_summary(
-                    SummaryInput {
-                        id: None,
-                        capsule_id: capsule_id.to_string(),
-                        content,
-                        confidence: options.confidence.unwrap_or(1.0),
-                        created_at: Some(now),
-                        evidence_refs: Vec::new(),
-                    },
-                    now,
-                )
-                .map_err(ServiceError::Validation)?;
-                Some(summary)
-            } else {
-                None
-            }
-        } else {
+        // Caller-supplied content wins; without it, build the closing digest
+        // from the capsule's own observations (SUMM-002).
+        let input = if !options.generate_summary {
             None
+        } else if let Some(content) = options.summary_content {
+            Some(SummaryInput {
+                id: None,
+                capsule_id: capsule_id.to_string(),
+                content,
+                confidence: options.confidence.unwrap_or(1.0),
+                created_at: Some(now),
+                evidence_refs: Vec::new(),
+            })
+        } else {
+            let observations = self
+                .store
+                .capsule_observations_recent(capsule_id, digest::DIGEST_SCAN_LIMIT)?;
+            digest::build_digest(&observations).map(|digest| SummaryInput {
+                id: None,
+                capsule_id: capsule_id.to_string(),
+                content: digest.content,
+                confidence: digest::DIGEST_CONFIDENCE,
+                created_at: Some(now),
+                evidence_refs: digest.evidence_refs,
+            })
         };
+        let summary = input
+            .map(|input| validation::validate_summary(input, now))
+            .transpose()
+            .map_err(ServiceError::Validation)?;
 
         // Close in the store. The summary (if any) is linked via
         // summaries.capsule_id, so no summary_id is threaded here.
