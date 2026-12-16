@@ -116,7 +116,7 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 **Responsibilities:**
 
 - FTS5 indexing with WAL mode for concurrent reads.
-- Schema revision 9 (`MAX(schema_migrations.version)`), governed by the cross-language contract (`schema/schema.sql` + `schema/version.json`). `PRAGMA user_version` stays at `minReader` (6) so 0.4 binaries can still open the database.
+- Schema revision 10 (`MAX(schema_migrations.version)`), governed by the cross-language contract (`schema/schema.sql` + `schema/version.json`). `PRAGMA user_version` stays at `minReader` (6) so 0.4 binaries can still open the database.
 - Per-project database at `~/.kindling/projects/<hash>/kindling.db` (`KINDLING_DB_PATH` overrides).
 - Embeds a vendored copy of the schema contract (`crates/kindling-store/schema/`), kept in sync by `scripts/sync-vendored-schema.sh` and a CI drift gate.
 - Opens pre-existing databases at or above `minCompatible` and applies forward migrations in Rust.

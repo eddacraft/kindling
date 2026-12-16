@@ -472,7 +472,8 @@ impl SqliteKindlingStore {
         }
     }
 
-    /// Latest summary for a capsule, if any.
+    /// Latest summary for a capsule, if any. A redacted summary (GH-365) is
+    /// returned with its `[redacted]` content.
     pub fn get_latest_summary_for_capsule(&self, capsule_id: &str) -> StoreResult<Option<Summary>> {
         self.conn
             .query_row(
@@ -506,15 +507,19 @@ impl SqliteKindlingStore {
     /// The Node hook filters on `repo_id` only; this method accepts a full
     /// [`ScopeIds`] and applies a filter for each dimension that is set (so a
     /// repo-only scope reproduces the Node behaviour exactly).
+    ///
+    /// Redacted summaries (GH-365) are skipped, so the next newest one is
+    /// returned instead.
     pub fn latest_summary_for_scope(
         &self,
         scope: Option<&ScopeIds>,
     ) -> StoreResult<Option<Summary>> {
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
              FROM summaries s
              JOIN capsules c ON s.capsule_id = c.id
-             WHERE 1 = 1",
+             WHERE {}",
+            summary_unredacted_sql(&self.conn, "s"),
         );
         let mut params: Vec<SqlValue> = Vec::new();
         if let Some(scope) = scope {
@@ -546,6 +551,11 @@ impl SqliteKindlingStore {
     /// capsule-driven query. Both steps use the same total order, so the
     /// result is the same as the capsule-driven query alone. A session scope
     /// already seeks `idx_caps_status_session`, so it skips the probe.
+    ///
+    /// Redacted summaries (GH-365) are never returned: the next newest
+    /// unredacted summary in scope is, if there is one. The probe filters
+    /// them inside its subquery, so it still reads the newest
+    /// [`CURRENT_SUMMARY_PROBE`] unredacted summaries.
     pub fn latest_closed_summary_for_scope(
         &self,
         scope: &ScopeIds,
@@ -558,12 +568,41 @@ impl SqliteKindlingStore {
         self.query_latest_closed_summary(scope, false)
     }
 
+    /// Id of the summary [`Self::latest_closed_summary_for_scope`] would
+    /// return if redacted summaries were not skipped. Retrieval uses it only
+    /// when a redacted summary is pinned: if that summary is the newest in
+    /// scope, the current-summary tier stays empty, as for any pinned current
+    /// summary (#351), instead of falling back (GH-365).
+    pub fn latest_closed_summary_id_including_redacted(
+        &self,
+        scope: &ScopeIds,
+    ) -> StoreResult<Option<String>> {
+        if scope.session_id.is_none() {
+            if let Some(summary) = self.query_closed_summary(scope, true, "1 = 1")? {
+                return Ok(Some(summary.id));
+            }
+        }
+        Ok(self
+            .query_closed_summary(scope, false, "1 = 1")?
+            .map(|summary| summary.id))
+    }
+
     fn query_latest_closed_summary(
         &self,
         scope: &ScopeIds,
         probe: bool,
     ) -> StoreResult<Option<Summary>> {
-        let (sql, params) = latest_closed_summary_sql(scope, probe);
+        let unredacted = summary_unredacted_sql(&self.conn, if probe { "summaries" } else { "s" });
+        self.query_closed_summary(scope, probe, &unredacted)
+    }
+
+    fn query_closed_summary(
+        &self,
+        scope: &ScopeIds,
+        probe: bool,
+        unredacted: &str,
+    ) -> StoreResult<Option<Summary>> {
+        let (sql, params) = latest_closed_summary_sql(scope, probe, unredacted);
         let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_row(params_from_iter(params), RawSummary::from_row)
             .optional()?
@@ -571,7 +610,8 @@ impl SqliteKindlingStore {
             .transpose()
     }
 
-    /// Summary by ID.
+    /// Summary by ID. A redacted summary (GH-365) is returned too, with its
+    /// `[redacted]` content; [`Self::get_unredacted_summary_by_id`] skips it.
     pub fn get_summary_by_id(&self, summary_id: &str) -> StoreResult<Option<Summary>> {
         self.conn
             .query_row(
@@ -581,6 +621,22 @@ impl SqliteKindlingStore {
                 [summary_id],
                 RawSummary::from_row,
             )
+            .optional()?
+            .map(RawSummary::into_summary)
+            .transpose()
+    }
+
+    /// Summary by ID, or `None` when it is absent or redacted (GH-365). Pins
+    /// resolve through this, so a pinned redacted summary is never injected.
+    pub fn get_unredacted_summary_by_id(&self, summary_id: &str) -> StoreResult<Option<Summary>> {
+        let sql = format!(
+            "SELECT id, capsule_id, content, confidence, created_at, evidence_refs
+             FROM summaries s
+             WHERE s.id = ?1 AND {}",
+            summary_unredacted_sql(&self.conn, "s"),
+        );
+        self.conn
+            .query_row(&sql, [summary_id], RawSummary::from_row)
             .optional()?
             .map(RawSummary::into_summary)
             .transpose()
@@ -928,13 +984,25 @@ impl SqliteKindlingStore {
     /// All summaries whose capsule matches `scope`, ordered
     /// `created_at ASC, id ASC`. Matches the TS `exportDatabase` summary query
     /// (joins `summaries` to `capsules` and filters on the capsule scope).
-    pub fn export_summaries(&self, scope: Option<&ScopeIds>) -> StoreResult<Vec<Summary>> {
+    ///
+    /// Redacted summaries (GH-365) are treated like redacted observations in
+    /// [`Self::export_observations`]: left out unless `include_redacted`, and
+    /// then exported with their `[redacted]` content.
+    pub fn export_summaries(
+        &self,
+        scope: Option<&ScopeIds>,
+        include_redacted: bool,
+    ) -> StoreResult<Vec<Summary>> {
         let mut sql = String::from(
             "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
              FROM summaries s
              JOIN capsules c ON s.capsule_id = c.id
              WHERE 1 = 1",
         );
+        if !include_redacted {
+            sql.push_str(" AND ");
+            sql.push_str(&summary_unredacted_sql(&self.conn, "s"));
+        }
         let mut params: Vec<SqlValue> = Vec::new();
         if let Some(scope) = scope {
             push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
@@ -1338,26 +1406,68 @@ const CURRENT_SUMMARY_PROBE: i64 = 256;
 ///
 /// Without `probe`, the query is driven from `capsules` and is O(capsules in
 /// scope).
-fn latest_closed_summary_sql(scope: &ScopeIds, probe: bool) -> (String, Vec<SqlValue>) {
+///
+/// `unredacted` is the [`summary_unredacted_sql`] predicate, for the
+/// `summaries` table itself with `probe` and for alias `s` without. With
+/// `probe` it sits inside the subquery, so the probe reads the newest
+/// unredacted summaries and still walks `idx_summaries_created_at`.
+fn latest_closed_summary_sql(
+    scope: &ScopeIds,
+    probe: bool,
+    unredacted: &str,
+) -> (String, Vec<SqlValue>) {
     let mut params: Vec<SqlValue> = Vec::new();
-    let source = if probe {
+    let (source, outer_filter) = if probe {
         params.push(SqlValue::Integer(CURRENT_SUMMARY_PROBE));
-        "(SELECT id, capsule_id, content, confidence, created_at, evidence_refs
-           FROM summaries
-           ORDER BY created_at DESC, id DESC
-           LIMIT ?) s
-         CROSS JOIN capsules c"
+        (
+            format!(
+                "(SELECT id, capsule_id, content, confidence, created_at, evidence_refs
+                   FROM summaries
+                  WHERE {unredacted}
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?) s
+                 CROSS JOIN capsules c"
+            ),
+            String::new(),
+        )
     } else {
-        "summaries s JOIN capsules c"
+        (
+            "summaries s JOIN capsules c".to_string(),
+            format!(" AND {unredacted}"),
+        )
     };
     let mut sql = format!(
         "SELECT s.id, s.capsule_id, s.content, s.confidence, s.created_at, s.evidence_refs
          FROM {source} ON s.capsule_id = c.id
-         WHERE c.status = 'closed'"
+         WHERE c.status = 'closed'{outer_filter}"
     );
     push_scope_filters_prefixed(&mut sql, &mut params, scope, "c.");
     sql.push_str(" ORDER BY s.created_at DESC, s.id DESC LIMIT 1");
     (sql, params)
+}
+
+/// SQL predicate that holds when the summary row `alias` is not redacted
+/// (GH-365). On a database at revision 10 or later this is the plain column
+/// test `alias.redacted = 0`. A database opened without migrating (read-only,
+/// below revision 10) has no such column, so the predicate instead checks
+/// that the summary's capsule holds no redacted observation: the same rule
+/// the revision-10 triggers apply, computed at read time and slower.
+///
+/// The column probe is a cached prepared statement, so it costs a cache
+/// lookup per call once the column exists.
+pub fn summary_unredacted_sql(conn: &Connection, alias: &str) -> String {
+    let has_column = conn
+        .prepare_cached("SELECT redacted FROM summaries LIMIT 0")
+        .is_ok();
+    if has_column {
+        format!("{alias}.redacted = 0")
+    } else {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM capsule_observations co
+                           JOIN observations o ON o.id = co.observation_id
+                          WHERE co.capsule_id = {alias}.capsule_id AND o.redacted = 1)"
+        )
+    }
 }
 
 /// Append `AND <column> = ?` filters for each scope dimension that is set.
@@ -1734,7 +1844,9 @@ mod tests {
             },
         ];
         for scope in &scopes {
-            let (sql, params) = latest_closed_summary_sql(scope, true);
+            let unredacted = summary_unredacted_sql(store.connection(), "summaries");
+            assert_eq!(unredacted, "summaries.redacted = 0");
+            let (sql, params) = latest_closed_summary_sql(scope, true, &unredacted);
             let mut stmt = store
                 .connection()
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))

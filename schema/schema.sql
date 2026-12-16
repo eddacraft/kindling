@@ -1,6 +1,6 @@
 -- kindling SQLite Schema Contract
 -- =================================
--- Canonical DDL reflecting the state after all migrations (through 009).
+-- Canonical DDL reflecting the state after all migrations (through 010).
 -- Both the TypeScript store (better-sqlite3) and the Rust crate MUST produce
 -- an identical structure when creating a fresh database.
 --
@@ -36,7 +36,8 @@ INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES
   (6, '006_scoped_keyset_indexes', 0),
   (7, '007_generic_events',        0),
   (8, '008_observation_meta',      0),
-  (9, '009_fts_redacted_guard',    0);
+  (9, '009_fts_redacted_guard',    0),
+  (10, '010_summary_redaction',    0);
 
 -- Atomic units of captured context.
 CREATE TABLE IF NOT EXISTS observations (
@@ -98,6 +99,10 @@ CREATE TABLE IF NOT EXISTS summaries (
   confidence     REAL    NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
   created_at     INTEGER NOT NULL,             -- epoch milliseconds
   evidence_refs  TEXT    NOT NULL DEFAULT '[]', -- JSON array of observation IDs
+  -- Revision 10 (GH-365): set by the triggers below once the capsule holds a
+  -- redacted observation; the content is then '[redacted]'. Added by
+  -- ALTER TABLE on migrated databases, so it is the last column.
+  redacted       INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0, 1)),
   FOREIGN KEY (capsule_id) REFERENCES capsules(id) ON DELETE CASCADE
 );
 
@@ -173,24 +178,59 @@ BEGIN
     SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
 END;
 
--- summaries_fts sync
+-- summaries_fts sync (revision 10). Like observations, a redacted summary is
+-- never indexed, so 'delete' is sent only for a row that was (OLD.redacted =
+-- 0). The insert trigger also redacts a summary written for a capsule that
+-- already holds a redacted observation. It does that in the same trigger,
+-- after indexing the row, so the UPDATE's 'delete' always finds the entry:
+-- a separate trigger could fire first, and SQLite does not fix the order.
 CREATE TRIGGER IF NOT EXISTS summaries_fts_insert
 AFTER INSERT ON summaries
 BEGIN
-  INSERT INTO summaries_fts(rowid, content) VALUES (NEW.rowid, NEW.content);
+  INSERT INTO summaries_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE rowid = NEW.rowid
+     AND (redacted = 1 AND content <> '[redacted]'
+          OR redacted = 0 AND EXISTS (
+            SELECT 1 FROM capsule_observations co
+              JOIN observations o ON o.id = co.observation_id
+             WHERE co.capsule_id = NEW.capsule_id AND o.redacted = 1));
 END;
 
 CREATE TRIGGER IF NOT EXISTS summaries_fts_update
 AFTER UPDATE ON summaries
 BEGIN
-  INSERT INTO summaries_fts(summaries_fts, rowid, content) VALUES('delete', OLD.rowid, OLD.content);
-  INSERT INTO summaries_fts(rowid, content) VALUES (NEW.rowid, NEW.content);
+  INSERT INTO summaries_fts(summaries_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+  INSERT INTO summaries_fts(rowid, content) SELECT NEW.rowid, NEW.content WHERE NEW.redacted = 0;
 END;
 
 CREATE TRIGGER IF NOT EXISTS summaries_fts_delete
 AFTER DELETE ON summaries
 BEGIN
-  INSERT INTO summaries_fts(summaries_fts, rowid, content) VALUES('delete', OLD.rowid, OLD.content);
+  INSERT INTO summaries_fts(summaries_fts, rowid, content)
+    SELECT 'delete', OLD.rowid, OLD.content WHERE OLD.redacted = 0;
+END;
+
+-- Summary redaction (revision 10, GH-365). Forgetting an observation redacts
+-- the summary of every capsule that holds it, and linking a redacted
+-- observation into a capsule redacts that capsule's summary. Both only
+-- UPDATE summaries, so no older writer's statement can fail because of them.
+CREATE TRIGGER IF NOT EXISTS observations_redact_summaries
+AFTER UPDATE OF redacted ON observations
+WHEN NEW.redacted = 1 AND OLD.redacted = 0
+BEGIN
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE redacted = 0
+     AND capsule_id IN (SELECT capsule_id FROM capsule_observations WHERE observation_id = NEW.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS capsule_observations_redact_summaries
+AFTER INSERT ON capsule_observations
+WHEN EXISTS (SELECT 1 FROM observations WHERE id = NEW.observation_id AND redacted = 1)
+BEGIN
+  UPDATE summaries SET redacted = 1, content = '[redacted]'
+   WHERE capsule_id = NEW.capsule_id AND redacted = 0;
 END;
 
 -- ============================================================================

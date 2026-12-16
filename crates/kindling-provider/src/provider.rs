@@ -38,7 +38,7 @@ use std::cmp::Ordering;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
 
-use kindling_store::SqliteKindlingStore;
+use kindling_store::{summary_unredacted_sql, SqliteKindlingStore};
 use kindling_types::{
     Id, Observation, ObservationKind, ProviderSearchOptions, ProviderSearchResult, QueryMode,
     RetrievedEntity, ScopeIds, Summary, Timestamp,
@@ -214,8 +214,22 @@ impl<'conn> LocalFtsProvider<'conn> {
         narrow: bool,
         rowid_span: Option<(i64, i64)>,
     ) -> Result<Vec<Candidate>, rusqlite::Error> {
-        let (sql, params) =
-            candidate_query(entity_type, fts_query, options, now, narrow, rowid_span);
+        // Redacted summaries (GH-365) are never candidates, even with
+        // `include_redacted`: their content is only the `[redacted]`
+        // placeholder, standing in for a whole capsule's summary.
+        let summary_unredacted = match entity_type {
+            EntityType::Summary => summary_unredacted_sql(self.conn, "s"),
+            EntityType::Observation => String::new(),
+        };
+        let (sql, params) = candidate_query(
+            entity_type,
+            fts_query,
+            options,
+            now,
+            narrow,
+            rowid_span,
+            &summary_unredacted,
+        );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params), |row| {
             Ok(Candidate {
@@ -575,6 +589,10 @@ impl RetrievalProvider for LocalFtsProvider<'_> {
 /// `rowid_span`, when set, bounds the observation FTS scan to
 /// `first..=last` (see [`LocalFtsProvider::session_rowid_span`]). It must
 /// contain every rowid the other filters can accept.
+///
+/// `summary_unredacted` is the [`summary_unredacted_sql`] predicate for alias
+/// `s`, applied to summary candidates whatever `include_redacted` says. It is
+/// unused for observations.
 fn candidate_query(
     entity_type: EntityType,
     fts_query: &str,
@@ -582,6 +600,7 @@ fn candidate_query(
     now: Timestamp,
     has_observation_meta: bool,
     rowid_span: Option<(i64, i64)>,
+    summary_unredacted: &str,
 ) -> (String, Vec<SqlValue>) {
     let exclude_ids = options.exclude_ids.as_deref().unwrap_or(&[]);
     let include_redacted = options.include_redacted.unwrap_or(false);
@@ -644,7 +663,7 @@ fn candidate_query(
                  FROM fts_hits f
                  JOIN summaries s ON f.rowid = s.rowid
                  JOIN capsules c ON s.capsule_id = c.id
-                 WHERE 1=1
+                 WHERE {summary_unredacted}
                    {scope_filter}
                    {exclude_filter}
                    {session_filter}",
@@ -1645,6 +1664,7 @@ mod tests {
                 NOW,
                 true,
                 span,
+                "",
             );
             let mut stmt = store
                 .connection()
