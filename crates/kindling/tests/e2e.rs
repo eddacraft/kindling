@@ -1390,6 +1390,18 @@ enum LookupFault {
 /// as `fault` says and forwards every other request.
 #[cfg(unix)]
 async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: LookupFault) -> PathBuf {
+    start_capsule_lookup_proxy_timed(dir, upstream, fault, std::sync::Arc::default()).await
+}
+
+/// [`start_capsule_lookup_proxy`] that also records in `lookup_at` when the
+/// first `GET /v1/capsules/open` request head reached the proxy.
+#[cfg(unix)]
+async fn start_capsule_lookup_proxy_timed(
+    dir: &Path,
+    upstream: PathBuf,
+    fault: LookupFault,
+    lookup_at: std::sync::Arc<std::sync::OnceLock<Instant>>,
+) -> PathBuf {
     use tokio::io::AsyncReadExt;
     use tokio::net::{UnixListener, UnixStream};
 
@@ -1398,6 +1410,7 @@ async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: Lookup
     tokio::spawn(async move {
         while let Ok((mut client, _)) = listener.accept().await {
             let upstream = upstream.clone();
+            let lookup_at = std::sync::Arc::clone(&lookup_at);
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut buf = [0u8; 1024];
@@ -1406,6 +1419,9 @@ async fn start_capsule_lookup_proxy(dir: &Path, upstream: PathBuf, fault: Lookup
                         Ok(0) | Err(_) => return,
                         Ok(n) => head.extend_from_slice(&buf[..n]),
                     }
+                }
+                if head.starts_with(b"GET /v1/capsules/open") {
+                    let _ = lookup_at.set(Instant::now());
                 }
                 if matches!(fault, LookupFault::StallHealth) && head.starts_with(b"GET /v1/health")
                 {
@@ -1481,24 +1497,33 @@ async fn capture_abandons_a_stalled_capsule_lookup_and_still_stores() {
     run_for(&daemon, "session-start", SESSION, json!({})).await;
 
     let dir = tempfile::tempdir().unwrap();
-    let proxy =
-        start_capsule_lookup_proxy(dir.path(), daemon.socket_path.clone(), LookupFault::Stall)
-            .await;
+    let lookup_at = std::sync::Arc::new(std::sync::OnceLock::new());
+    let proxy = start_capsule_lookup_proxy_timed(
+        dir.path(),
+        daemon.socket_path.clone(),
+        LookupFault::Stall,
+        std::sync::Arc::clone(&lookup_at),
+    )
+    .await;
     let payload = json!({ "session_id": SESSION, "cwd": REPO_ROOT, "prompt": "still stored" });
-    let start = Instant::now();
     let (ok, _stdout, stderr) = daemon
         .run_hook_on(&proxy, "user-prompt-submit", &payload.to_string())
         .await;
-    let elapsed = start.elapsed();
+    let exited_at = Instant::now();
     assert!(ok, "hook exits 0");
     assert!(
         stderr.contains("looking up the session capsule: timed out after 500ms"),
         "lookup timeout logged: {stderr:?}"
     );
-    // The lookup cap is 0.5 s; the request timeout it replaces is 3 s.
+    // Time from the stalled lookup reaching the proxy to the hook's exit, so
+    // process start-up, which CPU starvation can stretch past seconds, is not
+    // counted (#676). The lookup cap is 0.5 s; without it the lookup would run
+    // to the capture hook's 2 s request timeout.
+    let lookup_at = *lookup_at.get().expect("the hook sent the capsule lookup");
+    let stalled_for = exited_at - lookup_at;
     assert!(
-        elapsed < Duration::from_millis(2000),
-        "lookup not capped: hook took {elapsed:?}"
+        stalled_for < Duration::from_millis(1500),
+        "lookup not capped: the hook exited {stalled_for:?} after its lookup reached the proxy"
     );
 
     let store = daemon.open_store();
