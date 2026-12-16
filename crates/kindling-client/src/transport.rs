@@ -52,6 +52,15 @@ use crate::config::{append_spawn_log, ClientConfig, Spawner, Transport};
 use crate::error::ClientError;
 use crate::instance::{DaemonObservation, DaemonTracker};
 
+/// The most response-body bytes the client buffers for one request (#512).
+///
+/// The daemon's largest legitimate responses (a 1000-item list page,
+/// retrieval with many candidates) are far below this, so the cap only stops a
+/// misbehaving peer from growing the client's memory without limit. A body
+/// that declares a larger `Content-Length` fails before any of it is read; a
+/// chunked or unsized body fails as soon as it streams past the cap.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// A decoded HTTP response: status, raw body bytes, and the daemon instance
 /// recorded from its head (KINTEG-016).
 pub(crate) struct RawResponse {
@@ -300,7 +309,14 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin,
 {
     let (method, path) = (req.method, req.path);
-    let exchange = exchange(stream, req, auth_token, tracker, progress);
+    let exchange = exchange(
+        stream,
+        req,
+        auth_token,
+        tracker,
+        progress,
+        MAX_RESPONSE_BYTES,
+    );
     match request_timeout {
         Some(timeout) => tokio::time::timeout(timeout, exchange)
             .await
@@ -313,13 +329,15 @@ where
     }
 }
 
-/// The unbounded HTTP/1 exchange behind [`send_http`].
+/// The HTTP/1 exchange behind [`send_http`], unbounded in time. The response
+/// body is bounded by `max_body_bytes` ([`MAX_RESPONSE_BYTES`] outside tests).
 async fn exchange<S>(
     stream: S,
     req: OutgoingRequest<'_>,
     auth_token: Option<&str>,
     tracker: &DaemonTracker,
     progress: Option<&AttemptProgress>,
+    max_body_bytes: usize,
 ) -> Result<RawResponse, ClientError>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin,
@@ -373,12 +391,7 @@ where
                 .unwrap_or_else(PoisonError::into_inner) = Some(observation.clone());
             progress.status.store(status.as_u16(), Ordering::Relaxed);
         }
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Http(format!("reading body: {e}")))?
-            .to_bytes();
+        let body = collect_body(resp.into_body(), max_body_bytes).await?;
         Ok(RawResponse {
             status,
             body,
@@ -393,6 +406,25 @@ where
         biased;
         result = &mut response => result,
         _ = conn => response.await,
+    }
+}
+
+/// Collect a response body of at most `limit` bytes. A declared
+/// `Content-Length` over the limit fails before any body byte is read; a
+/// chunked or unsized body fails once it streams past the limit, so at most
+/// `limit` bytes are ever buffered. Both report [`ClientError::Http`], which
+/// the spool treats as a connectivity failure.
+async fn collect_body(body: hyper::body::Incoming, limit: usize) -> Result<Bytes, ClientError> {
+    use hyper::body::Body as _;
+
+    let too_large = || ClientError::Http(format!("response body exceeds the {limit}-byte limit"));
+    if body.size_hint().lower() > limit as u64 {
+        return Err(too_large());
+    }
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(too_large()),
+        Err(e) => Err(ClientError::Http(format!("reading body: {e}"))),
     }
 }
 
@@ -977,6 +1009,171 @@ mod tests {
             "poll sleep used the full interval past the deadline: {elapsed:?}"
         );
         assert_eq!(remaining_budget(deadline), None);
+    }
+
+    /// Small cap so the over-cap paths run without allocating 64 MiB.
+    const TEST_CAP: usize = 64;
+    /// A regression that waits for the rest of an oversized body hangs; fail
+    /// it here instead.
+    const CAP_GUARD: Duration = Duration::from_secs(5);
+
+    /// What a test peer sends after reading the request head.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// A complete response with a `Content-Length` body of this many bytes.
+        Sized(usize),
+        /// A head declaring this `Content-Length`, then no body at all: only a
+        /// client that refuses up front can finish.
+        DeclaredOnly(usize),
+        /// A chunked body of 16-byte chunks that never ends: only a client that
+        /// enforces the cap while streaming can finish.
+        EndlessChunks,
+    }
+
+    /// Serve one HTTP/1 exchange on `stream`, then hold it until the client
+    /// drops it.
+    async fn serve_reply<S>(mut stream: S, reply: Reply)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        let head = |len: &str| {
+            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{len}\r\n\r\n")
+        };
+        match reply {
+            Reply::Sized(n) => {
+                let mut out = head(&format!("content-length: {n}")).into_bytes();
+                out.extend(std::iter::repeat_n(b'x', n));
+                let _ = stream.write_all(&out).await;
+            }
+            Reply::DeclaredOnly(n) => {
+                let _ = stream
+                    .write_all(head(&format!("content-length: {n}")).as_bytes())
+                    .await;
+            }
+            Reply::EndlessChunks => {
+                if stream
+                    .write_all(head("transfer-encoding: chunked").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let chunk = format!("10\r\n{}\r\n", "y".repeat(16));
+                while stream.write_all(chunk.as_bytes()).await.is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                return;
+            }
+        }
+        // Hold the connection open until the client drops it.
+        while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+    }
+
+    fn health_request() -> OutgoingRequest<'static> {
+        OutgoingRequest {
+            method: "GET",
+            path: "/v1/health",
+            project: None,
+            body: String::new(),
+        }
+    }
+
+    async fn exchange_capped<S>(stream: S) -> Result<RawResponse, ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin,
+    {
+        let tracker = DaemonTracker::default();
+        tokio::time::timeout(
+            CAP_GUARD,
+            exchange(stream, health_request(), None, &tracker, None, TEST_CAP),
+        )
+        .await
+        .expect("exchange hung past the guard: the body cap was not enforced")
+    }
+
+    #[cfg(unix)]
+    async fn exchange_over_uds(reply: Reply) -> Result<RawResponse, ClientError> {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(serve_reply(server, reply));
+        exchange_capped(client).await
+    }
+
+    async fn exchange_over_tcp(reply: Reply) -> Result<RawResponse, ClientError> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (server, _) = listener.accept().await.unwrap();
+            serve_reply(server, reply).await;
+        });
+        exchange_capped(TcpStream::connect(addr).await.unwrap()).await
+    }
+
+    fn assert_over_cap(result: Result<RawResponse, ClientError>) {
+        match result {
+            Err(ClientError::Http(msg)) => assert_eq!(
+                msg,
+                format!("response body exceeds the {TEST_CAP}-byte limit")
+            ),
+            Err(other) => panic!("expected ClientError::Http naming the cap, got {other:?}"),
+            Ok(resp) => panic!("over-cap body was accepted: {} bytes", resp.body.len()),
+        }
+    }
+
+    fn assert_body_len(result: Result<RawResponse, ClientError>, len: usize) {
+        let resp = result.expect("body within the cap");
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.body.len(), len);
+    }
+
+    #[test]
+    fn response_cap_is_sixty_four_mebibytes() {
+        assert_eq!(MAX_RESPONSE_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_body_at_the_cap_is_collected() {
+        assert_body_len(exchange_over_uds(Reply::Sized(TEST_CAP)).await, TEST_CAP);
+        assert_body_len(exchange_over_uds(Reply::Sized(0)).await, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_declared_length_over_the_cap_fails_before_reading() {
+        assert_over_cap(exchange_over_uds(Reply::DeclaredOnly(TEST_CAP + 1)).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_streamed_body_over_the_cap_fails_while_streaming() {
+        assert_over_cap(exchange_over_uds(Reply::EndlessChunks).await);
+    }
+
+    #[tokio::test]
+    async fn tcp_body_at_the_cap_is_collected() {
+        assert_body_len(exchange_over_tcp(Reply::Sized(TEST_CAP)).await, TEST_CAP);
+    }
+
+    #[tokio::test]
+    async fn tcp_declared_length_over_the_cap_fails_before_reading() {
+        assert_over_cap(exchange_over_tcp(Reply::DeclaredOnly(TEST_CAP + 1)).await);
+    }
+
+    #[tokio::test]
+    async fn tcp_streamed_body_over_the_cap_fails_while_streaming() {
+        assert_over_cap(exchange_over_tcp(Reply::EndlessChunks).await);
     }
 
     #[tokio::test]
