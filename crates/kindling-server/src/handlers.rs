@@ -32,6 +32,7 @@ use crate::inject::{
     format_pre_compact, format_session_start_with, format_session_start_with_summary,
     local_offset_seconds,
 };
+use crate::json_object::JsonObject;
 use crate::state::AppState;
 
 /// Header carrying the project root string for per-project DB routing.
@@ -164,7 +165,7 @@ pub(crate) async fn health(
 pub async fn open_capsule(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<OpenCapsuleRequest>,
+    JsonObject(req): JsonObject<OpenCapsuleRequest>,
 ) -> Result<(StatusCode, Json<Capsule>), ApiError> {
     let root = project_root(&headers)?;
     let capsule = state
@@ -178,10 +179,10 @@ pub async fn close_capsule(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    body: Option<Json<CloseCapsuleRequest>>,
+    body: Option<JsonObject<CloseCapsuleRequest>>,
 ) -> Result<Json<Capsule>, ApiError> {
     let root = project_root(&headers)?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let req = body.map(|JsonObject(r)| r).unwrap_or_default();
     let capsule = state
         .write(root, move |svc| svc.close_capsule(&id, req.into()))
         .await?;
@@ -232,7 +233,7 @@ pub async fn get_open_capsule(
 pub async fn append_observation(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<AppendObservationRequest>,
+    JsonObject(req): JsonObject<AppendObservationRequest>,
 ) -> Result<(StatusCode, Json<AppendObservationResponse>), ApiError> {
     let root = project_root(&headers)?;
     let options = AppendObservationOptions {
@@ -250,7 +251,7 @@ pub async fn append_observation(
 pub async fn list_observations(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<ListObservationsRequest>,
+    JsonObject(request): JsonObject<ListObservationsRequest>,
 ) -> Result<Json<ListObservationsResult>, ApiError> {
     let root = project_root(&headers)?;
     let result = state
@@ -263,7 +264,7 @@ pub async fn list_observations(
 pub async fn retrieve(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(options): Json<RetrieveOptions>,
+    JsonObject(options): JsonObject<RetrieveOptions>,
 ) -> Result<Json<RetrieveResult>, ApiError> {
     let root = project_root(&headers)?;
     let result = state.read(root, move |svc| svc.retrieve(options)).await?;
@@ -274,7 +275,7 @@ pub async fn retrieve(
 pub async fn create_pin(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<CreatePinRequest>,
+    JsonObject(req): JsonObject<CreatePinRequest>,
 ) -> Result<(StatusCode, Json<Pin>), ApiError> {
     let root = project_root(&headers)?;
     let pin = state.write(root, move |svc| svc.pin(req.into())).await?;
@@ -335,10 +336,10 @@ pub async fn forget_observation(
 pub async fn session_start_context(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Option<Json<SessionStartContextRequest>>,
+    body: Option<JsonObject<SessionStartContextRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     let root = project_root(&headers)?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let req = body.map(|JsonObject(r)| r).unwrap_or_default();
     let max_results = req.max_results.unwrap_or(DEFAULT_MAX_RESULTS);
     let with_summary = req.includes_latest_summary();
     let now = now_ms();
@@ -370,10 +371,10 @@ pub async fn session_start_context(
 pub async fn pre_compact_context(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Option<Json<PreCompactContextRequest>>,
+    body: Option<JsonObject<PreCompactContextRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     let root = project_root(&headers)?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let req = body.map(|JsonObject(r)| r).unwrap_or_default();
     let now = now_ms();
     let ctx = state
         .read(root, move |svc| {
@@ -413,8 +414,8 @@ mod tests {
         headers
     }
 
-    fn append_body(content: &str) -> Json<AppendObservationRequest> {
-        Json(
+    fn append_body(content: &str) -> JsonObject<AppendObservationRequest> {
+        JsonObject(
             serde_json::from_value(json!({
                 "kind": "message",
                 "content": content,
@@ -424,8 +425,8 @@ mod tests {
         )
     }
 
-    fn retrieve_body(query: &str) -> Json<RetrieveOptions> {
-        Json(
+    fn retrieve_body(query: &str) -> JsonObject<RetrieveOptions> {
+        JsonObject(
             serde_json::from_value(json!({
                 "query": query,
                 "scopeIds": { "repoId": "perf002" }

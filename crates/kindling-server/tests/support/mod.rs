@@ -195,6 +195,45 @@ impl Client {
         }
     }
 
+    /// Send a request with a raw body and an explicit content type (`None`
+    /// sends no `Content-Type` header), for bodies `serde_json::Value` cannot
+    /// express, such as leading whitespace or an empty body.
+    pub async fn send_raw(
+        &mut self,
+        method: &str,
+        path: &str,
+        project: Option<&str>,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> TestResponse {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "kindling.local");
+        if let Some(content_type) = content_type {
+            builder = builder.header("content-type", content_type);
+        }
+        if let Some(p) = project {
+            builder = builder.header(PROJECT_HEADER, p);
+        }
+        let req = builder.body(body.to_string()).unwrap();
+
+        let resp: Response<_> = self.sender.send_request(req).await.expect("send_request");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        TestResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
     /// Path of the socket this client is connected to (for fresh connections).
     pub fn socket_path(&self) -> &std::path::Path {
         &self.socket_path

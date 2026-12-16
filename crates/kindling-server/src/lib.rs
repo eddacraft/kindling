@@ -77,6 +77,7 @@ mod error;
 mod generic_events;
 mod handlers;
 pub mod inject;
+mod json_object;
 mod options;
 mod pid;
 mod state;

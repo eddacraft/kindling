@@ -1418,12 +1418,375 @@ async fn array_scope_ids_are_rejected_on_every_route() {
                     Some(with_scope(array.clone())),
                 )
                 .await;
-            assert!(
-                resp.status.is_client_error(),
-                "{path}: scopeIds {array} must be rejected with a 4xx, got {}",
-                resp.status
+            assert_eq!(
+                resp.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}: scopeIds {array} must be rejected with 422"
             );
         }
+    }
+}
+
+/// Every v1 route that takes a JSON request body, as `(method, path)`. The
+/// guard test below holds this list to the router, so a new body route cannot
+/// skip `array_bodies_are_rejected_on_every_route`.
+const BODY_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/v1/capsules"),
+    ("PATCH", "/v1/capsules/{id}/close"),
+    ("POST", "/v1/observations"),
+    ("POST", "/v1/observations/list"),
+    ("POST", "/v1/retrieve"),
+    ("POST", "/v1/pins"),
+    ("POST", "/v1/context/session-start"),
+    ("POST", "/v1/context/pre-compact"),
+];
+
+/// The keyed generic-event routes. They decode their own bodies and answer an
+/// array with `400 invalid_envelope`; their array rows live in
+/// `tests/generic_events.rs` (`array_bodies_are_rejected_on_every_route`).
+const GENERIC_EVENT_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/v1/generic-events"),
+    ("POST", "/v1/generic-events/lookup"),
+    ("POST", "/v1/generic-events/forget"),
+];
+
+/// Routes that read no request body.
+const NO_BODY_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/v1/health"),
+    ("GET", "/v1/capsules/open"),
+    ("DELETE", "/v1/pins/{id}"),
+    ("POST", "/v1/observations/{id}/forget"),
+];
+
+/// Collect `(METHOD, path)` for every `.route(` call in a source file.
+fn declared_routes(source: &str) -> Vec<(String, String)> {
+    let mut routes = Vec::new();
+    for (start, _) in source.match_indices(".route(") {
+        let rest = &source[start + ".route(".len()..];
+        let open = rest.find('"').expect("route path literal");
+        let close = open + 1 + rest[open + 1..].find('"').expect("closing quote");
+        let path = rest[open + 1..close].to_string();
+        let after = &rest[close..];
+        let method = ["get", "post", "patch", "delete", "put"]
+            .iter()
+            .filter_map(|m| {
+                after
+                    .match_indices(&format!("{m}("))
+                    .find(|(i, _)| {
+                        *i == 0
+                            || !after.as_bytes()[i - 1].is_ascii_alphanumeric()
+                                && after.as_bytes()[i - 1] != b'_'
+                    })
+                    .map(|(i, _)| (i, m.to_ascii_uppercase()))
+            })
+            .min()
+            .expect("route method")
+            .1;
+        routes.push((method, path));
+    }
+    routes
+}
+
+/// GH-301 guard: every route the router declares is either in a body-route
+/// table (and so covered by an array-body test) or in the explicit no-body
+/// list. A new route fails here until it is placed in one of them.
+#[test]
+fn every_route_is_in_a_body_table_or_the_no_body_list() {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src/");
+    let lib = std::fs::read_to_string(format!("{src}lib.rs")).unwrap();
+    let generic = std::fs::read_to_string(format!("{src}generic_events.rs")).unwrap();
+    let build_router = &lib[lib.find("pub fn build_router").expect("build_router")..];
+    let build_router = &build_router[..build_router.find(".layer(").expect("router layers")];
+
+    let mut declared = declared_routes(build_router);
+    declared.extend(declared_routes(&generic));
+    declared.sort();
+
+    let mut expected: Vec<(String, String)> = BODY_ROUTES
+        .iter()
+        .chain(GENERIC_EVENT_ROUTES)
+        .chain(NO_BODY_ROUTES)
+        .map(|(m, p)| (m.to_string(), p.to_string()))
+        .collect();
+    expected.sort();
+    assert_eq!(declared, expected);
+}
+
+/// GH-301: every v1 request body is a JSON object. serde's derived struct
+/// impls would otherwise bind a JSON array to fields by position. Each route
+/// gets `[]`, a positional array that the derived impl accepted, the same
+/// array behind leading whitespace, and an object control that must succeed.
+#[tokio::test]
+async fn array_bodies_are_rejected_on_every_route() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+
+    let resp = c
+        .send(
+            "POST",
+            "/v1/observations",
+            Some(PROJECT_A),
+            Some(json!({ "kind": "message", "content": "needle target", "scopeIds": { "sessionId": "s0" } })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED, "seed observation");
+    let obs_id = resp.json()["id"].as_str().unwrap().to_string();
+    let resp = c
+        .send(
+            "POST",
+            "/v1/capsules",
+            Some(PROJECT_A),
+            Some(json!({ "kind": "session", "intent": "to close", "scopeIds": { "sessionId": "close" } })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED, "seed capsule");
+    let capsule_id = resp.json()["id"].as_str().unwrap().to_string();
+
+    // (method, path, positional array, object control, control status)
+    let rows = [
+        (
+            "POST",
+            "/v1/capsules".to_string(),
+            json!(["session", "arr", { "sessionId": "s1" }]),
+            json!({ "kind": "session", "intent": "arr", "scopeIds": { "sessionId": "s1" } }),
+            StatusCode::CREATED,
+        ),
+        (
+            "PATCH",
+            format!("/v1/capsules/{capsule_id}/close"),
+            json!([true, "summary via array", 0.5]),
+            json!({ "summaryContent": "summary via object" }),
+            StatusCode::OK,
+        ),
+        (
+            "POST",
+            "/v1/observations".to_string(),
+            json!(["message", "positional content"]),
+            json!({ "kind": "message", "content": "object content", "scopeIds": { "sessionId": "s0" } }),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            "/v1/observations/list".to_string(),
+            json!([{ "sessionId": "s0" }]),
+            json!({ "scopeIds": { "sessionId": "s0" } }),
+            StatusCode::OK,
+        ),
+        (
+            "POST",
+            "/v1/retrieve".to_string(),
+            json!(["needle", { "sessionId": "s0" }]),
+            json!({ "query": "needle", "scopeIds": { "sessionId": "s0" } }),
+            StatusCode::OK,
+        ),
+        (
+            "POST",
+            "/v1/pins".to_string(),
+            json!(["observation", obs_id]),
+            json!({ "targetType": "observation", "targetId": obs_id }),
+            StatusCode::CREATED,
+        ),
+        (
+            "POST",
+            "/v1/context/session-start".to_string(),
+            json!([5, {}]),
+            json!({}),
+            StatusCode::OK,
+        ),
+        (
+            "POST",
+            "/v1/context/pre-compact".to_string(),
+            json!([{}]),
+            json!({}),
+            StatusCode::OK,
+        ),
+    ];
+    assert_eq!(
+        rows.len(),
+        BODY_ROUTES.len(),
+        "one row per entry in BODY_ROUTES"
+    );
+
+    for (method, path, positional, control, control_status) in rows {
+        for array in [
+            "[]".to_string(),
+            positional.to_string(),
+            format!(" \t\r\n{positional}"),
+            " \t\r\n[]".to_string(),
+        ] {
+            let resp = c
+                .send_raw(
+                    method,
+                    &path,
+                    Some(PROJECT_A),
+                    Some("application/json"),
+                    &array,
+                )
+                .await;
+            assert_eq!(
+                resp.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {path}: array body {array:?} must be rejected with 422"
+            );
+        }
+
+        let resp = c.send(method, &path, Some(PROJECT_A), Some(control)).await;
+        assert_eq!(
+            resp.status, control_status,
+            "{method} {path}: object body must be accepted"
+        );
+    }
+}
+
+/// GH-301: a rejected positional body changes nothing. A positional pin
+/// creates no pin, and a positional close leaves the capsule open.
+#[tokio::test]
+async fn rejected_positional_bodies_leave_state_unchanged() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+
+    let resp = c
+        .send(
+            "POST",
+            "/v1/observations",
+            Some(PROJECT_A),
+            Some(json!({
+                "kind": "message",
+                "content": "positional pin target",
+                "scopeIds": { "sessionId": "s1" },
+            })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let obs_id = resp.json()["id"].as_str().unwrap().to_string();
+
+    let resp = c
+        .send(
+            "POST",
+            "/v1/pins",
+            Some(PROJECT_A),
+            Some(json!(["observation", obs_id])),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let resp = retrieve(
+        &mut c,
+        json!({ "query": "positional", "scopeIds": { "sessionId": "s1" } }),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert!(
+        resp.json()["pins"].as_array().unwrap().is_empty(),
+        "a positional pin must not create a pin: {:#}",
+        resp.json()
+    );
+
+    // The object control pins, so the check above can see a pin.
+    let resp = c
+        .send(
+            "POST",
+            "/v1/pins",
+            Some(PROJECT_A),
+            Some(json!({
+                "targetType": "observation",
+                "targetId": obs_id,
+                "scopeIds": { "sessionId": "s1" },
+            })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let resp = retrieve(
+        &mut c,
+        json!({ "query": "positional", "scopeIds": { "sessionId": "s1" } }),
+    )
+    .await;
+    assert_eq!(resp.json()["pins"].as_array().unwrap().len(), 1);
+
+    // A positional close leaves the capsule open.
+    let resp = c
+        .send(
+            "POST",
+            "/v1/capsules",
+            Some(PROJECT_A),
+            Some(json!({ "kind": "session", "intent": "stay open", "scopeIds": { "sessionId": "s2" } })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    let capsule_id = resp.json()["id"].as_str().unwrap().to_string();
+    let resp = c
+        .send(
+            "PATCH",
+            &format!("/v1/capsules/{capsule_id}/close"),
+            Some(PROJECT_A),
+            Some(json!([true, "summary via array", 0.5])),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let resp = c
+        .send(
+            "GET",
+            "/v1/capsules/open?sessionId=s2",
+            Some(PROJECT_A),
+            None,
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.json()["id"], capsule_id, "capsule must still be open");
+}
+
+/// Open a session capsule and return its close path.
+async fn open_session_capsule(c: &mut support::Client, session: &str) -> String {
+    let resp = c
+        .send(
+            "POST",
+            "/v1/capsules",
+            Some(PROJECT_A),
+            Some(json!({ "kind": "session", "intent": "optional", "scopeIds": { "sessionId": session } })),
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    format!("/v1/capsules/{}/close", resp.json()["id"].as_str().unwrap())
+}
+
+/// GH-301: the optional-body routes keep their behaviour. No `Content-Type`
+/// means no body, a non-JSON content type is 415, and a JSON content type
+/// with an empty body is a 400 syntax error.
+#[tokio::test]
+async fn optional_body_routes_keep_their_content_type_rules() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+
+    for (name, route) in [
+        ("close", None),
+        ("session-start", Some("/v1/context/session-start")),
+        ("pre-compact", Some("/v1/context/pre-compact")),
+    ] {
+        let (method, path) = match route {
+            Some(path) => ("POST", path.to_string()),
+            None => ("PATCH", open_session_capsule(&mut c, "opt-1").await),
+        };
+        let resp = c
+            .send_raw(method, &path, Some(PROJECT_A), Some("text/plain"), "{}")
+            .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{name}: non-JSON content type"
+        );
+        let resp = c
+            .send_raw(method, &path, Some(PROJECT_A), Some("application/json"), "")
+            .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::BAD_REQUEST,
+            "{name}: JSON content type with an empty body"
+        );
+        let resp = c.send_raw(method, &path, Some(PROJECT_A), None, "").await;
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "{name}: no content type is no body"
+        );
     }
 }
 
