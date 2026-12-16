@@ -568,13 +568,41 @@ impl SqliteKindlingStore {
         self.query_latest_closed_summary(scope, false)
     }
 
+    /// Id of the summary [`Self::latest_closed_summary_for_scope`] would
+    /// return if redacted summaries were not skipped. Retrieval uses it only
+    /// when a redacted summary is pinned: if that summary is the newest in
+    /// scope, the current-summary tier stays empty, as for any pinned current
+    /// summary (#351), instead of falling back (GH-365).
+    pub fn latest_closed_summary_id_including_redacted(
+        &self,
+        scope: &ScopeIds,
+    ) -> StoreResult<Option<String>> {
+        if scope.session_id.is_none() {
+            if let Some(summary) = self.query_closed_summary(scope, true, "1 = 1")? {
+                return Ok(Some(summary.id));
+            }
+        }
+        Ok(self
+            .query_closed_summary(scope, false, "1 = 1")?
+            .map(|summary| summary.id))
+    }
+
     fn query_latest_closed_summary(
         &self,
         scope: &ScopeIds,
         probe: bool,
     ) -> StoreResult<Option<Summary>> {
         let unredacted = summary_unredacted_sql(&self.conn, if probe { "summaries" } else { "s" });
-        let (sql, params) = latest_closed_summary_sql(scope, probe, &unredacted);
+        self.query_closed_summary(scope, probe, &unredacted)
+    }
+
+    fn query_closed_summary(
+        &self,
+        scope: &ScopeIds,
+        probe: bool,
+        unredacted: &str,
+    ) -> StoreResult<Option<Summary>> {
+        let (sql, params) = latest_closed_summary_sql(scope, probe, unredacted);
         let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_row(params_from_iter(params), RawSummary::from_row)
             .optional()?

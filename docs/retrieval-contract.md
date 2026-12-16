@@ -485,9 +485,11 @@ revision 10 redact summaries too. Its content is overwritten with
 redaction flag.
 
 - **Current summary (tier 2):** a redacted summary is skipped and the tier
-  falls back to the newest unredacted closed-capsule summary in scope. When
-  that fallback summary is pinned, the tier is empty, as for any pinned
-  current summary.
+  falls back to the newest unredacted closed-capsule summary in scope. The
+  exception is a pinned one: when the newest closed-capsule summary in scope
+  is redacted and pinned, the tier is empty, as it is for any pinned current
+  summary ([#351](https://github.com/eddacraft/kindling/issues/351)). The tier
+  is also empty when the fallback summary is itself pinned.
 - **Pins (tier 1):** a pin on a redacted summary resolves to nothing, so it
   is left out of the pins tier and of hook injection (session start,
   pre-compact), even with `include_redacted`.

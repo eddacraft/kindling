@@ -2305,15 +2305,29 @@ fn pinned_redacted_summary_is_neither_injected_nor_retrieved() {
             result.pins.is_empty(),
             "include_redacted={include_redacted}"
         );
-        assert_eq!(
-            result.current_summary.map(|s| s.content),
-            Some("older summary".to_string())
+        // The newest summary is pinned and redacted, so the current-summary
+        // tier stays empty, as for any pinned current summary (#351).
+        assert!(
+            result.current_summary.is_none(),
+            "include_redacted={include_redacted}: {:?}",
+            result.current_summary
         );
     }
     let ctx = svc.pre_compact_context_at(&scope, 3000).expect("ctx");
     assert!(ctx.pins.is_empty(), "{:?}", ctx.pins);
     let ctx = svc.session_start_context_at(&scope, 10, 3000).expect("ctx");
     assert!(ctx.pins.is_empty(), "{:?}", ctx.pins);
+
+    // Once a newer summary exists, the tier shows it again.
+    summarized_capsule(&svc, &scope, &["later"], "newest summary", 4000);
+    let result = svc
+        .retrieve_at(retrieve_opts("summary", scope.clone(), false), 5000)
+        .expect("retrieve");
+    assert!(result.pins.is_empty());
+    assert_eq!(
+        result.current_summary.map(|s| s.content),
+        Some("newest summary".to_string())
+    );
 }
 
 #[test]

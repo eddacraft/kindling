@@ -57,6 +57,9 @@ pub fn retrieve_at(
     // Step 2: resolve pins to their targets.
     let mut pin_results: Vec<PinResult> = Vec::new();
     let mut pinned_ids: Vec<Id> = Vec::new();
+    // Pinned summaries that are redacted (GH-365): left out of the pins tier,
+    // but remembered for the current-summary rule below.
+    let mut redacted_pinned_summaries: Vec<Id> = Vec::new();
 
     for pin in pins {
         let target = match pin.target_type {
@@ -64,11 +67,14 @@ pub fn retrieve_at(
                 .get_observation_by_id(&pin.target_id)?
                 .map(RetrievedEntity::Observation),
             // A redacted summary (GH-365) resolves to nothing, whatever
-            // `include_redacted` says, so its pin adds no entry and it is
-            // never also offered as the current summary.
-            PinTargetType::Summary => store
-                .get_unredacted_summary_by_id(&pin.target_id)?
-                .map(RetrievedEntity::Summary),
+            // `include_redacted` says, so its pin adds no entry.
+            PinTargetType::Summary => {
+                let live = store.get_unredacted_summary_by_id(&pin.target_id)?;
+                if live.is_none() && store.get_summary_by_id(&pin.target_id)?.is_some() {
+                    redacted_pinned_summaries.push(pin.target_id.clone());
+                }
+                live.map(RetrievedEntity::Summary)
+            }
         };
 
         if let Some(target) = target {
@@ -91,16 +97,24 @@ pub fn retrieve_at(
     // open capsule has none to offer. No entity appears in two tiers: when
     // that summary is already pinned it is returned as a pin, and the tier is
     // left empty rather than falling back to an older summary. Redacted
-    // summaries are skipped by the store, so the tier falls back past them.
+    // summaries are skipped by the store, so the tier falls back past them,
+    // except when the newest summary in scope is redacted and pinned: like
+    // any pinned current summary, it then leaves the tier empty (GH-365).
     // Match on target type too: observation and summary ids can collide.
-    let current_summary = store
-        .latest_closed_summary_for_scope(&options.scope_ids)?
-        .filter(|summary| {
-            !pin_results.iter().any(|result| {
-                result.pin.target_type == PinTargetType::Summary
-                    && result.pin.target_id == summary.id
-            })
-        });
+    let pinned_redacted_is_newest = !redacted_pinned_summaries.is_empty()
+        && store
+            .latest_closed_summary_id_including_redacted(&options.scope_ids)?
+            .is_some_and(|id| redacted_pinned_summaries.contains(&id));
+    let current_summary = if pinned_redacted_is_newest {
+        None
+    } else {
+        store.latest_closed_summary_for_scope(&options.scope_ids)?
+    }
+    .filter(|summary| {
+        !pin_results.iter().any(|result| {
+            result.pin.target_type == PinTargetType::Summary && result.pin.target_id == summary.id
+        })
+    });
     if let Some(summary) = &current_summary {
         if !pinned_ids.contains(&summary.id) {
             pinned_ids.push(summary.id.clone());
