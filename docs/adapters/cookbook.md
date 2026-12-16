@@ -110,7 +110,10 @@ FTS hits with provenance.
 
 ## Step 5: Close the capsule
 
-When the session ends, close with an optional summary:
+When the session ends, close with an optional summary. With
+`generateSummary: true` and no `summaryContent`, kindling writes a deterministic
+digest of the capsule's observations instead (confidence `0.5`, with
+`evidenceRefs`):
 
 ```typescript
 await kindling.closeCapsule(capsule.id, {

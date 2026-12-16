@@ -166,7 +166,8 @@ pub struct HookInput {
     /// Not stored: a capsule close has no field for it.
     pub reason: Option<String>,
     /// `context.summary` — a caller-supplied session summary, stored when the
-    /// capsule closes (SessionEnd). Claude Code does not send one.
+    /// capsule closes (SessionEnd). Claude Code does not send one; without it
+    /// the service stores a digest of the capsule's observations instead.
     pub summary: Option<String>,
     /// `context.source` — how the session started (SessionStart): `startup`,
     /// `resume`, `clear`, `compact` or `fork`.

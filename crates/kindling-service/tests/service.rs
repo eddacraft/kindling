@@ -210,7 +210,7 @@ fn close_capsule_generate_summary_persists_prefixed_summary() {
 }
 
 #[test]
-fn close_capsule_generate_summary_without_content_skips_summary() {
+fn close_capsule_generate_summary_on_empty_capsule_stores_nothing() {
     let svc = service();
     let capsule = svc
         .open_capsule(OpenCapsuleOptions {
@@ -235,6 +235,363 @@ fn close_capsule_generate_summary_without_content_skips_summary() {
         .get_latest_summary(&capsule.id)
         .expect("get summary")
         .is_none());
+}
+
+// ===== closing digest (SUMM-002) =====
+
+fn open_session(svc: &KindlingService, session: &str) -> String {
+    svc.open_capsule(OpenCapsuleOptions {
+        kind: CapsuleType::Session,
+        intent: "digest".to_string(),
+        scope_ids: session_scope(session),
+        id: None,
+    })
+    .expect("open")
+    .id
+}
+
+fn append_to(
+    svc: &KindlingService,
+    capsule_id: &str,
+    session: &str,
+    kind: ObservationKind,
+    content: &str,
+    provenance: serde_json::Value,
+) -> String {
+    svc.append_observation(
+        ObservationInput {
+            id: None,
+            kind,
+            content: content.to_string(),
+            provenance: provenance.as_object().cloned(),
+            ts: None,
+            scope_ids: session_scope(session),
+            redacted: None,
+        },
+        AppendObservationOptions {
+            capsule_id: Some(capsule_id.to_string()),
+            validate: true,
+        },
+    )
+    .expect("append")
+    .observation
+    .id
+}
+
+/// A captured session: a prompt, a file edit, a failing command, a subagent.
+/// Returns the observation ids in that order.
+fn seed_session(svc: &KindlingService, capsule_id: &str, session: &str) -> Vec<String> {
+    vec![
+        append_to(
+            svc,
+            capsule_id,
+            session,
+            ObservationKind::Message,
+            "make the parser tests pass",
+            serde_json::json!({"role": "user"}),
+        ),
+        append_to(
+            svc,
+            capsule_id,
+            session,
+            ObservationKind::FileDiff,
+            "Tool: Edit\n\nFile: src/parser.rs\n\nAction: Edited file",
+            serde_json::json!({"toolName": "Edit", "filePath": "src/parser.rs", "hasError": false}),
+        ),
+        append_to(
+            svc,
+            capsule_id,
+            session,
+            ObservationKind::Command,
+            "Tool: Bash\n\n$ cargo test\n\n1 failed",
+            serde_json::json!({"toolName": "Bash", "exitCode": 101, "hasError": false}),
+        ),
+        append_to(
+            svc,
+            capsule_id,
+            session,
+            ObservationKind::NodeEnd,
+            "Subagent: Explore\n\nOutput:\nthe tokenizer lives in lexer.rs",
+            serde_json::json!({"agentType": "Explore"}),
+        ),
+    ]
+}
+
+fn close_with_digest(svc: &KindlingService, capsule_id: &str) {
+    svc.close_capsule_at(
+        capsule_id,
+        CloseCapsuleOptions {
+            generate_summary: true,
+            summary_content: None,
+            // Ignored for a digest, which always records 0.5.
+            confidence: Some(0.9),
+        },
+        1_700_000_000_000,
+    )
+    .expect("close");
+}
+
+#[test]
+fn close_capsule_without_content_stores_a_digest_with_evidence() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg1");
+    let ids = seed_session(&svc, &capsule, "dg1");
+    close_with_digest(&svc, &capsule);
+
+    let summary = svc
+        .get_latest_summary(&capsule)
+        .expect("get summary")
+        .expect("digest stored");
+    assert_eq!(
+        summary.content,
+        "Session digest (built by kindling from this capsule's observations; not model-written)\n\
+         \n\
+         Files touched:\n\
+         - src/parser.rs\n\
+         \n\
+         Failed commands:\n\
+         - $ cargo test (exit 101)\n\
+         \n\
+         Recent prompts:\n\
+         - make the parser tests pass\n\
+         \n\
+         Subagent results:\n\
+         - Subagent: Explore Output: the tokenizer lives in lexer.rs"
+    );
+    assert_eq!(summary.confidence, 0.5);
+    assert_eq!(summary.created_at, 1_700_000_000_000);
+    assert_eq!(
+        summary.evidence_refs,
+        vec![
+            ids[1].clone(),
+            ids[2].clone(),
+            ids[0].clone(),
+            ids[3].clone()
+        ]
+    );
+
+    // It is the scope's current summary for retrieval.
+    let result = svc
+        .retrieve(RetrieveOptions {
+            query: "parser".to_string(),
+            scope_ids: session_scope("dg1"),
+            ..Default::default()
+        })
+        .expect("retrieve");
+    assert_eq!(
+        result.current_summary.map(|s| s.id),
+        Some(summary.id.clone())
+    );
+}
+
+#[test]
+fn close_capsule_digest_is_deterministic() {
+    let svc = service();
+    let first = open_session(&svc, "dg2a");
+    seed_session(&svc, &first, "dg2a");
+    close_with_digest(&svc, &first);
+    let second = open_session(&svc, "dg2b");
+    seed_session(&svc, &second, "dg2b");
+    close_with_digest(&svc, &second);
+
+    let a = svc.get_latest_summary(&first).unwrap().unwrap();
+    let b = svc.get_latest_summary(&second).unwrap().unwrap();
+    assert_eq!(a.content, b.content);
+    assert_eq!(a.evidence_refs.len(), b.evidence_refs.len());
+}
+
+#[test]
+fn close_capsule_explicit_content_wins_over_the_digest() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg3");
+    seed_session(&svc, &capsule, "dg3");
+    svc.close_capsule(
+        &capsule,
+        CloseCapsuleOptions {
+            generate_summary: true,
+            summary_content: Some("my own words".to_string()),
+            confidence: Some(0.9),
+        },
+    )
+    .expect("close");
+
+    let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
+    assert_eq!(summary.content, "my own words");
+    assert_eq!(summary.confidence, 0.9);
+    assert!(summary.evidence_refs.is_empty());
+}
+
+#[test]
+fn close_capsule_without_generate_summary_stores_no_digest() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg4");
+    seed_session(&svc, &capsule, "dg4");
+    svc.close_capsule(&capsule, CloseCapsuleOptions::default())
+        .expect("close");
+    assert!(svc.get_latest_summary(&capsule).unwrap().is_none());
+}
+
+/// Write `observation` straight to the store and link it to `capsule`,
+/// skipping the service boundary's cleanup, as an import can.
+fn insert_unsanitized(
+    svc: &KindlingService,
+    capsule: &str,
+    observation: kindling_types::Observation,
+) {
+    let id = observation.id.clone();
+    svc.store()
+        .insert_observation(&observation)
+        .expect("insert raw");
+    svc.store()
+        .attach_observation_to_capsule(capsule, &id)
+        .expect("attach");
+}
+
+fn raw_observation(
+    id: &str,
+    kind: ObservationKind,
+    content: &str,
+    provenance: serde_json::Value,
+    session: &str,
+) -> kindling_types::Observation {
+    kindling_types::Observation {
+        id: id.to_string(),
+        kind,
+        content: content.to_string(),
+        provenance: provenance.as_object().cloned().unwrap(),
+        ts: 1,
+        scope_ids: session_scope(session),
+        redacted: false,
+    }
+}
+
+/// The digest applies the service boundary's content cleanup to every line,
+/// so an observation that reached the store without it (written straight to
+/// the store here, as an import could) is masked in the digest: secrets.
+#[test]
+fn close_capsule_digest_masks_secrets() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg5");
+    let raw = "deploy with sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz1234 now";
+    insert_unsanitized(
+        &svc,
+        &capsule,
+        raw_observation(
+            "raw-secret",
+            ObservationKind::Message,
+            raw,
+            serde_json::json!({"role": "user"}),
+            "dg5",
+        ),
+    );
+    close_with_digest(&svc, &capsule);
+
+    let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
+    assert!(
+        !summary.content.contains("sk-ant-api03"),
+        "{}",
+        summary.content
+    );
+    assert!(
+        summary
+            .content
+            .contains(&kindling_service::filter::mask_secrets(raw)),
+        "{}",
+        summary.content
+    );
+}
+
+/// The same cleanup strips URL credentials and scrubs command variable
+/// assignments, matching what the boundary stores for the same content.
+#[test]
+fn close_capsule_digest_strips_url_credentials_and_command_assignments() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg8");
+    insert_unsanitized(
+        &svc,
+        &capsule,
+        raw_observation(
+            "raw-url",
+            ObservationKind::Message,
+            "clone https://alice:hunter2@git.example.com/repo.git?token=sekrit",
+            serde_json::json!({"role": "user"}),
+            "dg8",
+        ),
+    );
+    insert_unsanitized(
+        &svc,
+        &capsule,
+        raw_observation(
+            "raw-cmd",
+            ObservationKind::Command,
+            "Tool: Bash\n\n$ NPM_TOKEN=abc123secretvalue npm publish",
+            serde_json::json!({"toolName": "Bash", "exitCode": 1}),
+            "dg8",
+        ),
+    );
+    close_with_digest(&svc, &capsule);
+
+    let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
+    for leaked in ["alice", "hunter2", "sekrit", "abc123secretvalue"] {
+        assert!(
+            !summary.content.contains(leaked),
+            "{leaked} in {}",
+            summary.content
+        );
+    }
+    assert!(
+        summary
+            .content
+            .contains("- $ NPM_TOKEN=[REDACTED] npm publish (exit 1)"),
+        "{}",
+        summary.content
+    );
+    assert!(
+        summary.content.contains("git.example.com/repo.git"),
+        "{}",
+        summary.content
+    );
+    assert_eq!(summary.evidence_refs, ["raw-cmd", "raw-url"]);
+}
+
+/// A capsule holding a forgotten observation: the digest leaves it out, and
+/// SUMM-001's insert trigger then redacts the digest itself, because other
+/// lines may restate the forgotten one. Nothing of the session resurfaces.
+#[test]
+fn close_capsule_digest_of_a_capsule_with_a_forgotten_observation_is_redacted() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg6");
+    let ids = seed_session(&svc, &capsule, "dg6");
+    svc.forget(&ids[0]).expect("forget the prompt");
+    close_with_digest(&svc, &capsule);
+
+    let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
+    assert_eq!(summary.content, "[redacted]");
+    assert!(!summary.evidence_refs.contains(&ids[0]));
+    assert_eq!(summary.evidence_refs.len(), 3, "{summary:?}");
+    let result = svc
+        .retrieve(RetrieveOptions {
+            query: "parser".to_string(),
+            scope_ids: session_scope("dg6"),
+            ..Default::default()
+        })
+        .expect("retrieve");
+    assert!(result.current_summary.is_none(), "{result:?}");
+    assert!(svc.latest_summary(&session_scope("dg6")).unwrap().is_none());
+}
+
+/// Forgetting an observation after close redacts the digest that used it.
+#[test]
+fn forget_after_close_redacts_the_digest() {
+    let svc = service();
+    let capsule = open_session(&svc, "dg7");
+    let ids = seed_session(&svc, &capsule, "dg7");
+    close_with_digest(&svc, &capsule);
+    svc.forget(&ids[2]).expect("forget the command");
+
+    let summary = svc.get_latest_summary(&capsule).unwrap().unwrap();
+    assert_eq!(summary.content, "[redacted]");
+    assert!(svc.latest_summary(&session_scope("dg7")).unwrap().is_none());
 }
 
 #[test]

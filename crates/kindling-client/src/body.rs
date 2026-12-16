@@ -24,7 +24,8 @@ pub(crate) struct OpenCapsuleBody {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloseCapsuleBody {
-    /// Ask the daemon to generate a summary on close.
+    /// Store a summary on close: `summary_content` when given, otherwise the
+    /// daemon's deterministic closing digest of the capsule's observations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generate_summary: Option<bool>,
     /// Provide summary content directly.
