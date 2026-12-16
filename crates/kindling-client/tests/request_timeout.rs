@@ -153,6 +153,171 @@ async fn stalled_tcp_daemon_times_out() {
     assert_times_out(client.health()).await;
 }
 
+/// Request body for the stalled-upload tests: far larger than any loopback
+/// socket buffer (UDS or autotuned TCP), so most of it is still unsent when the
+/// listener stops reading.
+const UPLOAD_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// How much the stalled listener reads before it stops: past the request head
+/// and into the body.
+const UPLOAD_PREFIX_BYTES: usize = 64 * 1024;
+/// Upper bound on how long after the listener stalls the deadline may fire.
+/// Generous, so CPU load cannot flake it; a regression that leaves the upload
+/// unbounded hangs until `GUARD` instead. Measured from the stall, not from the
+/// call, because building and serialising the large body happens before the
+/// request deadline starts and takes seconds on a loaded runner.
+const UPLOAD_SLACK: Duration = Duration::from_secs(5);
+
+/// What a stalled-upload listener reports back to the test.
+struct StalledUpload {
+    /// When the listener stopped reading.
+    stalled_at: tokio::sync::oneshot::Receiver<Instant>,
+    /// Tells the listener to drain the connection once the client gave up.
+    drain: tokio::sync::oneshot::Sender<()>,
+    /// Total request bytes that reached the listener, sent after the drain.
+    total: tokio::sync::oneshot::Receiver<usize>,
+}
+
+/// Serve one connection from `accept` as a daemon that wedges partway through
+/// the request body: read `UPLOAD_PREFIX_BYTES`, then stop reading and hold
+/// the connection open. When the test signals `drain`, read everything the
+/// client managed to send until EOF and report the total, which shows whether
+/// the client finished uploading before the deadline fired.
+fn stall_upload<S, F>(accept: F) -> StalledUpload
+where
+    S: tokio::io::AsyncRead + Unpin + Send + 'static,
+    F: std::future::Future<Output = S> + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::oneshot;
+
+    let (stalled_tx, stalled_at) = oneshot::channel();
+    let (drain, drain_rx) = oneshot::channel::<()>();
+    let (total_tx, total) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut stream = accept.await;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        while read < UPLOAD_PREFIX_BYTES {
+            match stream.read(&mut buf[..UPLOAD_PREFIX_BYTES - read]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read += n,
+            }
+        }
+        let _ = stalled_tx.send(Instant::now());
+        if drain_rx.await.is_err() {
+            return;
+        }
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => read += n,
+            }
+        }
+        let _ = total_tx.send(read);
+    });
+    StalledUpload {
+        stalled_at,
+        drain,
+        total,
+    }
+}
+
+/// Run `append` against a listener that stalls mid-body and assert the request
+/// deadline cut the upload off: the call fails with the timeout error soon
+/// after the stall, and fewer bytes than the body ever reached the listener.
+async fn assert_stalled_upload_times_out<T: std::fmt::Debug>(
+    append: impl std::future::Future<Output = Result<T, ClientError>>,
+    listener: StalledUpload,
+) {
+    let start = Instant::now();
+    let outcome = tokio::time::timeout(GUARD, append)
+        .await
+        .expect("upload hung past the outer guard: the deadline does not cover the body");
+    let returned_at = Instant::now();
+    match outcome {
+        Err(ClientError::Http(msg)) => assert!(
+            msg.contains("timed out after"),
+            "timeout error should say so: {msg}"
+        ),
+        other => panic!("expected ClientError::Http timeout, got {other:?}"),
+    }
+    assert!(
+        returned_at - start >= BUDGET,
+        "deadline fired before the budget: {:?} < {BUDGET:?}",
+        returned_at - start
+    );
+    let stalled_at = listener
+        .stalled_at
+        .await
+        .expect("listener never reached the body: no stall during upload");
+    let after_stall = returned_at.saturating_duration_since(stalled_at);
+    assert!(
+        after_stall < BUDGET + UPLOAD_SLACK,
+        "deadline fired too late after the stall: {after_stall:?}"
+    );
+
+    listener.drain.send(()).expect("listener task ended early");
+    // Draining what the client sent can take a while through debug-build TLS
+    // on a loaded runner, so allow up to the outer guard.
+    let total = tokio::time::timeout(GUARD, listener.total)
+        .await
+        .expect("connection still open after the timeout: not released")
+        .expect("listener task ended without draining");
+    assert!(
+        total >= UPLOAD_PREFIX_BYTES,
+        "listener received only {total} bytes: the upload never reached the body"
+    );
+    assert!(
+        total < UPLOAD_BODY_BYTES,
+        "listener received {total} bytes, at least the whole body: the stall was not during upload"
+    );
+}
+
+/// A UDS daemon that stops reading partway through a multi-MiB request body is
+/// cut off by the request deadline, not only one that stalls before answering.
+#[cfg(unix)]
+#[tokio::test]
+async fn stalled_uds_upload_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket_path = dir.path().join("stalled-upload.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind socket");
+    let stalled = stall_upload(async move { listener.accept().await.expect("accept").0 });
+
+    let client = Client::with_config(config(
+        socket_path,
+        dir.path().join("unused.port"),
+        Transport::Uds,
+    ))
+    .with_request_timeout(BUDGET);
+    let body = "x".repeat(UPLOAD_BODY_BYTES);
+    assert_stalled_upload_times_out(
+        client.append_observation(message_input(&body), None, None),
+        stalled,
+    )
+    .await;
+}
+
+/// As [`stalled_uds_upload_times_out`], over the TLS loopback TCP transport.
+#[tokio::test]
+async fn stalled_tcp_upload_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tls::TestListener::bind(dir.path()).await;
+    let stalled = stall_upload(async move { listener.accept().await.expect("accept").0 });
+
+    let client = Client::with_config(config(
+        dir.path().join("unused.sock"),
+        dir.path().join("kindling.port"),
+        Transport::Tcp,
+    ))
+    .with_request_timeout(BUDGET);
+    let body = "x".repeat(UPLOAD_BODY_BYTES);
+    assert_stalled_upload_times_out(
+        client.append_observation(message_input(&body), None, None),
+        stalled,
+    )
+    .await;
+}
+
 /// A daemon that delays the response head, then never sends the promised body,
 /// is still cut off by the one deadline started at the request: headers and
 /// body share it. Prompt headers would let a restarted body timer look like
