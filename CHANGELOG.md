@@ -50,6 +50,10 @@ ended with v0.4.0.
 - **Schema revision 10 (#365).** The database gains a `summaries.redacted` column and triggers that redact summaries when an observation is forgotten. `PRAGMA user_version` stays at 6, so 0.4 and 0.5 binaries still open the database, and their own `forget` calls redact summaries too, because the triggers live in the database. `/v1/health` reports `schemaRevision` 10; the wire `schemaVersion` stays 6.
   - **Upgrade note:** the first writable open after upgrading migrates the database once. It redacts the summary of every capsule that already holds a forgotten observation, so a summary you saw before the upgrade may now read `[redacted]`. This cannot be undone. Take a copy of the database first if you need the old text. In Rust, `SqliteKindlingStore::export_summaries` gains an `include_redacted` argument.
 
+- **API extractor rejections now return the JSON error body (#677).** A v1 request the daemon could not read before it reached the handler (a non-JSON `Content-Type`, malformed JSON, a body of the wrong shape, a body over the size limit, or a malformed query on `GET /v1/capsules/open`) was answered in `text/plain` with axum's message. It now gets `Content-Type: application/json` and `{ "error": "<message>" }`, like every other v1 error, with the same status as before (415, 400, 422 or 413). The keyed generic-event error bodies and the 401, 404, 405, 408 and 503 responses are unchanged.
+  - **Integrator note:** read the message from the `error` field; a client that also handles a `text/plain` body keeps working with older daemons, as the Rust and TypeScript clients do.
+  - **Library note:** `kindling_server::ApiError` is now `#[non_exhaustive]`; add a `_ =>` arm to exhaustive matches.
+
 ## [0.5.0] - 2026-12-12
 
 ### Upgrade notes

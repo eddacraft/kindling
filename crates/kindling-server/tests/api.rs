@@ -1880,6 +1880,105 @@ async fn optional_body_routes_keep_their_content_type_rules() {
     }
 }
 
+/// Assert a v1 extractor rejection: the given status, a JSON content type and
+/// a body that is exactly `{ "error": string }` (GH-677).
+fn assert_json_rejection(resp: &support::TestResponse, status: StatusCode, context: &str) {
+    assert_eq!(resp.status, status, "{context}: status");
+    assert_eq!(
+        resp.headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+        "{context}: content type"
+    );
+    let body = resp.json();
+    let object = body
+        .as_object()
+        .unwrap_or_else(|| panic!("{context}: body is not an object: {body}"));
+    assert_eq!(object.len(), 1, "{context}: only an error field: {body}");
+    let message = object["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{context}: error is not a string: {body}"));
+    assert!(!message.is_empty(), "{context}: empty error message");
+}
+
+/// GH-677: an extractor rejection on any v1 body route keeps its status (415
+/// for a non-JSON content type, 400 for malformed JSON, 422 for a body of the
+/// wrong shape, 413 for a body over the limit) and renders as the v1 JSON
+/// error body, not axum's plain text.
+#[tokio::test]
+async fn body_rejections_are_json_on_every_route() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    // Over axum's default 2 MiB body limit.
+    let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(2 * 1024 * 1024 + 1));
+
+    for (method, path) in BODY_ROUTES {
+        let path = path.replace("{id}", "no-such-capsule");
+        let cases = [
+            (Some("text/plain"), "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (Some("application/json"), "{", StatusCode::BAD_REQUEST),
+            (
+                Some("application/json"),
+                "[]",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                Some("application/json"),
+                oversized.as_str(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ];
+        for (content_type, body, status) in cases {
+            let context = format!("{method} {path} ({content_type:?}, expected {status})");
+            for project in [Some(PROJECT_A), None] {
+                // A fresh connection per case: the server may close it after
+                // refusing an oversized body.
+                let mut c = daemon.connect().await;
+                let resp = c.send_raw(method, &path, project, content_type, body).await;
+                assert_json_rejection(&resp, status, &format!("{context}, project {project:?}"));
+            }
+        }
+    }
+
+    // The 404 for an unknown route and the 405 for a wrong method stay as
+    // they were: empty bodies, which `absent_route` in kindling-client relies on.
+    let resp = c
+        .send_raw("POST", "/v1/no-such-route", Some(PROJECT_A), None, "")
+        .await;
+    assert_eq!(resp.status, StatusCode::NOT_FOUND);
+    assert!(resp.body.is_empty(), "404 body: {:?}", resp.body);
+    let resp = c
+        .send_raw("GET", "/v1/retrieve", Some(PROJECT_A), None, "")
+        .await;
+    assert_eq!(resp.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(resp.body.is_empty(), "405 body: {:?}", resp.body);
+}
+
+/// GH-677: a malformed query on `GET /v1/capsules/open` is a 400 with the v1
+/// JSON error body, with or without the project header.
+#[tokio::test]
+async fn query_rejection_is_json() {
+    let daemon = TestDaemon::start().await;
+    let mut c = daemon.connect().await;
+    for project in [Some(PROJECT_A), None] {
+        let resp = c
+            .send_raw(
+                "GET",
+                "/v1/capsules/open?sessionId=a&sessionId=b",
+                project,
+                None,
+                "",
+            )
+            .await;
+        assert_json_rejection(
+            &resp,
+            StatusCode::BAD_REQUEST,
+            &format!("duplicate sessionId, project {project:?}"),
+        );
+    }
+}
+
 /// GH-311: retrieval queries are literal text by default, so identifiers with
 /// punctuation match. `queryMode: "advanced"` keeps FTS5 syntax, and a
 /// malformed advanced query is a 400 with the parse error, not an empty 200.

@@ -734,7 +734,61 @@ fn ensure_status(raw: &transport::RawResponse, expected: &[StatusCode]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::percent_encode;
+    use super::{ensure_status, ClientError, StatusCode};
     use super::{ScopeIds, SessionStartContextBody};
+    use crate::instance::DaemonObservation;
+    use crate::transport::RawResponse;
+
+    fn api_error(status: StatusCode, body: &'static [u8]) -> (u16, String) {
+        let raw = RawResponse {
+            status,
+            body: body.into(),
+            observation: DaemonObservation {
+                instance: None,
+                generation: 0,
+            },
+        };
+        match ensure_status(&raw, &[StatusCode::OK]) {
+            Err(ClientError::Api { status, message }) => (status, message),
+            other => panic!("expected ClientError::Api, got {other:?}"),
+        }
+    }
+
+    /// GH-677: the daemon answers extractor rejections with `{ "error": … }`;
+    /// an older daemon answered them in text/plain. Both read as the message.
+    #[test]
+    fn ensure_status_reads_json_and_text_error_bodies() {
+        assert_eq!(
+            api_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                br#"{"error":"Expected request with `Content-Type: application/json`"}"#,
+            ),
+            (
+                415,
+                "Expected request with `Content-Type: application/json`".to_string()
+            )
+        );
+        assert_eq!(
+            api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                b"Failed to deserialize the JSON body",
+            ),
+            (422, "Failed to deserialize the JSON body".to_string())
+        );
+        assert_eq!(
+            api_error(StatusCode::NOT_FOUND, b""),
+            (404, "Not Found".to_string())
+        );
+        let raw = RawResponse {
+            status: StatusCode::OK,
+            body: b"{}"[..].into(),
+            observation: DaemonObservation {
+                instance: None,
+                generation: 0,
+            },
+        };
+        assert!(ensure_status(&raw, &[StatusCode::OK]).is_ok());
+    }
 
     #[test]
     fn session_start_body_omits_an_unset_source() {
