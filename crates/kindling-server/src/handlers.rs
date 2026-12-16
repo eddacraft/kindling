@@ -175,6 +175,11 @@ pub async fn open_capsule(
 }
 
 /// `PATCH /v1/capsules/:id/close` — close a capsule.
+///
+/// The body is optional: a request with no `Content-Type` has no body and
+/// uses the defaults. A JSON `Content-Type` needs a JSON object body, so a JSON
+/// `Content-Type` with an empty body is a `400`; any other `Content-Type` is a
+/// `415`.
 pub async fn close_capsule(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -331,8 +336,13 @@ pub async fn forget_observation(
 
 /// `POST /v1/context/session-start` — assemble + format the SessionStart
 /// injection. Returns `{ "additionalContext": string | null }` (null when there
-/// is nothing to inject). An empty/absent body is accepted. `source` `compact`
-/// or `resume` appends the latest session summary to the block.
+/// is nothing to inject). `source` `compact` or `resume` appends the latest
+/// session summary to the block.
+///
+/// The body is optional: a request with no `Content-Type` has no body and
+/// uses the defaults. A JSON `Content-Type` needs a JSON object body, so a JSON
+/// `Content-Type` with an empty body is a `400`; any other `Content-Type` is a
+/// `415`.
 pub async fn session_start_context(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -366,8 +376,12 @@ pub async fn session_start_context(
 }
 
 /// `POST /v1/context/pre-compact` — assemble + format the PreCompact injection.
-/// Returns `{ "additionalContext": string | null }`. An empty/absent body is
-/// accepted.
+/// Returns `{ "additionalContext": string | null }`.
+///
+/// The body is optional: a request with no `Content-Type` has no body and
+/// uses the defaults. A JSON `Content-Type` needs a JSON object body, so a JSON
+/// `Content-Type` with an empty body is a `400`; any other `Content-Type` is a
+/// `415`.
 pub async fn pre_compact_context(
     State(state): State<AppState>,
     headers: HeaderMap,
