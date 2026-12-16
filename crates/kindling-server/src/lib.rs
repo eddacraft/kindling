@@ -638,36 +638,19 @@ async fn serve_on_uds(
     control: &ServeControl,
     ownership: &mut ServeOwnership,
 ) -> Result<(), ServerError> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::net::UnixListener;
-
-    // A leftover socket from an unclean shutdown would make bind fail with
-    // EADDRINUSE. Remove it only when the path is already a socket (the PID
-    // lock guarantees no live daemon is using it). A regular file at this
-    // path is left untouched so startup cannot delete user data.
+    // A leftover socket from an unclean shutdown would make placing the new
+    // one fail with EEXIST. Remove it only when the path is already a socket
+    // (the PID lock guarantees no live daemon is using it). A regular file at
+    // this path is left untouched so startup cannot delete user data.
     let _ = remove_unix_socket(&config.socket_path, None);
-    if let Some(parent) = config.socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-            // Defence in depth: the socket is chmod'd to 0600 only after bind,
-            // so for a brief window it carries the process umask. Lock the
-            // containing directory to the owner (0700) so no other local user
-            // can reach the socket during that window — filesystem permissions
-            // are the daemon's only authn (per the design spec).
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    let listener = UnixListener::bind(&config.socket_path)?;
-    let bound = unix_socket_identity(&config.socket_path).ok().flatten();
+    prepare_socket_dir(&config.socket_path, &config.kindling_home)?;
+    let (listener, bound) = bind_private_socket(&config.socket_path)?;
     // From here on the socket is removed with ownership: on return, on error,
     // and when this future is dropped (after admitted work drains).
     ownership.remove_on_release(Rendezvous::Socket {
         path: config.socket_path.clone(),
         bound,
     });
-    // Restrict the socket to the owning user (0600) after bind, before serving.
-    std::fs::set_permissions(&config.socket_path, std::fs::Permissions::from_mode(0o600))?;
 
     control.mark_ready();
     let idle_timeout = config.idle_timeout;
@@ -728,6 +711,92 @@ async fn serve_on_tcp(
         .into_future();
     run_until_drained(server, &activity, stop_rx).await?;
     Ok(())
+}
+
+/// Make sure the socket's parent directory exists, without loosening or
+/// tightening a directory the caller supplied (GH-515).
+///
+/// Directories kindling owns are private (`0700`): the kindling home, and any
+/// directory created here. An existing caller-supplied directory keeps its
+/// mode; [`bind_private_socket`] keeps the socket private inside it.
+#[cfg(unix)]
+fn prepare_socket_dir(
+    socket_path: &std::path::Path,
+    kindling_home: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let Some(parent) = socket_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    let private = std::fs::Permissions::from_mode(0o700);
+    if !parent.try_exists()? {
+        // Every missing level is created 0700 (the umask can only narrow it);
+        // the leaf is set explicitly in case the umask stripped owner bits.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        std::fs::set_permissions(parent, private)?;
+    } else if is_same_dir(parent, kindling_home) {
+        std::fs::set_permissions(parent, private)?;
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` name the same existing directory.
+#[cfg(unix)]
+fn is_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Bind the daemon socket at `path` with no window in which another user can
+/// connect to it.
+///
+/// `bind` creates the socket with the process umask, and the umask is
+/// process-wide (the server may run inside a host application), so it is not
+/// narrowed here. Instead the socket is bound inside a fresh `0700`
+/// subdirectory of the target directory, where no other user can reach it,
+/// set to `0600`, and only then linked into place. `link` is atomic on the
+/// same filesystem and, unlike `rename`, never replaces an existing entry, so
+/// a regular file or symlink at `path` is left alone and startup fails. The
+/// subdirectory and its entry are removed on success and on every error.
+///
+/// Returns the listener and the identity of the socket now at `path`.
+#[cfg(unix)]
+fn bind_private_socket(
+    path: &std::path::Path,
+) -> std::io::Result<(tokio::net::UnixListener, Option<BoundSocket>)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // `mkdir` with a random name: it fails rather than follow anything an
+    // attacker planted, and tempfile retries on a name collision. The short
+    // names keep the staging path within the socket path-length limit.
+    let staging = tempfile::Builder::new()
+        .prefix(".kb")
+        .rand_bytes(6)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let staged = staging.path().join("s");
+    let listener = tokio::net::UnixListener::bind(&staged)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+    let bound = unix_socket_identity(&staged)?;
+    std::fs::hard_link(&staged, path)?;
+    // Best effort: the socket is already in place and owned by the caller's
+    // cleanup, so a failure here only leaves an empty private directory.
+    let _ = staging.close();
+    Ok((listener, bound))
 }
 
 fn remove_path_if_exists(path: &std::path::Path) -> std::io::Result<()> {
