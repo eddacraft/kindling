@@ -47,6 +47,7 @@ ended with v0.4.0.
 
 - **API extractor rejections now return the JSON error body (#677).** A v1 request the daemon could not read before it reached the handler (a non-JSON `Content-Type`, malformed JSON, a body of the wrong shape, a body over the size limit, or a malformed query on `GET /v1/capsules/open`) was answered in `text/plain` with axum's message. It now gets `Content-Type: application/json` and `{ "error": "<message>" }`, like every other v1 error, with the same status as before (415, 400, 422 or 413). The keyed generic-event error bodies and the 401, 404, 405, 408 and 503 responses are unchanged.
   - **Integrator note:** read the message from the `error` field; a client that also handles a `text/plain` body keeps working with older daemons, as the Rust and TypeScript clients do.
+  - **Library note:** `kindling_server::ApiError` is now `#[non_exhaustive]`; add a `_ =>` arm to exhaustive matches.
 
 ## [0.5.0] - 2026-12-12
 

@@ -37,13 +37,17 @@ fn display_pid(pid: &Option<i32>) -> String {
 }
 
 /// Per-request error mapped to an HTTP status + JSON body `{ "error": "…" }`.
+///
+/// `#[non_exhaustive]`: a `match` outside this crate needs a `_ =>` arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ApiError {
     /// An axum extractor rejected the request before the handler ran: a
     /// non-JSON content type (415), an unreadable or malformed body or query
     /// (400), a body of the wrong shape (422) or one over the size limit
-    /// (413). Carries the rejection's own status and message (GH-677).
-    Rejection(StatusCode, String),
+    /// (413). Carries the rejection's own status and message (GH-677). Only
+    /// this crate can build one.
+    Rejection(Rejection),
     /// 400 — malformed request, missing project header, validation failure,
     /// or an advanced search query that is not valid FTS5 syntax.
     BadRequest(String),
@@ -55,10 +59,18 @@ pub enum ApiError {
     Internal(String),
 }
 
+/// The status and message of an extractor rejection ([`ApiError::Rejection`]).
+/// Its fields are private, so only this crate can build one.
+#[derive(Debug)]
+pub struct Rejection {
+    status: StatusCode,
+    message: String,
+}
+
 impl ApiError {
     fn parts(&self) -> (StatusCode, &str) {
         match self {
-            ApiError::Rejection(status, m) => (*status, m),
+            ApiError::Rejection(r) => (r.status, &r.message),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
@@ -71,12 +83,18 @@ impl ApiError {
     /// An extractor rejection with its own status and message (GH-677).
     /// Crate-private so axum's rejection types stay out of the public API.
     pub(crate) fn from_json_rejection(rejection: JsonRejection) -> Self {
-        ApiError::Rejection(rejection.status(), rejection.body_text())
+        ApiError::Rejection(Rejection {
+            status: rejection.status(),
+            message: rejection.body_text(),
+        })
     }
 
     /// The query-string counterpart of [`ApiError::from_json_rejection`].
     pub(crate) fn from_query_rejection(rejection: QueryRejection) -> Self {
-        ApiError::Rejection(rejection.status(), rejection.body_text())
+        ApiError::Rejection(Rejection {
+            status: rejection.status(),
+            message: rejection.body_text(),
+        })
     }
 }
 
