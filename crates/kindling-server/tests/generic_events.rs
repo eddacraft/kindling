@@ -882,3 +882,118 @@ async fn default_daemon_settings_keep_the_64_mib_floor_and_no_quota() {
     assert_eq!(features[0]["name"], "generic-event", "{features:?}");
     assert!(features[0]["limits"].get("projectQuotaBytes").is_none());
 }
+
+async fn post_raw(router: &Router, route: &str, body: &str) -> (StatusCode, Value) {
+    let request = Request::post(route)
+        .header("content-type", "application/json")
+        .header(PROJECT_HEADER, PROJECT_A)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// GH-301: the keyed routes take a JSON object only. An array, positional or
+/// empty, behind leading whitespace or not, is the same `400 invalid_envelope`
+/// on `envelope` that the Rust client maps to `InvalidEnvelope`.
+#[tokio::test]
+async fn array_bodies_are_rejected_on_every_route() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+
+    let positional_envelope = json!([
+        1,
+        "example.audit",
+        1,
+        "event-1",
+        { "sessionId": "session-1" },
+        "eyJrIjoidiJ9"
+    ]);
+    let positional_key = json!(["example.audit", "event-1"]);
+    let rows = [
+        (APPEND, positional_envelope, envelope()),
+        (
+            LOOKUP,
+            positional_key.clone(),
+            json!({ "schemaName": "example.audit", "key": "event-1" }),
+        ),
+        (
+            FORGET,
+            positional_key,
+            json!({ "schemaName": "example.audit", "key": "event-1" }),
+        ),
+    ];
+
+    for (route, positional, control) in rows {
+        for body in [
+            "[]".to_string(),
+            positional.to_string(),
+            format!(" \t\r\n{positional}"),
+            " \t\r\n[]".to_string(),
+        ] {
+            let (status, error) = post_raw(&router, route, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {body:?}: {error}");
+            assert_eq!(error["code"], "invalid_envelope", "{route} {body:?}");
+            assert_eq!(
+                error["details"],
+                json!({ "field": "envelope" }),
+                "{route} {body:?}"
+            );
+        }
+        let (status, body) = post(&router, route, Some(PROJECT_A), control).await;
+        assert!(
+            status.is_success(),
+            "{route}: object control got {status}: {body}"
+        );
+    }
+}
+
+/// GH-301: a rejected positional forget leaves the event in place.
+#[tokio::test]
+async fn positional_forget_leaves_the_event_found() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+    let key = json!({ "schemaName": "example.audit", "key": "event-1" });
+
+    let (status, _) = post(&router, APPEND, Some(PROJECT_A), envelope()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post_raw(&router, FORGET, r#"["example.audit","event-1"]"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, lookup) = post(&router, LOOKUP, Some(PROJECT_A), key).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lookup["state"], "found", "{lookup}");
+}
+
+/// The object-only decode keeps serde's field paths, so a mistyped field is
+/// still reported by name (the Rust client surfaces `details.field`).
+#[tokio::test]
+async fn object_decode_errors_keep_their_field() {
+    let home = tempfile::tempdir().unwrap();
+    let router = build_router(AppState::new(home.path().to_path_buf()), None);
+
+    for (field, value, expected) in [
+        ("envelopeVersion", json!("one"), "envelopeVersion"),
+        ("schemaVersion", json!("one"), "schemaVersion"),
+        ("scopeIds", json!(["session-1"]), "scopeIds"),
+        ("scopeIds", json!({ "sessionId": 7 }), "scopeIds.sessionId"),
+        ("payload", json!(7), "payload"),
+    ] {
+        let mut body = envelope();
+        body[field] = value;
+        assert_error(
+            &router,
+            APPEND,
+            Some(PROJECT_A),
+            body,
+            StatusCode::BAD_REQUEST,
+            "invalid_envelope",
+            json!({ "field": expected }),
+        )
+        .await;
+    }
+}

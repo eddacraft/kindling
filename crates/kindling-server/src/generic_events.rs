@@ -21,6 +21,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
 use crate::handlers::project_root;
+use crate::json_object::ObjectOnly;
 use crate::state::{wall_clock_ms, AppState, KeyedTaskError};
 
 /// Base64 expansion plus room for the rest of the envelope and JSON framing.
@@ -205,7 +206,10 @@ async fn decode_request<T: DeserializeOwned + Send + 'static>(
     }
     let bytes = body.map_err(|error| WireError::from_json(error.into()))?;
     let decoded = tokio::task::spawn_blocking(move || {
-        let Json(decoded) = Json::<T>::from_bytes(&bytes).map_err(WireError::from_json)?;
+        // Object-only (GH-301): an array body maps to `invalid_envelope` on
+        // `envelope` through `from_json`, like any other non-object body.
+        let Json(ObjectOnly(decoded)) =
+            Json::<ObjectOnly<T>>::from_bytes(&bytes).map_err(WireError::from_json)?;
         validate(&decoded).map_err(|error| WireError::from_service(&error))?;
         Ok::<T, WireError>(decoded)
     })
