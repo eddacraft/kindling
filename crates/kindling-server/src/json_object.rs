@@ -12,16 +12,21 @@
 //! are unchanged: 415 for a non-JSON content type, 413/400 for body read
 //! failures, 400 for a syntax error and 422 for a data error. An array body is
 //! a data error, so it is a 422 like any other non-object body.
+//!
+//! The rejection is mapped to [`ApiError::Rejection`], so it keeps its status
+//! but renders as the v1 JSON error body `{ "error": "…" }` rather than axum's
+//! plain text (GH-677).
 
 use std::fmt;
 use std::marker::PhantomData;
 
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, OptionalFromRequest, Request};
 use axum::Json;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+
+use crate::error::ApiError;
 
 /// A value that deserializes only from a map, never from a sequence.
 #[derive(Debug)]
@@ -56,11 +61,13 @@ where
     T: DeserializeOwned,
     S: Send + Sync,
 {
-    type Rejection = JsonRejection;
+    type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         let Json(ObjectOnly(value)) =
-            <Json<ObjectOnly<T>> as FromRequest<S>>::from_request(req, state).await?;
+            <Json<ObjectOnly<T>> as FromRequest<S>>::from_request(req, state)
+                .await
+                .map_err(ApiError::from_json_rejection)?;
         Ok(Self(value))
     }
 }
@@ -70,11 +77,12 @@ where
     T: DeserializeOwned,
     S: Send + Sync,
 {
-    type Rejection = JsonRejection;
+    type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        let body =
-            <Json<ObjectOnly<T>> as OptionalFromRequest<S>>::from_request(req, state).await?;
+        let body = <Json<ObjectOnly<T>> as OptionalFromRequest<S>>::from_request(req, state)
+            .await
+            .map_err(ApiError::from_json_rejection)?;
         Ok(body.map(|Json(ObjectOnly(value))| Self(value)))
     }
 }

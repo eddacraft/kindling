@@ -12,7 +12,7 @@
 //! snapshot). Only endpoints that never write use `read`. No lock is ever held
 //! across an `.await`.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use kindling_service::AppendObservationOptions;
@@ -33,6 +33,7 @@ use crate::inject::{
     local_offset_seconds,
 };
 use crate::json_object::JsonObject;
+use crate::query::ApiQuery;
 use crate::state::AppState;
 
 /// Header carrying the project root string for per-project DB routing.
@@ -205,7 +206,7 @@ pub async fn close_capsule(
 pub async fn get_open_capsule(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(query): Query<OpenCapsuleQuery>,
+    ApiQuery(query): ApiQuery<OpenCapsuleQuery>,
 ) -> Result<Json<Option<Capsule>>, ApiError> {
     let root = project_root(&headers)?;
     let session_id = query
@@ -541,7 +542,7 @@ mod tests {
         let Json(open) = get_open_capsule(
             State(state),
             headers(),
-            Query(serde_json::from_value(json!({ "sessionId": "s1" })).unwrap()),
+            ApiQuery(serde_json::from_value(json!({ "sessionId": "s1" })).unwrap()),
         )
         .await
         .unwrap();

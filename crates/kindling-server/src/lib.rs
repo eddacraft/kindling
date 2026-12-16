@@ -80,6 +80,7 @@ pub mod inject;
 mod json_object;
 mod options;
 mod pid;
+mod query;
 mod state;
 mod tcp;
 

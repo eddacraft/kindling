@@ -385,3 +385,63 @@ describe('projectRoot wire identity', () => {
     }
   });
 });
+
+describe('error bodies (GH-677)', () => {
+  /** A stub daemon on a Unix socket that answers every request with one response. */
+  async function stubDaemon(status: number, contentType: string, body: string) {
+    const home = mkdtempSync(join(tmpdir(), 'kindling-thin-stub-'));
+    tempHomes.push(home);
+    const socketPath = join(home, 'stub.sock');
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(status, { 'content-type': contentType });
+        res.end(body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    const client = new Kindling({ socketPath, projectRoot: PROJECT_ROOT, autoSpawn: false });
+    return { client, close: () => new Promise((r) => server.close(r)) };
+  }
+
+  async function caught(status: number, contentType: string, body: string): Promise<ApiError> {
+    const { client, close } = await stubDaemon(status, contentType, body);
+    try {
+      await client.closeCapsule('c1');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      return err as ApiError;
+    } finally {
+      await close();
+    }
+    throw new Error('expected an ApiError');
+  }
+
+  it('reads the message from a JSON error body', async () => {
+    const err = await caught(
+      415,
+      'application/json',
+      JSON.stringify({ error: 'Expected request with `Content-Type: application/json`' }),
+    );
+    expect(err.status).toBe(415);
+    expect(err.message).toBe(
+      'daemon returned 415: Expected request with `Content-Type: application/json`',
+    );
+  });
+
+  it('keeps a text/plain body from an older daemon as the message', async () => {
+    const err = await caught(
+      422,
+      'text/plain; charset=utf-8',
+      'Failed to deserialize the JSON body',
+    );
+    expect(err.status).toBe(422);
+    expect(err.message).toBe('daemon returned 422: Failed to deserialize the JSON body');
+  });
+
+  it('falls back to the status for an empty body', async () => {
+    const err = await caught(404, 'text/plain', '');
+    expect(err.status).toBe(404);
+    expect(err.message).toBe('daemon returned 404: HTTP 404');
+  });
+});
