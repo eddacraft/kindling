@@ -1,6 +1,7 @@
 #!/bin/sh
-# Sync the canonical cross-language schema contract into the per-crate vendored
-# copies that `cargo publish` packages.
+# Sync the canonical cross-language schema contract (and the frozen
+# generic-event@1 fixtures) into the per-crate vendored copies that
+# `cargo publish` packages.
 #
 # The repo-root `schema/` directory is the single canonical source of the
 # cross-language SQLite schema contract (TypeScript and Rust both read it).
@@ -31,9 +32,11 @@ repo_root=$(cd -- "${script_dir}/.." && pwd)
 canonical_dir="${repo_root}/schema"
 
 # Map of "source file -> destination path" pairs. Each crate vendors only the
-# contract files it actually embeds:
-#   * kindling-store  embeds schema.sql + version.json
-#   * kindling-client embeds version.json (schema-version constant only)
+# contract files it actually embeds or reads:
+#   * kindling-store   embeds schema.sql + version.json
+#   * kindling-client  embeds version.json (schema-version constant only)
+#   * kindling-service tests read the frozen generic-event@1 digest and
+#     detector fixtures, so the tests run from the packaged crate (#400)
 copy() {
   src="$1"
   dst="$2"
@@ -53,5 +56,9 @@ copy "${canonical_dir}/version.json" \
   "${repo_root}/crates/kindling-store/schema/version.json"
 copy "${canonical_dir}/version.json" \
   "${repo_root}/crates/kindling-client/schema/version.json"
+copy "${canonical_dir}/fixtures/generic-event-digest-v1.json" \
+  "${repo_root}/crates/kindling-service/tests/fixtures/generic-event-digest-v1.json"
+copy "${canonical_dir}/fixtures/generic-event-detector-v1.json" \
+  "${repo_root}/crates/kindling-service/tests/fixtures/generic-event-detector-v1.json"
 
 echo "vendored schema copies are up to date."

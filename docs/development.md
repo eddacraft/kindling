@@ -47,15 +47,15 @@ pnpm install && pnpm build && pnpm test         # TS packages (optional)
 CI fails if any of these are stale. Regenerate them and commit the result in the
 same PR.
 
-| If you changed…                              | Run                                                                                                     | CI job                                 |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------------------- |
-| A type in `kindling-types` that derives `TS` | `cargo test -p kindling-types --features ts-rs`, then `node packages/kindling/scripts/sync-types.mjs`   | `ts-bindings`, `ts-generated-copy`     |
-| `schema/schema.sql` or `schema/version.json` | `scripts/sync-vendored-schema.sh`, then the binding steps above (the thin client copies the schema too) | `vendored-schema`, `ts-generated-copy` |
-| Any Rust code                                | `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`                        | `fmt`, `clippy`                        |
-| TS, JS, JSON, YAML or Markdown               | `pnpm run format` (oxfmt; CI runs `pnpm run format:check`) and `pnpm run lint` (oxlint)                 | `ci.yml / check`                       |
-| A Markdown link, heading or linked file      | `python3 scripts/check-md-links.py` (`vendor/` and the APS templates are excluded)                      | `docs-links.yml / check`               |
-| Adapter fixture source cases                 | `node packages/kindling/scripts/sync-fixtures.mjs`, then the adapter and consumer fixture tests         | `ci.yml / test`                        |
-| `schema/fixtures/generic-event-*-v1.json`    | Nothing: these are frozen `generic-event@1` contracts. Changing one needs `@2` (see invariant 5)        | `test`                                 |
+| If you changed…                              | Run                                                                                                                                                                                            | CI job                                 |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| A type in `kindling-types` that derives `TS` | `cargo test -p kindling-types --features ts-rs`, then `node packages/kindling/scripts/sync-types.mjs`                                                                                          | `ts-bindings`, `ts-generated-copy`     |
+| `schema/schema.sql` or `schema/version.json` | `scripts/sync-vendored-schema.sh`, then the binding steps above (the thin client copies the schema too)                                                                                        | `vendored-schema`, `ts-generated-copy` |
+| Any Rust code                                | `cargo fmt --all` and `cargo clippy --all-targets --all-features -- -D warnings`                                                                                                               | `fmt`, `clippy`                        |
+| TS, JS, JSON, YAML or Markdown               | `pnpm run format` (oxfmt; CI runs `pnpm run format:check`) and `pnpm run lint` (oxlint)                                                                                                        | `ci.yml / check`                       |
+| A Markdown link, heading or linked file      | `python3 scripts/check-md-links.py` (`vendor/` and the APS templates are excluded)                                                                                                             | `docs-links.yml / check`               |
+| Adapter fixture source cases                 | `node packages/kindling/scripts/sync-fixtures.mjs`, then the adapter and consumer fixture tests                                                                                                | `ci.yml / test`                        |
+| `schema/fixtures/generic-event-*-v1.json`    | Nothing: these are frozen `generic-event@1` contracts. Changing one needs `@2` (see invariant 5). `scripts/sync-vendored-schema.sh` copies them into `crates/kindling-service/tests/fixtures/` | `vendored-schema`, `test`              |
 
 Whole-repo formatting commits are listed in `.git-blame-ignore-revs`. Run
 `git config blame.ignoreRevsFile .git-blame-ignore-revs` once per clone so
@@ -73,20 +73,21 @@ tests to that job.
 Each crate keeps its unit tests inline and its integration tests in
 `crates/<crate>/tests/`. These test suites are worth knowing:
 
-| Suite                                                                           | Guards                                                                              |
-| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `kindling-store/tests/golden_file.rs`                                           | Fresh-database DDL matches the schema contract.                                     |
-| `kindling-provider/tests/ts_parity.rs`                                          | Ranking matches frozen golden fixtures from the retired TS provider.                |
-| `kindling-service/tests/filter_node_fixtures.rs`                                | Secret masking and truncation match the Node hook filter byte for byte.             |
-| `kindling-service/tests/generic_event_contract.rs`                              | Digest vectors and detector rules match the frozen `schema/fixtures/` files.        |
-| `kindling-types/tests/ts_export.rs`, `registry.rs`                              | Bindings export and the kind registry stays consistent with `ObservationKind::ALL`. |
-| `kindling-server/tests/api.rs`                                                  | The v1 HTTP API over a real socket.                                                 |
-| `kindling-client/tests/spool.rs`, `tcp.rs`                                      | Spool delivery and retention, and the TCP and bearer path.                          |
-| `kindling-server/tests/failpoints.rs` (`--features test-failpoints`)            | Keyed append receipt, replay and recovery across a daemon crash at a failpoint.     |
-| `kindling-client/tests/crash_loop.rs` (ignored; nightly)                        | Every receipt survives random SIGKILLs of a release `kindling serve`.               |
-| `kindling/tests/parity.rs`, `capture_mapping.rs`                                | Hook capture mapping and injection Markdown match the original Node hooks.          |
-| `kindling/tests/e2e.rs`, `daemon.rs`, `integration_matrix.rs`                   | The binary end to end against a spawned daemon.                                     |
-| `kindling/tests/install_script.rs`, `homebrew_formula.rs`, `release_scripts.rs` | Packaging and release scripts.                                                      |
+| Suite                                                                           | Guards                                                                                            |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `kindling-store/tests/golden_file.rs`                                           | Fresh-database DDL matches the schema contract.                                                   |
+| `kindling-provider/tests/ts_parity.rs`                                          | Ranking matches frozen golden fixtures from the retired TS provider.                              |
+| `kindling-service/tests/filter_node_fixtures.rs`                                | Secret masking and truncation match the Node hook filter byte for byte.                           |
+| `kindling-service/tests/generic_event_contract.rs`                              | Digest vectors and detector rules match the crate's copies of the frozen fixtures.                |
+| `kindling-service/tests/generic_event_spec_parity.rs`                           | Detector fixture matches the design spec, and the copies match `schema/fixtures/` (not packaged). |
+| `kindling-types/tests/ts_export.rs`, `registry.rs`                              | Bindings export and the kind registry stays consistent with `ObservationKind::ALL`.               |
+| `kindling-server/tests/api.rs`                                                  | The v1 HTTP API over a real socket.                                                               |
+| `kindling-client/tests/spool.rs`, `tcp.rs`                                      | Spool delivery and retention, and the TCP and bearer path.                                        |
+| `kindling-server/tests/failpoints.rs` (`--features test-failpoints`)            | Keyed append receipt, replay and recovery across a daemon crash at a failpoint.                   |
+| `kindling-client/tests/crash_loop.rs` (ignored; nightly)                        | Every receipt survives random SIGKILLs of a release `kindling serve`.                             |
+| `kindling/tests/parity.rs`, `capture_mapping.rs`                                | Hook capture mapping and injection Markdown match the original Node hooks.                        |
+| `kindling/tests/e2e.rs`, `daemon.rs`, `integration_matrix.rs`                   | The binary end to end against a spawned daemon.                                                   |
+| `kindling/tests/install_script.rs`, `homebrew_formula.rs`, `release_scripts.rs` | Packaging and release scripts.                                                                    |
 
 The crash suite runs as `cargo test -p kindling-store -p kindling-server
 --features test-failpoints` (the `failpoints` workflow, on Linux, macOS and
