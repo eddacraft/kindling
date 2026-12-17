@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-16  |
+| Updated | 2026-12-17  |
 
 ## Current state
 
@@ -33,6 +33,9 @@ evidence are recorded. Planning discoveries live in [issues.md](./issues.md).
 | [12-engine-hardening](./modules/12-engine-hardening.aps.md)                                   | Client, server and test hardening from needs-design issues    | Complete    | 6     |
 | [13-summary-lifecycle](./modules/13-summary-lifecycle.aps.md)                                 | Session digests and forget-aware summaries                    | Complete    | 2     |
 | [14-generic-event-extensions](./modules/14-generic-event-extensions.aps.md)                   | `generic-event-list@1` and `generic-event-prune@1`            | Blocked     | 2     |
+| [15-codex-hook-capture](./modules/15-codex-hook-capture.aps.md)                               | Codex capture plus the `--agent`/`agentId` foundation         | Draft       | 13    |
+| [16-grok-build-hook-capture](./modules/16-grok-build-hook-capture.aps.md)                     | Grok Build capture, agent detection, double capture           | Draft       | 9     |
+| [17-antigravity-hook-capture](./modules/17-antigravity-hook-capture.aps.md)                   | Antigravity verification spike (build items after the spike)  | Draft       | 1     |
 
 Counts include blocked work and merged work awaiting release. HARDEN
 (2026-12-15/16 merges) and SUMM are Complete on `main` but unreleased, so they
@@ -57,6 +60,13 @@ from `release/0.4`; 0.4.x never supports `generic-event@1`.
   amendment (downstream issue #8761). KINTENT-007 is on hold by the operator
   (council recommendation on #215). #505 was already fixed by `8c21e28` and has
   no item.
+- **Multi-agent hook capture (2026-12-17):** CODEX, GROK and AGY are Draft,
+  shaped from the [multi-agent spec](./specs/2026-11-15-multi-agent-hook-capture-design.md)
+  after councils `plan-c44bc986` (REPLAN) and `plan-c938154d` (REPAIR) and
+  approved as D-012. No target release yet.
+  The calibration slice is CODEX-001 (byte goldens) then CODEX-002/003
+  (`--agent` and `agentId`); CODEX-005, GROK-001 and AGY-001 (real-run
+  fixtures) can run in parallel.
 - **Blocked and deferred:** KINTENT-001..006 remain blocked on GH-215;
   PORT-020 keeps the deferred 1.0.0 decision and anvil TypeScript-bridge
   follow-up.
@@ -102,3 +112,10 @@ Archived content is historical. It does not authorise new execution.
 - **D-011:** Ship keyed durable `generic-event@1` in final 0.5.0 without a release
   candidate, with a release freeze between 015a and 015d (2026-11-19); see the
   [generic-event design](./specs/2026-11-18-generic-event-keyed-append-design.md).
+- **D-012:** Approve the multi-agent hook capture surface (2026-12-17):
+  `kindling hook --agent`, `kindling init --codex|--grok` with `--uninstall`
+  and `--bin`, `kindling search --agent`, `run_hook_with_agent`,
+  `dispatch_with_agent`, and `scopeIds.agentId` from a closed list. A
+  `--project` install mode is not approved. No target release yet. See the
+  [amended spec](./specs/2026-11-15-multi-agent-hook-capture-design.md#council-design-outcome-2026-12-17)
+  and modules 15-17.
