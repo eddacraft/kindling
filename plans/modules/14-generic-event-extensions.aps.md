@@ -117,18 +117,16 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
 - **Rejected alternatives:** a `(committedAt, eventId)` keyset cursor. The
   prototype showed it skips rows committed in the same millisecond, rows after
   a wall-clock step backwards, and every forget behind the cursor.
-- **Decision needed (maintainer):**
-  1. Approve `change_seq` in place of time ordering (recommended: yes; it is
-     the only ordering that lets a projection follow forgets).
-  2. Range: half-open `[since, until)` to match `/v1/observations/list`
-     (recommended) or the closed range in the request.
-  3. Digest mismatch on a payload page: fail the whole page as lookup and
-     import do (recommended), or flag the entry and continue.
-  4. Limits: accept 1000 events, 4 MiB payload and 32 filters (recommended),
-     or set others.
-- **Expected Outcome:** A full traversal returns each key once at the position
-  of its latest change, including during concurrent appends and forgets. A
-  forget behind the cursor appears on the next page. Pages respect both limits.
+- **Design spec:**
+  [2026-12-17-generic-event-list-design.md](../specs/2026-12-17-generic-event-list-design.md)
+  writes up the approved decisions as a buildable contract: revision 11
+  storage, store epoch, cursor, wire, errors, Rust API and tests. The
+  maintainer decisions listed in earlier drafts were settled on 2026-12-15
+  (above).
+- **Expected Outcome:** Each change appears once and the final view
+  converges, including during concurrent appends and forgets. A forget behind
+  the cursor appears on a later page. Pages respect both limits, and a corrupt
+  row is reported as `digestMismatch` without stopping the traversal.
   A 0.5.x writer on the new revision still produces correct sequence numbers.
 - **Validation:** `cargo test -p kindling-store -p kindling-service -p kindling-server -p kindling-client -p kindling-runtime`;
   `cargo test -p kindling-store -p kindling-server --features test-failpoints`;
