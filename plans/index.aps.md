@@ -67,11 +67,13 @@ from `release/0.4`; 0.4.x never supports `generic-event@1`.
   The calibration slice is CODEX-001 (byte goldens) then CODEX-002/003
   (`--agent` and `agentId`); CODEX-005, GROK-001 and AGY-001 (real-run
   fixtures) can run in parallel.
+- **Ready:** C13 (OpenCode plugin via `kindling init --opencode`) is Ready to
+  start; its C0 prerequisite was dropped 2026-12-17 (module 08).
 - **Blocked and deferred:** KINTENT-001..006 remain blocked on GH-215;
   PORT-020 keeps the deferred 1.0.0 decision and anvil TypeScript-bridge
   follow-up.
 - **Not authorised by prerequisites:** PUBDIR-003..007 and conversion C9..C11/
-  C13/C14 remain Draft. KCRYP-001..008 remain Draft behind external versioned
+  C14 remain Draft. KCRYP-001..008 remain Draft behind external versioned
   capability and public-safe distribution gates.
 
 ## Archives

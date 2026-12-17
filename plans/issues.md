@@ -40,6 +40,31 @@ The module is Blocked. [GH-215](https://github.com/eddacraft/kindling/issues/215
 owns the restore-or-retire decision and migration guidance. This reconciliation
 neither restores the feature nor treats historical merges as a shipped surface.
 
+### ISS-008: The aps CLI does not index module 08 (CONV), hiding C0..C14
+
+| Field      | Value                     |
+| ---------- | ------------------------- |
+| Status     | Open                      |
+| Severity   | Medium                    |
+| Discovered | C13 promotion, 2026-12-17 |
+| Module     | 08-conversion-surface     |
+
+**Context:** `aps graph`/`next`/`export` list ten modules (PORT, KINTENT,
+PUBDIR, KCRYP, HARDEN, SUMM, GEVX, CODEX, GROK, AGY) and omit CONV, so every
+conversion item (C0..C14) is invisible to `aps next`, `aps start` and
+`aps complete`. Suspected cause: module 08 defines its work items in a table
+with a non-standard `Wave` column (plus `Branch (suggested)`), whereas the
+parsed modules (05, 07, 09, 11–17) define work items only as `### ID:` sections.
+
+**Impact:** `aps start`/`aps complete` cannot transition C13 (or any C item),
+so tooling and the plan file can drift. The plan file stays the authority (the
+picking-up-work rule reads the `Status:` field), but `aps next` will not surface
+C13 as Ready.
+
+**Resolution (undecided):** either reformat module 08's work-item table to
+`###` sections (or drop the `Wave` column) to match the parser, or fix aps-cli
+to parse the `Wave`-column table. Filing against aps-cli needs the owner.
+
 ## Questions
 
 No new product decision is made by the cleanup. The GH-215 and deferred
