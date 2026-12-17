@@ -690,6 +690,73 @@ fn init_claude_code_human_output_prints_install_commands() {
     }
 }
 
+/// `init --opencode` installs the embedded plugin into OpenCode's user plugin
+/// directory, idempotently: a fresh run writes it, an identical re-run is a
+/// no-op, and a stale copy is upgraded.
+#[test]
+fn init_opencode_installs_plugin_idempotently() {
+    let env = CliEnv::new();
+    let home = env.path("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let plugin = home
+        .join(".config")
+        .join("opencode")
+        .join("plugins")
+        .join("kindling.js");
+
+    let run = |args: &[&str]| {
+        let bin = env!("CARGO_BIN_EXE_kindling");
+        std::process::Command::new(bin)
+            .args(args)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env_remove("APPDATA")
+            .output()
+            .expect("failed to run kindling")
+    };
+
+    // Fresh install.
+    let out = run(&["init", "--opencode", "--skip-db", "--json"]);
+    assert_success(&out);
+    let v = json_stdout(&out);
+    assert_eq!(v["opencode"]["written"], json!(true));
+    assert_eq!(v["opencode"]["existed"], json!(false));
+    assert_eq!(v["opencode"]["pluginPath"], json!(plugin.to_string_lossy()));
+    assert!(plugin.exists());
+
+    // Identical re-run: idempotent no-op.
+    let before = std::fs::read(&plugin).unwrap();
+    let out2 = run(&["init", "--opencode", "--skip-db", "--json"]);
+    assert_success(&out2);
+    let v2 = json_stdout(&out2);
+    assert_eq!(v2["opencode"]["written"], json!(false));
+    assert_eq!(v2["opencode"]["existed"], json!(true));
+    assert_eq!(std::fs::read(&plugin).unwrap(), before);
+
+    // Stale copy: upgraded in place.
+    std::fs::write(&plugin, "// stale copy\n").unwrap();
+    let out3 = run(&["init", "--opencode", "--skip-db", "--json"]);
+    assert_success(&out3);
+    let v3 = json_stdout(&out3);
+    assert_eq!(v3["opencode"]["written"], json!(true));
+    assert_eq!(v3["opencode"]["existed"], json!(true));
+    let upgraded = std::fs::read_to_string(&plugin).unwrap();
+    assert_ne!(upgraded, "// stale copy\n");
+    // The installed file is the real bundle, not a stub.
+    assert!(upgraded.contains("id: \"kindling\""));
+}
+
+/// `--opencode` is absent from the JSON unless requested.
+#[test]
+fn init_opencode_is_null_by_default() {
+    let env = CliEnv::new();
+    let out = env.run_db(&["init", "--json"]);
+    assert_success(&out);
+    let v = json_stdout(&out);
+    assert!(v["opencode"].is_null());
+}
+
 #[test]
 fn demo_loads_sample_memory_and_search_finds_jwt() {
     let env = CliEnv::new();

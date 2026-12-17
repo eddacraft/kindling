@@ -1,7 +1,9 @@
-//! `init` — create the database (and optionally report Claude Code setup).
+//! `init` — create the database (and optionally report Claude Code / install the
+//! OpenCode plugin).
 //!
 //! Ports `packages/kindling-cli/src/commands/init.ts` for the directory +
-//! database steps. The `--json` shape keeps `{ directory, database, claudeCode }`.
+//! database steps. The `--json` shape keeps
+//! `{ directory, database, claudeCode, opencode }`.
 //!
 //! Claude Code step: the capture hooks ship as a Claude Code plugin
 //! (`plugins/kindling-claude-code/`) published through this repository's
@@ -11,14 +13,29 @@
 //! detected, whether the `kindling` binary the hooks call is on `PATH`, and the
 //! exact `/plugin` commands that install the plugin. `configured` therefore
 //! stays `false`: init never claims an install it did not perform.
+//!
+//! OpenCode step: the capture adapter ships as a single self-contained ESM file
+//! (`OPENCODE_PLUGIN`, below) bundled into the binary, so `--opencode` installs
+//! capture with no npm (D-010). It writes the bundle to OpenCode's user plugin
+//! directory (`~/.config/opencode/plugins/kindling.js`), idempotently
+//! (overwriting only when content differs, upgrading a stale copy).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::cli::InitArgs;
 use crate::output::format_json;
-use crate::{resolve_db_path, CliResult};
+use crate::{resolve_db_path, CliError, CliResult};
+
+/// The bundled OpenCode plugin: the OpenCode adapter plus the thin client,
+/// esbuild-bundled to one self-contained ESM file (see
+/// `packages/kindling-adapter-opencode/scripts/bundle-plugin.mjs`). Embedded so
+/// the binary carries capture with no npm dependency.
+const OPENCODE_PLUGIN: &str = include_str!("../../assets/opencode-plugin.js");
+
+/// The file name OpenCode loads from its user plugin directory.
+const OPENCODE_PLUGIN_FILE: &str = "kindling.js";
 
 #[derive(Serialize)]
 struct InitOutput {
@@ -26,6 +43,7 @@ struct InitOutput {
     database: Option<DatabaseResult>,
     #[serde(rename = "claudeCode")]
     claude_code: Option<ClaudeCodeResult>,
+    opencode: Option<OpenCodeResult>,
 }
 
 #[derive(Serialize)]
@@ -39,6 +57,18 @@ struct DatabaseResult {
     created: bool,
     path: String,
     existed: bool,
+}
+
+#[derive(Serialize)]
+struct OpenCodeResult {
+    /// Where the plugin bundle was written.
+    #[serde(rename = "pluginPath")]
+    plugin_path: String,
+    /// Whether a plugin file already existed at that path before this run.
+    existed: bool,
+    /// Whether the plugin file was written (a fresh install or a stale upgrade).
+    written: bool,
+    message: String,
 }
 
 #[derive(Serialize)]
@@ -107,16 +137,24 @@ pub fn run(args: InitArgs) -> CliResult {
         None
     };
 
+    // Step 4: OpenCode plugin (installed — unlike the Claude Code report).
+    let opencode = if args.opencode {
+        Some(configure_opencode()?)
+    } else {
+        None
+    };
+
     let output = InitOutput {
         directory,
         database,
         claude_code,
+        opencode,
     };
 
     if args.json {
         println!("{}", format_json(&output, true)?);
     } else {
-        print_human(&output, args.claude_code);
+        print_human(&output, args.claude_code, args.opencode);
     }
     Ok(())
 }
@@ -193,7 +231,84 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn print_human(output: &InitOutput, claude_code_requested: bool) {
+/// The user config directory OpenCode reads plugins from: `$XDG_CONFIG_HOME`
+/// else `~/.config` on Unix (macOS included), `%APPDATA%` else
+/// `~/.AppData/Roaming` on Windows.
+fn config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join("AppData").join("Roaming")))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".config")))
+    }
+}
+
+/// The user-scope OpenCode plugin file path
+/// (`<config>/opencode/plugins/kindling.js`), or `None` when no config/home
+/// directory can be determined.
+fn opencode_plugin_path() -> Option<PathBuf> {
+    config_dir().map(|dir| {
+        dir.join("opencode")
+            .join("plugins")
+            .join(OPENCODE_PLUGIN_FILE)
+    })
+}
+
+/// Install the bundled OpenCode plugin to the user plugin directory. Writing is
+/// idempotent: an identical copy is left in place (re-running is a no-op), and
+/// a stale or missing copy is overwritten (upgrade).
+fn configure_opencode() -> Result<OpenCodeResult, CliError> {
+    let plugin_path = opencode_plugin_path().ok_or_else(|| {
+        CliError::Invalid(
+            "could not resolve the OpenCode plugin directory: no home directory \
+             (HOME/USERPROFILE) or XDG_CONFIG_HOME/APPDATA to derive it from"
+                .to_string(),
+        )
+    })?;
+
+    let parent = plugin_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+
+    let existed = plugin_path.exists();
+    let current = if existed {
+        std::fs::read_to_string(&plugin_path).ok()
+    } else {
+        None
+    };
+    let written = current.as_deref() != Some(OPENCODE_PLUGIN);
+    if written {
+        std::fs::write(&plugin_path, OPENCODE_PLUGIN)?;
+    }
+
+    let message = if written && existed {
+        "Upgraded the kindling OpenCode plugin (stale copy replaced)."
+    } else if written {
+        "Installed the kindling OpenCode plugin."
+    } else {
+        "The kindling OpenCode plugin is already up to date."
+    }
+    .to_string();
+
+    Ok(OpenCodeResult {
+        plugin_path: plugin_path.to_string_lossy().into_owned(),
+        existed,
+        written,
+        message,
+    })
+}
+
+fn print_human(output: &InitOutput, claude_code_requested: bool, opencode_requested: bool) {
     println!("\nKindling Setup");
     println!("==============\n");
 
@@ -220,6 +335,15 @@ fn print_human(output: &InitOutput, claude_code_requested: bool) {
             for command in &cc.install_commands {
                 println!("  {command}");
             }
+        }
+    }
+
+    if opencode_requested {
+        if let Some(oc) = &output.opencode {
+            println!("\nOpenCode Integration");
+            println!("--------------------");
+            println!("{}", oc.message);
+            println!("Plugin written to {}", oc.plugin_path);
         }
     }
 

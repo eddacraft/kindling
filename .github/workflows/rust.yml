@@ -264,6 +264,17 @@ jobs:
       # Build the thin client first so the adapters' workspace link resolves.
       - run: pnpm --filter @eddacraft/kindling run build
       - run: pnpm --filter @eddacraft/kindling run test
+      # The OpenCode plugin bundle embedded in the binary (via include_str!) is a
+      # committed generated artifact; rebuild it and fail if it drifted from the
+      # TS source so `cargo build` never carries a stale plugin.
+      - name: OpenCode plugin bundle up to date
+        run: |
+          node packages/kindling-adapter-opencode/scripts/bundle-plugin.mjs
+          git add -A -- crates/kindling/assets/opencode-plugin.js
+          if ! git diff --cached --exit-code -- crates/kindling/assets/opencode-plugin.js; then
+            echo "::error::OpenCode plugin bundle is out of date. Run: pnpm --filter @eddacraft/kindling run build && node packages/kindling-adapter-opencode/scripts/bundle-plugin.mjs"
+            exit 1
+          fi
       # The adapters now consume the thin client; build + exercise them against
       # the same daemon binary.
       - run: >-
