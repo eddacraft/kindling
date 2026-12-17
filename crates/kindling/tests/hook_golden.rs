@@ -228,11 +228,20 @@ The following is prior session context for this project:
         format!("{expected_plain}\n## Session Summary\nGolden summary line.");
     assert_eq!(compact, expected_with_summary);
     assert_eq!(resume, expected_with_summary);
+
+    // The session capsule `session-start` opened carries the default agent's
+    // `agentId` (CODEX-003). SessionStart injection is not filtered by it.
+    let store = daemon.open_store();
+    let capsule = store
+        .get_open_capsule_for_session("sess-golden")
+        .expect("query open capsule")
+        .expect("session-start opened the capsule");
+    assert_eq!(capsule.scope_ids.agent_id.as_deref(), Some("claude"));
 }
 
 /// A capture hook dispatched through the daemon stores the deterministic
-/// `UUIDv5` tool-event id and the project/session scope, exactly as later
-/// `agentId` tagging (CODEX-003) must extend rather than replace.
+/// `UUIDv5` tool-event id and the project/session scope, now extended with the
+/// default agent's `agentId` (CODEX-003) rather than replacing either.
 #[tokio::test]
 async fn stored_observation_id_and_scope_are_stable() {
     let daemon = Daemon::start();
@@ -260,5 +269,6 @@ async fn stored_observation_id_and_scope_are_stable() {
     assert_eq!(obs[0].id, GOLDEN_TOOL_ID);
     assert_eq!(obs[0].scope_ids.session_id.as_deref(), Some("sess-golden"));
     assert_eq!(obs[0].scope_ids.repo_id.as_deref(), Some(REPO_ROOT));
+    assert_eq!(obs[0].scope_ids.agent_id.as_deref(), Some("claude"));
     assert_eq!(obs[0].kind, ObservationKind::Command);
 }

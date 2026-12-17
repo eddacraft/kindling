@@ -117,6 +117,15 @@ use kindling_client::{
 use kindling_types::{CapsuleType, Id, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// The closed list of agent selector names `--agent` accepts, and the
+/// `scopeIds.agentId` values kindling records. The value is never sourced from
+/// payload text (council amendment 16 and the spec Invariants).
+const AGENT_NAMES: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
+
+/// The agent recorded when `--agent` is absent, keeping today's Claude Code
+/// plugin installs working unchanged.
+pub const DEFAULT_AGENT: &str = "claude";
+
 /// Run a Claude Code hook end-to-end, owning a current-thread Tokio runtime.
 ///
 /// This is the reusable entry point shared by the `kindling-hook` binary and
@@ -134,6 +143,31 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 ///   - `KINDLING_MAX_CONTEXT` — recent-observation cap for SessionStart,
 ///   - `KINDLING_SOCK` — daemon socket path override.
 pub fn run_hook(type_arg: Option<String>) -> ExitCode {
+    run_hook_with_agent(None, type_arg)
+}
+
+/// [`run_hook`] for an explicit agent selector. `agent` is the raw `--agent`
+/// value (possibly absent), resolved to one of the closed [`AGENT_NAMES`] list
+/// and recorded as `scopeIds.agentId` by the capture and capsule-scope paths.
+///
+/// An unknown agent value logs one stderr line and returns
+/// [`ExitCode::SUCCESS`] without reading stdin or contacting the daemon: a hook
+/// must never fail closed.
+pub fn run_hook_with_agent(agent: Option<String>, type_arg: Option<String>) -> ExitCode {
+    let agent = match agent.as_deref() {
+        None => DEFAULT_AGENT,
+        Some(name) => match AGENT_NAMES.iter().copied().find(|a| *a == name) {
+            Some(name) => name,
+            None => {
+                eprintln!(
+                    "[kindling] hook error: unknown --agent {name:?}; expected one of \
+                     claude, codex, grok, antigravity (capturing nothing)"
+                );
+                return ExitCode::SUCCESS;
+            }
+        },
+    };
+
     // Build a dedicated current-thread runtime. A failure here is itself
     // logged in the hook's never-block contract and still exits 0.
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -147,7 +181,7 @@ pub fn run_hook(type_arg: Option<String>) -> ExitCode {
         }
     };
 
-    let result = runtime.block_on(run_hook_inner(type_arg));
+    let result = runtime.block_on(run_hook_inner(type_arg, agent));
     shutdown_hook_runtime(runtime);
     if let Err((label, message)) = result {
         eprintln!("[kindling] {label} error: {message}");
@@ -167,7 +201,10 @@ fn shutdown_hook_runtime(runtime: tokio::runtime::Runtime) {
 /// The fallible async body of [`run_hook`]. On error returns `(log_label,
 /// message)` for the Node-style stderr line. The label is the hook's label when
 /// known, else `"hook"`.
-async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, String)> {
+async fn run_hook_inner(
+    type_arg: Option<String>,
+    agent: &str,
+) -> Result<(), (&'static str, String)> {
     let started = Instant::now();
     let Some(type_arg) = type_arg else {
         return Err(("hook", "missing hook type argument".to_string()));
@@ -237,12 +274,12 @@ async fn run_hook_inner(type_arg: Option<String>) -> Result<(), (&'static str, S
                     spooled: &spooled,
                     deadline: started + CAPTURE_DEADLINE,
                 };
-                capture(hook_type, &input, sink).await
+                capture(hook_type, agent, &input, sink).await
             }
-            None => capture(hook_type, &input, CaptureSink::Direct(&client)).await,
+            None => capture(hook_type, agent, &input, CaptureSink::Direct(&client)).await,
         }
     } else {
-        dispatch(hook_type, &input, &client).await
+        dispatch_with_agent(hook_type, agent, &input, &client).await
     }
     .map_err(|e| (label, e.to_string()))?;
     if let Some(s) = output {
@@ -383,13 +420,28 @@ pub async fn dispatch(
     input: &HookInput,
     client: &Client,
 ) -> Result<Option<String>, HookError> {
+    dispatch_with_agent(hook_type, DEFAULT_AGENT, input, client).await
+}
+
+/// [`dispatch`] with an explicit agent selector. `agent` is one of
+/// [`AGENT_NAMES`] and is recorded as `scopeIds.agentId` on captured
+/// observations and the session capsule [`session_start`] opens. SessionStart
+/// injection is never filtered by `agentId`.
+pub async fn dispatch_with_agent(
+    hook_type: HookType,
+    agent: &str,
+    input: &HookInput,
+    client: &Client,
+) -> Result<Option<String>, HookError> {
     match hook_type {
-        HookType::SessionStart => session_start(input, client).await,
+        HookType::SessionStart => session_start(agent, input, client).await,
         HookType::PreCompact => Ok(Some(pre_compact())),
         HookType::PostToolUse
         | HookType::PostToolUseFailure
         | HookType::UserPromptSubmit
-        | HookType::SubagentStop => capture(hook_type, input, CaptureSink::Direct(client)).await,
+        | HookType::SubagentStop => {
+            capture(hook_type, agent, input, CaptureSink::Direct(client)).await
+        }
         // Stop is a turn end, not a session end: nothing to do.
         HookType::Stop => Ok(None),
         HookType::SessionEnd => session_end(input, client).await,
@@ -408,11 +460,16 @@ pub async fn dispatch(
 /// block, which lists each pin once; every other source gets the normal block.
 /// SessionStart `additionalContext` is the documented way to add context at
 /// those points; PreCompact output only shapes the compaction summary.
-async fn session_start(input: &HookInput, client: &Client) -> Result<Option<String>, HookError> {
+async fn session_start(
+    agent: &str,
+    input: &HookInput,
+    client: &Client,
+) -> Result<Option<String>, HookError> {
     if let Some(session_id) = input.session_key() {
         let scope = ScopeIds {
             session_id: Some(session_id.to_string()),
             repo_id: Some(client.config().project_root.clone()),
+            agent_id: Some(agent.to_string()),
             ..Default::default()
         };
 
@@ -502,6 +559,7 @@ impl CaptureSink<'_> {
 /// otherwise stamp it on receipt.
 async fn capture(
     hook_type: HookType,
+    agent: &str,
     input: &HookInput,
     sink: CaptureSink<'_>,
 ) -> Result<Option<String>, HookError> {
@@ -511,6 +569,10 @@ async fn capture(
     else {
         return Ok(None);
     };
+    // Attribute the observation to the selected agent after the public mapping
+    // has run, so `map_capture` / `map_capture_in_project` output is unchanged
+    // (council amendment 4).
+    observation.scope_ids.agent_id = Some(agent.to_string());
     observation.ts.get_or_insert_with(now_ms);
     let lookup_limit = match &sink {
         CaptureSink::Direct(_) => CAPSULE_LOOKUP_TIMEOUT,
