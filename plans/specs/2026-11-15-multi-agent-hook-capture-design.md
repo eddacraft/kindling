@@ -1,12 +1,12 @@
 # Multi-Agent Hook Capture: Codex, Grok Build, Antigravity
 
-| Field      | Value                                                                                                  |
-| ---------- | ------------------------------------------------------------------------------------------------------ |
-| Status     | Proposed (reconciled with `main` on 2026-12-16; council design pending)                                |
-| Owner      | TBD                                                                                                    |
-| Created    | 2026-11-15                                                                                             |
-| APS Module | To be drafted after the council design pass ([#691](https://github.com/eddacraft/kindling/issues/691)) |
-| Work Item  | None yet (see [Proposed work items](#proposed-work-items))                                             |
+| Field      | Value                                                                                                                                       |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status     | Accepted with amendments (council `plan-c44bc986`, D-012; 2026-12-17)                                                                       |
+| Owner      | TBD                                                                                                                                         |
+| Created    | 2026-11-15                                                                                                                                  |
+| APS Module | `15-codex-hook-capture`, `16-grok-build-hook-capture`, `17-antigravity-hook-capture`                                                        |
+| Work Item  | See [Proposed work items](#proposed-work-items); coverage in [the coverage table](./2026-11-15-multi-agent-hook-capture-design-coverage.md) |
 
 ## Reconciliation with `main` (2026-12-16)
 
@@ -50,6 +50,115 @@ place. This list records what changed after the 2026-11-15 draft.
    Draft, so the installer pattern below is new work, not reuse.
    `kindling init --claude-code` still only checks setup and prints the plugin
    install commands.
+
+## Council design outcome (2026-12-17)
+
+Council session `plan-c44bc986` (kernel-maintainer, security-analyst and
+pragmatic-lead lenses, pinned at `3dc3c67`) returned **REPLAN**: the design
+direction holds, but the spec needed the amendments below before it could be
+decomposed. Where this section and the text further down disagree, this
+section wins. The operator approved the integration surface as decision D-012
+in [`plans/index.aps.md`](../index.aps.md), with no target release yet.
+
+### Amendments
+
+1. **No standalone foundation.** The thin foundation (byte goldens, `--agent`,
+   `agentId` tagging) opens the Codex module, so the first exit is a user
+   outcome: Codex sessions captured and injected across agents. Payload-based
+   agent detection, `agentHint` and the double-capture test move to the Grok
+   module, the only agent that needs them. There is no shared installer
+   framework up front: the Codex installer is built concretely and shared code
+   is extracted when Grok becomes the second caller.
+2. **No internal `HookEvent`.** Claude Code, Codex and Grok share one serde
+   path, so `HookInput` already is the normalized event, and every builder in
+   `mapping.rs` takes `&HookInput`. Antigravity's normalizer, if built,
+   converts its payload into a `HookInput` (`toolCall.name` → `tool_name`,
+   `args` → `tool_input`, `conversationId` → `session_id`, `workspacePaths[0]`
+   → `cwd` through `resolve_project_root`).
+3. **Public API stays compatible.** `HookInput` (all fields `pub`, not
+   `#[non_exhaustive]`), `HookType`, `map_capture` and `run_hook` are
+   re-exported by `eddacraft-kindling`. Agent signature keys are read through
+   the crate-private lenient deserialize path into a private side struct, not
+   added to `HookInput`. `run_hook` keeps its signature; a new
+   `run_hook_with_agent` carries the agent. A `pre-invocation` hook type waits
+   for a reviewed API change or stays private.
+4. **The right parity evidence.** `crates/kindling/tests/parity.rs` covers the
+   export bundle, not hooks, and nothing pins the injection envelope's bytes.
+   Byte-exact goldens for the Claude SessionStart reply and for `map_capture`
+   output land first, before any refactor. The Node-generated
+   `capture-cases.json` is never hand-edited: `agentId` is added in the
+   dispatch layer next to `in_project`, outside `map_capture`, and asserted in
+   its own test.
+5. **Tool tables map input keys as well as names.** The formatters read
+   Claude's input keys (`file_path`, `command`, `pattern`), and
+   `tool_reads_result` decides at parse time whether a result is read, so the
+   canonical name must be resolved before that check. `content` shows the
+   canonical name and provenance keeps `rawToolName`. MCP tools keep today's
+   unknown-tool behaviour.
+6. **File-writing tools record paths, never bodies.** Codex `apply_patch`
+   records the file paths from its patch headers and the action, as Claude
+   `Write`/`Edit` do. The patch body is never stored. Open question 3 (richer
+   diff content) is closed as out of scope: capturing more would widen
+   redaction scope and goes through discuss-first.
+7. **Session capsules carry `agentId` too.** Without it an `agentId` filter
+   returns observations but no summary tier.
+8. **`--agent` is hand-parsed.** `main.rs` reads the hook type from `argv[2]`
+   before clap, in both the `kindling hook` and `kindling-hook` entry modes.
+   An older binary given `hook --agent codex post-tool-use` exits 0 and
+   captures nothing, so installers check the binary version and self-test
+   the hook they write.
+9. **Installer rules.** User scope by default; a working tree only with an
+   explicit `--project`, which warns that the file can be committed. Parse and
+   merge, keep entries the installer doesn't own, refuse a file that doesn't
+   parse. Write atomically (same-directory temp file, then rename), keep the
+   file mode, and follow one declared symlink policy. Own entries by the exact
+   `kindling hook --agent <x> <type>` command. Uninstall removes only entries
+   that still match what kindling wrote, and warns about edited ones. Codex is
+   written through `hooks.json` only, never `config.toml`. The binary path
+   written must be absolute, outside the project, not group- or
+   world-writable, owned by the user or root, from no relative `PATH` entry,
+   and must resolve to the same file as `current_exe()`; otherwise the
+   installer refuses and asks for `--bin`.
+10. **Hooks only observe.** kindling never emits a `decision`, `allow_tool` or
+    permission field, never registers for PreToolUse or PermissionRequest, and
+    always exits 0.
+11. **Ids come only from real agent ids.** A `tool_use_id` is never synthesized
+    from `stepIdx` or other non-unique fields. Without a proven unique,
+    `:`-free id the daemon assigns one.
+12. **Exit proof needs `kindling search --agent`.** `kindling search` has no
+    agent filter today. A `--agent` filter is part of the Codex module (D-012
+    covers it).
+13. **anvil tagging is anvil's change.** kindling documents the closed
+    `agentId` list and the `scopeIds.agentId` (harness) versus
+    `provenance.agentId` (subagent) distinction in `CONTEXT.md`. Tagging anvil
+    sessions is requested in the anvil repository.
+14. **Antigravity is spike-only in this plan.** Its build items are drafted
+    after the spike records fixtures from a real `agy`.
+15. **Cross-agent injection is a prompt-injection path.** Captured Bash output,
+    errors and prompts can be attacker-influenced and are injected into other
+    agents. This is named here. Origin labels on injected items and
+    data-not-instructions framing are later work; experimental-agent captures
+    are not injected into other agents by default when Antigravity is built.
+
+### Invariants
+
+Every work item in the plan carries these:
+
+- `HookInput`, `HookType`, `map_capture` and `run_hook` stay source- and
+  behaviour-compatible; anything else is an explicit, reviewed API change.
+- The Claude SessionStart reply and Claude observations stay byte-identical
+  apart from `scopeIds.agentId`. `capture-cases.json` is never hand-edited.
+- The hook id key `claude-code:<session_id>:<tool_use_id>` and
+  `KINDLING_HOOK_NAMESPACE` never change.
+- `scopeIds.agentId` comes only from the closed list `claude`, `codex`,
+  `grok`, `antigravity`, never from the payload, and is never used for trust.
+- Every new payload field reaches storage through `sanitize_field` or the
+  filter path; service-boundary masking stays the backstop.
+- SessionStart injection is never filtered by `agentId`.
+- Hooks fail open and always exit 0. A payload signature overrides `--agent`,
+  and the mismatch is recorded.
+- Installers run only on an explicit `init --<agent>`, never bypass an agent's
+  trust gate, and re-running leaves config byte-identical.
 
 ## Context
 
@@ -182,7 +291,8 @@ Source: `openai/codex` at commit `de83e76`
 **kindling needs:**
 
 - Payload: none; the current parser accepts it.
-- Tool names: map `apply_patch` to `file_diff` and format its patch input.
+- Tool names: map `apply_patch` to `file_diff`, recording the file paths from
+  its patch headers and the action, never the patch body (council amendment 6).
 - Failures: detect them in `PostToolUse` (non-zero exit or an error in
   `tool_response`), because there is no failure event.
 - Install: `kindling init --codex` writes a hooks file, or kindling ships a
@@ -335,6 +445,10 @@ shows up in the data and isn't silently mislabelled.
 
 ### Normalization
 
+Superseded in part by council amendment 2: there is no separate internal
+`HookEvent`. `HookInput` is the normalized event, and the diagram's
+`HookEvent` box reads as `HookInput` plus the private agent value.
+
 ```
 agent stdin JSON ──► normalize(agent) ──► HookEvent (internal)
                                             │  session key, cwd, event,
@@ -460,7 +574,8 @@ masked, and all data stays local.
    only). This is a refactor with **one** intended behaviour change: Claude
    Code observations gain `agentId: "claude"`, and the `capture_mapping`
    fixtures are updated to match. Everything else in the `ObservationInput`
-   and the injection reply stays byte-for-byte the same (`parity.rs`). Earlier
+   and the injection reply stays byte-for-byte the same (new hook goldens; see
+   council amendment 4). Earlier
    history keeps `agentId = null` (see [Decision](#decision-proposed)).
 2. **Shared tool-event ids** (reuse the #372 key for every agent; see
    [Observation ids](#observation-ids)). Lands before Grok, because Grok is the
@@ -493,7 +608,8 @@ masked, and all data stays local.
 - **Cross-agent injection:** SessionStart for a Codex session returns context
   captured under Claude Code in the same project.
 - **Injection:** golden tests for each agent's reply envelope. Claude Code's
-  reply stays byte-for-byte unchanged (`parity.rs`).
+  reply stays byte-for-byte unchanged (new hook goldens; see council
+  amendment 4).
 - **Installer stability:** re-running `init --<agent>` after a binary upgrade
   through the same channel leaves the agent's config byte-identical.
 - **End to end, per agent:** a fresh project, the binary only, then
@@ -550,8 +666,14 @@ masked, and all data stays local.
 
 ## Proposed work items
 
-To be drafted in an APS module, either `08-conversion-surface` or a new module
-once this spec is accepted:
+The council outcome replaced this list. The plan is three modules:
+[`15-codex-hook-capture`](../modules/15-codex-hook-capture.aps.md) (CODEX,
+including the thin foundation), [`16-grok-build-hook-capture`](../modules/16-grok-build-hook-capture.aps.md)
+(GROK, including agent detection and double capture) and
+[`17-antigravity-hook-capture`](../modules/17-antigravity-hook-capture.aps.md)
+(AGY, spike only). The original list is kept for traceability; the
+[coverage table](./2026-11-15-multi-agent-hook-capture-design-coverage.md)
+maps each entry to its items.
 
 | ID (TBD) | Title                                                                                                       | Depends on       |
 | -------- | ----------------------------------------------------------------------------------------------------------- | ---------------- |
