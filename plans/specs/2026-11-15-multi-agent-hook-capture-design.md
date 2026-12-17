@@ -98,8 +98,9 @@ and the Invariants were corrected.
    ids normalised; the stored observation's `id` and `scopeIds` through the
    daemon test harness) land first, before any refactor. The Node-generated
    `capture-cases.json` is never hand-edited: `agentId` is set in the private
-   `capture()` and `session_start()` after `map_capture_in_project`, so
-   public `map_capture` and `map_capture_in_project` output is unchanged.
+   `capture()` (after `map_capture_in_project`) and in the scope that
+   `session_start()` builds for the capsule, so public `map_capture` and
+   `map_capture_in_project` output is unchanged.
 5. **Tool tables map input keys as well as names.** The formatters read
    Claude's input keys (`file_path`, `command`, `pattern`), and
    `tool_reads_result` decides at parse time whether a result is read, so the
@@ -145,9 +146,11 @@ and the Invariants were corrected.
 12. **Exit proof needs `kindling search --agent`.** `kindling search` has no
     agent filter today. A `--agent` filter is part of the Codex module (D-012
     covers it). `search` requires a query, so exit checks name one (a word
-    from the session's commands) and a large enough `--max`. The filter
-    applies to ranked hits; pins and the current summary are not filtered by
-    agent.
+    from the session's commands) and a large enough `--max`. The filter goes
+    through the existing retrieval scope, which applies `agent_id` to all
+    three tiers (pins, current summary and ranked hits), as amendment 7
+    assumes: pins and history without an `agentId`, including everything
+    captured before CODEX-003, do not appear under `--agent`.
 13. **anvil tagging is anvil's change.** kindling documents the closed
     `agentId` list and the `scopeIds.agentId` (harness) versus
     `provenance.agentId` (subagent) distinction in `CONTEXT.md`. Tagging anvil

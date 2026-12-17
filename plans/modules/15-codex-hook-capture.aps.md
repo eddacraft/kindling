@@ -119,7 +119,8 @@ the gates below. The gates apply to CODEX-002 and later items.
   distinguishable, including the summary tier.
 - **Expected Outcome:** Hook observations and the session capsule carry
   `scopeIds.agentId` from the selected agent, set in the private `capture()`
-  and `session_start()` after `map_capture_in_project`. Claude Code captures
+  after `map_capture_in_project` and in the capsule scope `session_start()`
+  builds. Claude Code captures
   carry `agentId: "claude"`; the CODEX-001 goldens change only by that field;
   `map_capture` output and `capture-cases.json` are unchanged. SessionStart
   injection does not filter by `agentId`.
@@ -135,9 +136,10 @@ the gates below. The gates apply to CODEX-002 and later items.
 - **Intent:** Users, and this module's exit check, can see what one agent
   captured.
 - **Expected Outcome:** `kindling search --agent <name> <query>` returns only
-  ranked hits whose `scopeIds.agentId` matches, through the provider's
-  existing `agent_id` filter; pins and the current summary are not filtered;
-  omitting the flag changes nothing.
+  results whose `scopeIds.agentId` matches, by setting `agent_id` in the
+  retrieval scope, which filters pins, the current summary and ranked hits
+  alike (council amendment 12); pins and history without an `agentId` are
+  not shown under `--agent`; omitting the flag changes nothing.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test cli search_agent_filter`
 - **Dependencies:** none
 - **Files:** `crates/kindling/src/cli.rs`, `crates/kindling/src/commands/`, `CHANGELOG.md`, `ENGINEERING-HISTORY.md`

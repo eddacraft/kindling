@@ -158,9 +158,10 @@ apply to GROK-002 and later items.
 - **Expected Outcome:** `kindling init --grok` writes
   `~/.grok/hooks/kindling.json` under the same rules as CODEX-009, using
   installer code shared with it (merge, atomic write, symlink rule, vetted
-  binary path, `<bin> --version` check). It registers only the capture events
-  and SessionStart (SessionStart only once GROK-005 is complete), never
-  PreToolUse or PermissionRequest; warns when `~/.claude/settings.json` or
+  binary path, `<bin> --version` check). It registers only PostToolUse,
+  PostToolUseFailure, UserPromptSubmit, SubagentStop and SessionEnd, plus
+  SessionStart once GROK-005 is complete and PreCompact if GROK-001 allows it,
+  never PreToolUse or PermissionRequest; warns when `~/.claude/settings.json` or
   `settings.local.json` holds a kindling hook; prints the `/hooks-trust`
   notice. A re-run leaves the file byte-identical.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test init_grok install`
