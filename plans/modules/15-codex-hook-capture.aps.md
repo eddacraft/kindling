@@ -6,26 +6,28 @@
 
 **Last reviewed:** 2026-12-17. All items are `Draft`. Shaped from the
 [multi-agent hook capture spec](../specs/2026-11-15-multi-agent-hook-capture-design.md)
-after council design session `plan-c44bc986` (REPLAN, amendments applied).
-D-012 approves the integration surface; no target release is set.
+after council design sessions `plan-c44bc986` (REPLAN) and `plan-c938154d`
+(REPAIR), with their amendments applied. D-012 approves the integration
+surface; no target release is set.
 
 ## Purpose
 
 Capture OpenAI Codex sessions with the same fidelity as Claude Code, so memory
 captured under either agent is injected into the other in the same project.
-This module also carries the thin foundation every later agent reuses: byte
-goldens for today's Claude Code hook output, the `--agent` selector, the
+This module also carries the thin foundation every later agent reuses: goldens
+for today's Claude Code hook output, the `--agent` selector, the
 `scopeIds.agentId` tag and a `kindling search --agent` filter.
 
 **Exit criterion:** in a fresh project with only the `kindling` binary
 installed, `kindling init --codex` and one Codex session leave its tool calls
-in `kindling search --agent codex`, and a Claude Code SessionStart in the same
-project injects that Codex context (and the reverse).
+in `kindling search --agent codex <term> --max 50` (a word from the session's
+commands), and a Claude Code SessionStart in the same project injects that
+Codex context (and the reverse).
 
 ## In Scope
 
-- Byte-exact goldens for the Claude Code SessionStart reply and `map_capture`
-  output, before any refactor.
+- Goldens for the Claude Code SessionStart reply and the stored hook
+  observation, before any refactor.
 - `kindling hook --agent <name>` in both entry modes, defaulting to `claude`.
 - `scopeIds.agentId` on hook observations and session capsules; Claude Code
   starts carrying `agentId: "claude"`.
@@ -42,11 +44,12 @@ project injects that Codex context (and the reverse).
 - A shared installer framework; shared code is extracted when module 16 adds
   the second installer.
 - Recording `apply_patch` bodies or richer diff content (council amendment 6).
-- Codex plugins (`.codex-plugin`) and Codex `config.toml` edits.
+- Codex plugins (`.codex-plugin`), Codex `config.toml` edits and a
+  `--project` install mode.
 - Backfilling `agentId` on history captured before CODEX-003.
 - Tagging anvil sessions (requested in the anvil repository).
 - Origin labels and data-not-instructions framing for injected context
-  (council amendment 15; later work).
+  ([#695](https://github.com/eddacraft/kindling/issues/695)).
 
 ## Interfaces
 
@@ -54,49 +57,55 @@ project injects that Codex context (and the reverse).
 #372 tool-event id key, SessionEnd capsule close (#334) and SessionStart
 compaction context (#359, #378).
 
-**Exposes:** the `--agent` hook selector, `run_hook_with_agent` (new public
-function; `run_hook` unchanged), `kindling search --agent`,
-`kindling init --codex [--uninstall] [--bin <path>]`, and the closed
-`agentId` value list documented in `CONTEXT.md`.
+**Exposes:** the `--agent` hook selector; new public functions
+`run_hook_with_agent` and `dispatch_with_agent` (`run_hook`, `dispatch`,
+`map_capture` and `map_capture_in_project` unchanged);
+`kindling search --agent`; `kindling init --codex [--uninstall] [--bin <path>]`;
+and the closed `agentId` value list documented in `CONTEXT.md`.
 
 **Constraints:** the spec's [Invariants](../specs/2026-11-15-multi-agent-hook-capture-design.md#invariants)
 bind every item.
 
 ## Ready Checklist
 
+CODEX-001 (tests only) and CODEX-005 (fixtures only) can be promoted without
+the gates below. The gates apply to CODEX-002 and later items.
+
 - [x] Spec reconciled with `main` and amended after council design
 - [x] Discuss-first approval of the integration surface recorded (D-012)
-- [ ] Target release named
-- [ ] CODEX-001 goldens on `main` before any hook refactor is promoted
+- [ ] CODEX-001 goldens on `main`
 - [ ] Codex findings verified against official docs and a real run (CODEX-005)
+- [ ] Target release named (needed before CODEX-009, the installer, ships)
 
 ## Work Items
 
-### CODEX-001: Pin today's Claude Code hook output byte for byte
+### CODEX-001: Pin today's Claude Code SessionStart reply and stored hook observation
 
 - **Status:** Draft
 - **Spec:** Council amendment 4; Validation (Injection)
-- **Intent:** Any later hook change that alters Claude Code output is caught,
-  because `parity.rs` covers the export bundle and nothing pins the hook
-  envelope's bytes.
-- **Expected Outcome:** Golden tests hold the exact bytes of the Claude Code
-  SessionStart reply (each `source`) and of `map_capture` output for the
-  existing capture cases. No behaviour change.
+- **Intent:** Any later hook change that alters Claude Code output is caught.
+  `parity.rs` covers the export bundle and `capture_mapping.rs` covers
+  `map_capture`, but nothing pins the reply or what dispatch stores.
+- **Expected Outcome:** Golden tests hold the Claude Code SessionStart reply
+  for each `source` (timestamps and ids normalised) and the stored
+  observation's `id` and `scopeIds` after dispatch, through the daemon test
+  harness. No behaviour change.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test hook_golden`
 - **Dependencies:** none
-- **Files:** `crates/kindling/tests/hook_golden.rs`, `crates/kindling/tests/fixtures/`
+- **Files:** `crates/kindling/tests/hook_golden.rs`, `crates/kindling/tests/support/`
 - **Confidence:** high
 
 ### CODEX-002: Select the agent with `kindling hook --agent`
 
 - **Status:** Draft
-- **Spec:** Hook entry point; council amendments 3 and 8
+- **Spec:** Hook entry point; council amendments 3, 8 and 16
 - **Intent:** A hook invocation can say which agent runs it without breaking
   existing plugin installs or the public hook API.
 - **Expected Outcome:** `kindling hook [--agent claude|codex] <type>` and the
   `kindling-hook` entry mode both parse the flag; it defaults to `claude`; an
-  unknown agent logs one stderr line and exits 0. `run_hook` keeps its
-  signature and `run_hook_with_agent` is added. CODEX-001 goldens unchanged.
+  unknown agent logs one stderr line and exits 0. `run_hook` and `dispatch`
+  keep their signatures; `run_hook_with_agent` and `dispatch_with_agent` are
+  added. CODEX-001 goldens unchanged.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test cli hook_agent_flag`
 - **Dependencies:** CODEX-001
 - **Files:** `crates/kindling/src/main.rs`, `crates/kindling/src/hook/mod.rs`
@@ -109,13 +118,14 @@ bind every item.
 - **Intent:** Memory from different agents in one project stays
   distinguishable, including the summary tier.
 - **Expected Outcome:** Hook observations and the session capsule carry
-  `scopeIds.agentId` from the selected agent, set in the dispatch layer next
-  to `in_project`. Claude Code captures carry `agentId: "claude"`; every other
-  byte of the CODEX-001 goldens is unchanged; `capture-cases.json` is not
-  edited. SessionStart injection does not filter by `agentId`.
+  `scopeIds.agentId` from the selected agent, set in the private `capture()`
+  and `session_start()` after `map_capture_in_project`. Claude Code captures
+  carry `agentId: "claude"`; the CODEX-001 goldens change only by that field;
+  `map_capture` output and `capture-cases.json` are unchanged. SessionStart
+  injection does not filter by `agentId`.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test hook_golden agent_id`
 - **Dependencies:** CODEX-002
-- **Files:** `crates/kindling/src/hook/mapping.rs`, `crates/kindling/src/hook/mod.rs`
+- **Files:** `crates/kindling/src/hook/mod.rs`, `CHANGELOG.md`, `ENGINEERING-HISTORY.md`
 - **Confidence:** high
 
 ### CODEX-004: Filter `kindling search` by agent
@@ -124,12 +134,13 @@ bind every item.
 - **Spec:** Validation (End to end); council amendment 12; D-012
 - **Intent:** Users, and this module's exit check, can see what one agent
   captured.
-- **Expected Outcome:** `kindling search --agent <name>` returns only
-  observations whose `scopeIds.agentId` matches, through the provider's
-  existing `agent_id` filter; omitting the flag changes nothing.
+- **Expected Outcome:** `kindling search --agent <name> <query>` returns only
+  ranked hits whose `scopeIds.agentId` matches, through the provider's
+  existing `agent_id` filter; pins and the current summary are not filtered;
+  omitting the flag changes nothing.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test cli search_agent_filter`
-- **Dependencies:** CODEX-003
-- **Files:** `crates/kindling/src/cli.rs`, `crates/kindling/src/commands/`
+- **Dependencies:** none
+- **Files:** `crates/kindling/src/cli.rs`, `crates/kindling/src/commands/`, `CHANGELOG.md`, `ENGINEERING-HISTORY.md`
 - **Confidence:** high
 
 ### CODEX-005: Verify Codex findings and record real-run fixtures
@@ -181,14 +192,17 @@ bind every item.
 ### CODEX-008: Inject context into Codex sessions
 
 - **Status:** Draft
-- **Spec:** Output formatting; Decision (cross-tool continuity)
+- **Spec:** Output formatting; Decision (cross-tool continuity); council
+  amendment 10
 - **Intent:** A Codex session starts with the project's memory, including what
   Claude Code captured.
 - **Expected Outcome:** `kindling hook --agent codex session-start` returns the
   Claude-shaped envelope Codex reads, with context captured under
-  `agentId: "claude"` in the same project; SessionEnd closes the Codex session
-  capsule. kindling registers `pre-compact` for Codex only if CODEX-005 shows
-  Codex reads it as Claude Code does.
+  `agentId: "claude"` in the same project; the golden asserts the reply has no
+  decision or permission keys. A Codex SessionEnd closing the session capsule
+  is checked in the same test (verification; no new code expected).
+  kindling registers `pre-compact` for Codex only if CODEX-005 shows Codex
+  reads it as Claude Code does.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test capture_codex session_start_cross_agent`
 - **Dependencies:** CODEX-003, CODEX-005
 - **Confidence:** medium
@@ -196,19 +210,22 @@ bind every item.
 ### CODEX-009: Install Codex hooks with `kindling init --codex`
 
 - **Status:** Draft
-- **Spec:** Installers and consent; council amendments 8 and 9
+- **Spec:** Installers and consent; council amendments 8, 9, 10 and 16
 - **Intent:** Codex users get capture from the binary alone, through an opt-in
   install that never surprises them.
 - **Expected Outcome:** `kindling init --codex` merges kindling's entries into
-  user-scope `~/.codex/hooks.json` (never `config.toml`); keeps entries it
-  doesn't own; refuses an unparseable file; writes atomically, keeps the file
-  mode and follows a declared symlink policy; writes a vetted absolute binary
-  path or refuses and asks for `--bin`; prints what it wrote and where and the
-  Codex trust-review notice; self-tests the written hook; a re-run leaves the
-  file byte-identical.
+  user-scope `~/.codex/hooks.json` (never `config.toml`), registering only
+  SessionStart, PostToolUse, UserPromptSubmit, SubagentStop and SessionEnd
+  (plus PreCompact if CODEX-005 allows it), never PreToolUse or
+  PermissionRequest. It keeps entries it doesn't own; refuses an unparseable
+  file; writes atomically, keeps the file mode and applies amendment 9's
+  symlink rule; writes a vetted absolute binary path or refuses and asks for
+  `--bin`; runs `<bin> --version` and refuses a binary without `--agent`;
+  prints what it wrote and where and the Codex trust-review notice. A re-run
+  leaves the file byte-identical.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test init_codex install`
-- **Dependencies:** CODEX-002, CODEX-005
-- **Files:** `crates/kindling/src/commands/init.rs`, `crates/kindling/src/cli.rs`
+- **Dependencies:** CODEX-002, CODEX-003, CODEX-005, CODEX-006, CODEX-007, CODEX-008
+- **Files:** `crates/kindling/src/commands/init.rs`, `crates/kindling/src/cli.rs`, `CHANGELOG.md`, `ENGINEERING-HISTORY.md`
 - **Confidence:** medium
 
 ### CODEX-010: Remove Codex hooks with `kindling init --codex --uninstall`
@@ -241,13 +258,16 @@ bind every item.
 ### CODEX-012: Document Codex capture for users
 
 - **Status:** Draft
-- **Spec:** Installers and consent (docs); Risks (built-in memory); Sequencing 6
-- **Intent:** Codex users know exactly what kindling records and how it
-  relates to Codex's own memories before they install it.
+- **Spec:** Installers and consent (docs); Risks (built-in memory); Sequencing
+  6; council amendment 15
+- **Intent:** Codex users know exactly what kindling records, where it goes,
+  and how it relates to Codex's own memories before they install it.
 - **Expected Outcome:** `docs/integrations.md` has a Codex section: install and
   uninstall steps, the trust prompt, what is recorded (prompts, tool calls,
-  errors; file paths, not file contents; secrets masked; data local), how it
-  complements Codex's built-in memories, and the `agentId` history caveat.
+  errors; file paths, not file contents; secrets masked; data local), that
+  captured tool output is injected into other agents' sessions in the same
+  project and the reverse, how it complements Codex's built-in memories, and
+  the `agentId` history caveat.
 - **Validation:** not yet runnable: `pnpm exec oxfmt --check docs/integrations.md`
 - **Dependencies:** CODEX-009, CODEX-011
 - **Confidence:** high
@@ -259,12 +279,12 @@ bind every item.
 - **Intent:** Prove the user outcome on a real machine, not only in tests.
 - **Expected Outcome:** A dated receipt in this module: fresh project, binary
   only, `kindling init --codex`, one Codex session, then
-  `kindling search --agent codex` lists its tool calls, a Claude Code
-  SessionStart in the same project injects that context, and a Codex
-  SessionStart injects Claude Code context.
+  `kindling search --agent codex <term> --max 50` lists its tool calls, a
+  Claude Code SessionStart in the same project injects that context, and a
+  Codex SessionStart injects Claude Code context.
 - **Validation:** receipt recorded in this module with the Codex and kindling
   versions used
-- **Dependencies:** CODEX-004, CODEX-006, CODEX-007, CODEX-008, CODEX-010
+- **Dependencies:** CODEX-004, CODEX-010, CODEX-012
 - **Confidence:** medium
 
 ## Risks
@@ -274,4 +294,4 @@ bind every item.
 - **Trust re-prompts.** Codex trusts the exact hook definition, so an unstable
   binary path forces re-trust after every upgrade. CODEX-009's path vetting
   and byte-identical re-runs guard this.
-- **Silent loss on version skew.** An older binary ignores `--agent` and exits 0. CODEX-009 checks the binary version and self-tests.
+- **Silent loss on version skew.** An older binary ignores `--agent` and exits 0. CODEX-009 checks `<bin> --version` and refuses an older binary.

@@ -62,7 +62,8 @@ from `release/0.4`; 0.4.x never supports `generic-event@1`.
   no item.
 - **Multi-agent hook capture (2026-12-17):** CODEX, GROK and AGY are Draft,
   shaped from the [multi-agent spec](./specs/2026-11-15-multi-agent-hook-capture-design.md)
-  after council `plan-c44bc986` and approved as D-012. No target release yet.
+  after councils `plan-c44bc986` (REPLAN) and `plan-c938154d` (REPAIR) and
+  approved as D-012. No target release yet.
   The calibration slice is CODEX-001 (byte goldens) then CODEX-002/003
   (`--agent` and `agentId`); CODEX-005, GROK-001 and AGY-001 (real-run
   fixtures) can run in parallel.
@@ -112,8 +113,9 @@ Archived content is historical. It does not authorise new execution.
   candidate, with a release freeze between 015a and 015d (2026-11-19); see the
   [generic-event design](./specs/2026-11-18-generic-event-keyed-append-design.md).
 - **D-012:** Approve the multi-agent hook capture surface (2026-12-17):
-  `kindling hook --agent`, `kindling init --codex|--grok` with `--uninstall`,
-  `kindling search --agent`, `run_hook_with_agent`, and `scopeIds.agentId`
-  from a closed list. No target release yet. See the
+  `kindling hook --agent`, `kindling init --codex|--grok` with `--uninstall`
+  and `--bin`, `kindling search --agent`, `run_hook_with_agent`,
+  `dispatch_with_agent`, and `scopeIds.agentId` from a closed list. A
+  `--project` install mode is not approved. No target release yet. See the
   [amended spec](./specs/2026-11-15-multi-agent-hook-capture-design.md#council-design-outcome-2026-12-17)
   and modules 15-17.

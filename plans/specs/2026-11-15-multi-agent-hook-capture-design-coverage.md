@@ -3,7 +3,7 @@
 | Field   | Value                                                                                            |
 | ------- | ------------------------------------------------------------------------------------------------ |
 | Spec    | [2026-11-15-multi-agent-hook-capture-design.md](./2026-11-15-multi-agent-hook-capture-design.md) |
-| Version | Accepted with amendments, 2026-12-17 (council `plan-c44bc986`, D-012)                            |
+| Version | Amended 2026-12-17 (council `plan-c44bc986` REPLAN, `plan-c938154d` REPAIR; D-012)               |
 | Modules | 15 (CODEX), 16 (GROK), 17 (AGY)                                                                  |
 
 Every requirement has one placement. "Constraint" means it is one of the
@@ -94,7 +94,8 @@ lands.
 | 12        | CODEX-004                                                    |
 | 13        | CODEX-011; anvil request (downstream #8807)                  |
 | 14        | module 17                                                    |
-| 15        | later item (origin labels and framing); AGY later items      |
+| 15        | #695 (origin labels and framing); CODEX-012, GROK-008 (docs) |
+| 16        | CODEX-009, GROK-006 dependencies                             |
 
 ## Candidates
 

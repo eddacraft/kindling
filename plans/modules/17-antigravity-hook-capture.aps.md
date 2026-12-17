@@ -6,7 +6,8 @@
 
 **Last reviewed:** 2026-12-17. Spike only. Shaped from the
 [multi-agent hook capture spec](../specs/2026-11-15-multi-agent-hook-capture-design.md)
-after council design session `plan-c44bc986` (amendment 14). D-012 approves
+after council design sessions `plan-c44bc986` (REPLAN, amendment 14) and
+`plan-c938154d` (REPAIR). D-012 approves
 the integration surface; no target release is set.
 
 ## Purpose
@@ -37,7 +38,8 @@ Later work, drafted only after AGY-001, behind `--experimental`:
 - Capsule close beyond the daemon's 24-hour abandoned-capsule sweep (#373).
 - `kindling init --antigravity --experimental` with absolute binary paths.
 - Keeping experimental Antigravity captures out of other agents' injection by
-  default (council amendment 15).
+  default (council amendment 15; origin labels and framing in
+  [#695](https://github.com/eddacraft/kindling/issues/695)).
 
 ## Interfaces
 

@@ -6,27 +6,28 @@
 
 **Last reviewed:** 2026-12-17. All items are `Draft`. Shaped from the
 [multi-agent hook capture spec](../specs/2026-11-15-multi-agent-hook-capture-design.md)
-after council design session `plan-c44bc986`. D-012 approves the integration
-surface; no target release is set.
+after council design sessions `plan-c44bc986` (REPLAN) and `plan-c938154d`
+(REPAIR). D-012 approves the integration surface; no target release is set.
 
 ## Purpose
 
 Capture xAI Grok Build sessions, and keep them correctly attributed and
 stored once even when a kindling hook in Claude Code's `settings.json` also
 fires under Grok. Builds on module 15's foundation (`--agent`, `agentId`
-tagging, the Codex installer).
+tagging, `search --agent`, the Codex installer).
 
 **Exit criterion:** in a fresh project with only the `kindling` binary
 installed, `kindling init --grok` and one Grok Build session leave its tool
-calls, classified by kind, in `kindling search --agent grok`; the same tool
-event delivered through both a `settings.json` hook and the Grok hook is
-stored once as `agentId: "grok"`. SessionStart injection into Grok is claimed
-only if GROK-005 is complete.
+calls, classified by kind, in `kindling search --agent grok <term> --max 50`
+(a word from the session's commands); the same tool event delivered through
+both a `settings.json` hook and the Grok hook is stored once as
+`agentId: "grok"`. SessionStart injection into Grok is claimed only if
+GROK-005 is complete.
 
 ## In Scope
 
 - Grok fixtures from a real run, answering spec open questions 1 and 2.
-- A Grok tool-name table (names and input keys).
+- A Grok tool-name table (names and input keys) and the `grok` selector value.
 - Payload-based agent detection and `agentHint` provenance.
 - The double-capture guarantee for tool events.
 - Grok SessionStart injection, once the reply envelope is confirmed.
@@ -35,15 +36,15 @@ only if GROK-005 is complete.
 
 ## Out of Scope
 
-- Grok plugins (`.grok/plugins/`).
+- Grok plugins (`.grok/plugins/`) and a `--project` install mode.
 - Deduplicating prompts and subagent stops across double-wired hooks (they
   have no `tool_use_id`; the installer warning is the guard).
 - Bypassing `/hooks-trust` or passing `--trust`.
 
 ## Interfaces
 
-**Depends on:** module 15 (CODEX-002, CODEX-003, CODEX-009, CODEX-010,
-CODEX-011) and the #372 tool-event id key.
+**Depends on:** module 15 (CODEX-002, CODEX-003, CODEX-004, CODEX-009,
+CODEX-010, CODEX-011) and the #372 tool-event id key.
 
 **Exposes:** `kindling hook --agent grok`, `kindling init --grok [--uninstall]`,
 and the shared installer code extracted from CODEX-009.
@@ -53,11 +54,14 @@ bind every item.
 
 ## Ready Checklist
 
+GROK-001 (fixtures only) can be promoted without the gates below. The gates
+apply to GROK-002 and later items.
+
 - [x] Spec reconciled with `main` and amended after council design
 - [x] Discuss-first approval of the integration surface recorded (D-012)
-- [ ] Target release named
 - [ ] Module 15 foundation items (CODEX-002, CODEX-003) complete
 - [ ] Grok findings verified against official docs and a real run (GROK-001)
+- [ ] Target release named (needed before GROK-006, the installer, ships)
 
 ## Work Items
 
@@ -84,16 +88,17 @@ bind every item.
 
 - **Status:** Draft
 - **Spec:** Findings (Grok, kindling needs); Tool-name tables; council
-  amendment 5
+  amendments 5 and 16
 - **Intent:** Grok tool calls become commands and file changes, not generic
   `tool_call` observations.
-- **Expected Outcome:** Grok-native names and their input keys map to
-  kindling's canonical tools before the result-reading check runs;
-  `run_terminal_command` becomes a `command`; file-writing tools record paths
-  only; `content` uses the canonical name and provenance keeps
-  `rawToolName`; unknown names keep today's fallback.
+- **Expected Outcome:** `kindling hook --agent grok` is accepted. Grok-native
+  names and their input keys map to kindling's canonical tools before the
+  result-reading check runs; `run_terminal_command` becomes a `command`;
+  file-writing tools record paths only; `content` uses the canonical name and
+  provenance keeps `rawToolName`; unknown names keep today's fallback.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test capture_grok tool_table`
 - **Dependencies:** CODEX-003, GROK-001
+- **Files:** `crates/kindling/src/hook/mapping.rs`, `CHANGELOG.md`, `ENGINEERING-HISTORY.md`
 - **Confidence:** medium
 
 ### GROK-003: Detect the agent from the payload
@@ -104,12 +109,15 @@ bind every item.
   tagged and classified as Grok.
 - **Expected Outcome:** A Grok payload delivered to
   `kindling hook --agent claude` is tagged `agentId: "grok"` and uses the Grok
-  tool table; the signature keys are read top-level through a private side
-  struct, not added to `HookInput`; the disagreement is recorded as a
-  sanitized `agentHint` in provenance; Claude Code and Codex payloads are
-  unaffected.
+  tool table. Detection matches fixed top-level signature keys inside the
+  existing single lenient parse, before tool results are decoded (results are
+  held raw until then), through a private side struct, not new `HookInput`
+  fields; payload text is never copied into `agentId`. The disagreement is
+  recorded as a sanitized `agentHint` in provenance; Claude Code and Codex
+  payloads are unaffected.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test capture_grok detection`
-- **Dependencies:** CODEX-002, GROK-001
+- **Dependencies:** CODEX-002, CODEX-003, GROK-001, GROK-002
+- **Files:** `crates/kindling/src/hook/input.rs`
 - **Confidence:** medium
 
 ### GROK-004: Store a double-captured Grok tool event once
@@ -129,11 +137,13 @@ bind every item.
 ### GROK-005: Inject context into Grok sessions
 
 - **Status:** Draft
-- **Spec:** Output formatting (Grok Build); Open question 2
+- **Spec:** Output formatting (Grok Build); Open question 2; council
+  amendment 10
 - **Intent:** A Grok session starts with the project's memory from every agent.
 - **Expected Outcome:** `kindling hook --agent grok session-start` returns the
-  reply envelope GROK-001 showed Grok reads, and a golden test pins it.
-  Capture-only Grok support may ship before this item.
+  reply envelope GROK-001 showed Grok reads; a golden test pins it and asserts
+  it has no decision or permission keys. Capture-only Grok support may ship
+  before this item.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test capture_grok session_start_envelope`
 - **Dependencies:** CODEX-003, GROK-001
 - **Confidence:** low
@@ -142,16 +152,20 @@ bind every item.
 
 - **Status:** Draft
 - **Spec:** Findings (Grok, kindling needs); Installers and consent; council
-  amendment 9
+  amendments 8, 9, 10 and 16
 - **Intent:** Grok users get capture from the binary alone, and are told when
   an existing hook will make Grok capture twice.
 - **Expected Outcome:** `kindling init --grok` writes
   `~/.grok/hooks/kindling.json` under the same rules as CODEX-009, using
-  installer code shared with it; warns when `~/.claude/settings.json` or
+  installer code shared with it (merge, atomic write, symlink rule, vetted
+  binary path, `<bin> --version` check). It registers only the capture events
+  and SessionStart (SessionStart only once GROK-005 is complete), never
+  PreToolUse or PermissionRequest; warns when `~/.claude/settings.json` or
   `settings.local.json` holds a kindling hook; prints the `/hooks-trust`
-  notice; a re-run leaves the file byte-identical.
+  notice. A re-run leaves the file byte-identical.
 - **Validation:** not yet runnable: `cargo test -p eddacraft-kindling --test init_grok install`
-- **Dependencies:** CODEX-009, CODEX-010, GROK-001
+- **Dependencies:** CODEX-009, CODEX-010, GROK-001, GROK-002, GROK-003, GROK-004
+- **Files:** `crates/kindling/src/commands/init.rs`, `crates/kindling/src/cli.rs`, `CHANGELOG.md`, `ENGINEERING-HISTORY.md`
 - **Confidence:** medium
 
 ### GROK-007: Remove Grok hooks with `kindling init --grok --uninstall`
@@ -168,12 +182,14 @@ bind every item.
 ### GROK-008: Document Grok capture for users
 
 - **Status:** Draft
-- **Spec:** Installers and consent (docs); Sequencing 6
-- **Intent:** Grok users know what kindling records, how the `settings.json`
-  overlap behaves, and how to uninstall.
+- **Spec:** Installers and consent (docs); Sequencing 6; council amendment 15
+- **Intent:** Grok users know what kindling records, where it goes, how the
+  `settings.json` overlap behaves, and how to uninstall.
 - **Expected Outcome:** `docs/integrations.md` has a Grok Build section:
-  install, uninstall, `/hooks-trust`, what is recorded, the `settings.json`
-  double-wiring caveat, and whether injection is supported.
+  install, uninstall, `/hooks-trust`, what is recorded, that captured tool
+  output is injected into other agents' sessions in the same project and the
+  reverse, the `settings.json` double-wiring caveat, and whether injection
+  into Grok is supported.
 - **Validation:** not yet runnable: `pnpm exec oxfmt --check docs/integrations.md`
 - **Dependencies:** GROK-006
 - **Confidence:** high
@@ -185,11 +201,12 @@ bind every item.
 - **Intent:** Prove the user outcome on a real machine.
 - **Expected Outcome:** A dated receipt in this module: fresh project, binary
   only, `kindling init --grok`, one Grok session, then
-  `kindling search --agent grok` lists its classified tool calls; with a
-  `settings.json` kindling hook also present, each tool event is stored once.
+  `kindling search --agent grok <term> --max 50` lists its classified tool
+  calls; with a `settings.json` kindling hook also present, each tool event
+  is stored once.
 - **Validation:** receipt recorded in this module with the Grok Build and
   kindling versions used
-- **Dependencies:** GROK-002, GROK-004, GROK-007
+- **Dependencies:** CODEX-004, GROK-007, GROK-008
 - **Confidence:** medium
 
 ## Risks
