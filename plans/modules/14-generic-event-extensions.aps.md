@@ -179,15 +179,18 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
     `generic-event@2`: a much larger contract with only this consumer.
   - Consumer-side append-then-forget: leaves a crash window between a
     permanent receipt and the store.
-- **Decision needed (maintainer):**
-  1. Approve tombstone semantics and a separate `generic-event-prune@1`
-     feature (recommended).
-  2. Is logical removal enough, or must the bytes leave the disk (WAL, free
-     pages)? If the downstream retention policy needs physical erasure, that follow-up becomes a
-     dependency. Recommended: ship logical removal and confirm with anvil.
-  3. Ship `redacted_by` in its own revision after GEVX-001's (superseded: the
-     earlier single-revision recommendation is superseded).
-  4. `maxRemoveKeys` 256 (recommended) or another value.
+- **Design spec:**
+  [2026-12-17-generic-event-prune-design.md](../specs/2026-12-17-generic-event-prune-design.md)
+  (Proposed). It fixes the transaction, wire, storage and recovery contract
+  with the council amendments of 2026-12-15: own revision, own body limit,
+  forget's `unconfirmed_hit` rule, receipts protected in the store, and a
+  guard inside the transaction. It turns the four ADR-116 questions into named
+  options with recommendations.
+- **Decision needed (after the ADR-116 amendment):** pick one option each for
+  Q1 removal (recommended: physical erasure of prune bytes), Q2 cross-store
+  prune (recommended: one receipt per store), Q3 recheck (recommended: a
+  filtered list-cursor guard) and Q4 receipt protection (recommended: a store
+  trigger).
 - **Expected Outcome:** A prune naming any missing or already-removed key
   changes nothing and reports every failing key. A valid prune tombstones each
   row and appends the receipt in one commit. Under GEVX-001 the tombstones
