@@ -3,14 +3,14 @@
 //! One artefact, `kindling`, exposes all three surfaces:
 //!
 //! - `kindling serve [...]` → start the UDS daemon.
-//! - `kindling hook <type>` → run a Claude Code hook (stdin JSON → stdout,
-//!   always exit 0).
+//! - `kindling hook [--agent <name>] <type>` → run a hook (stdin JSON → stdout,
+//!   always exit 0), attributed to the selected agent.
 //! - `kindling <cli-verb> [...]` → the CLI verbs (init, log, capsule, status,
 //!   search, list, pin, unpin, export, import) — and `serve`.
 //!
 //! Dispatch: (1) invoked as `kindling-hook` (argv[0] basename) → hook mode,
-//! type from argv[1]; (2) `kindling hook <type>` → hook, type from argv[2],
-//! intercepted before clap; (3) everything else → the clap CLI dispatch.
+//! type from the trailing args; (2) `kindling hook [--agent <name>] <type>` →
+//! hook, intercepted before clap; (3) everything else → the clap CLI dispatch.
 //! The hook surface owns its own current-thread Tokio runtime via
 //! [`kindling::hook::run_hook`]; this `main` is a plain `fn main() -> ExitCode`.
 //!
@@ -25,19 +25,43 @@ const HOOK_PROG_NAME: &str = "kindling-hook";
 
 fn main() -> ExitCode {
     if invoked_as_hook() {
-        return kindling::hook::run_hook(nth_arg_os(1).map(os_to_string));
+        let (agent, type_arg) = parse_hook_args(std::env::args_os().skip(1));
+        return kindling::hook::run_hook_with_agent(agent, type_arg);
     }
 
     match nth_arg_os(1).as_deref() {
         Some(arg) if arg == "hook" => {
-            let type_arg = nth_arg_os(2).map(os_to_string);
+            let (agent, type_arg) = parse_hook_args(std::env::args_os().skip(2));
             if type_arg.is_none() {
                 eprintln!("{}", hook_usage());
             }
-            kindling::hook::run_hook(type_arg)
+            kindling::hook::run_hook_with_agent(agent, type_arg)
         }
         _ => delegate_to_cli(),
     }
+}
+
+/// Parse the hook's trailing arguments — an optional `--agent <name>` selector
+/// and the hook type, whichever order they appear in — into
+/// `(agent, type_arg)`. The agent value is resolved (and an unknown one
+/// rejected) inside [`kindling::hook::run_hook_with_agent`], not here, so the
+/// hook's always-exit-0 discipline holds for every argument shape.
+fn parse_hook_args(mut args: impl Iterator<Item = OsString>) -> (Option<String>, Option<String>) {
+    let mut agent = None;
+    let mut type_arg = None;
+    while let Some(arg) = args.next() {
+        let arg = os_to_string(arg);
+        if arg == "--agent" {
+            agent = args.next().map(os_to_string);
+        } else if let Some(value) = arg.strip_prefix("--agent=") {
+            agent = Some(value.to_string());
+        } else if type_arg.is_none() {
+            // The first positional argument is the hook type; anything after it
+            // is ignored.
+            type_arg = Some(arg);
+        }
+    }
+    (agent, type_arg)
 }
 
 /// Whether this process was invoked under the `kindling-hook` program name.
@@ -72,8 +96,9 @@ fn delegate_to_cli() -> ExitCode {
 
 /// A short usage line for the `hook` surface.
 fn hook_usage() -> &'static str {
-    "usage: kindling hook <type>\n  \
+    "usage: kindling hook [--agent <agent>] <type>\n  \
+     agent: claude | codex | grok | antigravity (default: claude)\n  \
      type: session-start | post-tool-use | post-tool-use-failure | \
      user-prompt-submit | subagent-stop | stop | session-end | pre-compact\n\
-     (reads the Claude Code hook context as JSON on stdin; always exits 0)"
+     (reads the hook context as JSON on stdin; always exits 0)"
 }
