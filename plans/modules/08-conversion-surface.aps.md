@@ -66,7 +66,7 @@ remains In Progress until the remaining install/editor checks are supplied.
 | C9  | why-kindling one-pager              | 3    | Draft       | `docs/why-kindling-and-sync`              |
 | C10 | External docs sync script           | 3    | Draft       | `docs/why-kindling-and-sync`              |
 | C11 | Composite GitHub Action             | 4    | Draft       | `feat/kindling-action`                    |
-| C13 | OpenCode plugin via `kindling init` | 2    | Draft       | `feat/opencode-plugin`                    |
+| C13 | OpenCode plugin via `kindling init` | 2    | Ready       | `feat/opencode-plugin`                    |
 | C14 | crates.io trusted publishing        | 3    | Draft       | `ci/crates-trusted-publishing`            |
 
 ### Historical C12 findings (2026-10-19)
@@ -173,7 +173,7 @@ VSIX and checksum attached; Cursor/Windsurf installation remains unverified.
 This is Merged with released implementation, pending the manual acceptance
 receipt. Thin-client/adapter daemon leaks remain tracked as ISS-004.
 
-### C13: OpenCode plugin bundled and installed by `kindling init --opencode` (Draft)
+### C13: OpenCode plugin bundled and installed by `kindling init --opencode` (Ready)
 
 - **Intent:** OpenCode users get capture without npm (D-010): the `kindling`
   binary carries a prebuilt OpenCode plugin and installs it.
@@ -189,13 +189,13 @@ receipt. Thin-client/adapter daemon leaks remain tracked as ISS-004.
   `socketPath`, plus auto-spawn via `child_process`) works under Bun, which
   OpenCode runs plugins on. Done when a fresh project captures an OpenCode
   session into `kindling search` with only the binary installed.
-- **Status:** Draft. Not started; captured by D-010.
-- **Dependencies:** C0; PORT-019 (adapter over the thin client, Complete in the PORT archive).
+- **Status:** Ready. Not started; captured by D-010.
+- **Dependencies:** PORT-019 (adapter over the thin client, Complete in the PORT archive). C0 was dropped as a prerequisite (2026-12-17): C13 bundles a plugin into the binary and does not need C0's owed demo/docs release receipts.
 
 ## Dependencies
 
 ```
-C0 → C12, C1, C2, C3, C4, C10, C11, C13
+C0 → C12, C1, C2, C3, C4, C10, C11
 C1, C5 → C8
 C4 → C6 (soft)
 C3 → C7
