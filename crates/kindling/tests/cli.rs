@@ -757,6 +757,74 @@ fn init_opencode_is_null_by_default() {
     assert!(v["opencode"].is_null());
 }
 
+// --- CODEX-002: kindling hook --agent selector ------------------------------
+
+/// `kindling hook [--agent <name>] <type>` and the `kindling-hook` symlink
+/// entry mode both parse `--agent` before clap: it defaults to `claude` (the
+/// default is asserted as `agentId: "claude"` in `hook_golden`), a known agent
+/// is accepted, and an unknown agent fails open (one stderr line, exit 0,
+/// nothing captured). `stop` is the no-daemon hook type, so the accepted cases
+/// never touch a daemon or the real HOME.
+#[test]
+fn hook_agent_flag() {
+    let env = CliEnv::new();
+    let bin: &str = env!("CARGO_BIN_EXE_kindling");
+
+    // The `kindling-hook` symlink drop-in (argv[0] basename selects hook mode).
+    let link = env.path("kindling-hook");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(bin, &link).expect("symlink kindling-hook");
+    #[cfg(not(unix))]
+    std::fs::copy(bin, &link).expect("copy kindling-hook");
+    let link = link.to_string_lossy().into_owned();
+
+    let run = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("run hook")
+    };
+
+    // Default (no --agent) and a known --agent are accepted in both entry
+    // modes, whether the flag precedes or follows the hook type.
+    let accepted: [(&str, Vec<&str>); 6] = [
+        (bin, vec!["hook", "stop"]),
+        (bin, vec!["hook", "--agent", "codex", "stop"]),
+        (bin, vec!["hook", "stop", "--agent", "codex"]),
+        (bin, vec!["hook", "--agent=codex", "stop"]),
+        (link.as_str(), vec!["stop"]),
+        (link.as_str(), vec!["--agent", "codex", "stop"]),
+    ];
+    for (program, args) in accepted {
+        let out = run(program, &args);
+        assert!(out.status.success(), "{program} {args:?} exited non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("unknown --agent"),
+            "{program} {args:?} rejected a valid agent:\n{stderr}"
+        );
+    }
+
+    // An unknown agent fails open in both entry modes: exit 0 and a single
+    // stderr line, before any stdin parse or daemon attempt.
+    let unknown: [(&str, Vec<&str>); 2] = [
+        (bin, vec!["hook", "--agent", "bogus", "post-tool-use"]),
+        (link.as_str(), vec!["--agent", "bogus", "post-tool-use"]),
+    ];
+    for (program, args) in unknown {
+        let out = run(program, &args);
+        assert_eq!(out.status.code(), Some(0), "unknown agent must exit 0");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unknown --agent"),
+            "{program} {args:?}: expected the unknown-agent line, got:\n{stderr}"
+        );
+    }
+}
+
 #[test]
 fn demo_loads_sample_memory_and_search_finds_jwt() {
     let env = CliEnv::new();
