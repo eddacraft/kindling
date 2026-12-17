@@ -255,7 +255,8 @@ All inside the project's keyed permit and one `durable_write`:
      tombstone points at it.
 4. **Guard (Q3):** validate the cursor against this store, then fail with
    `409 prune_guard_failed` if any row matching `schemaNames` has a
-   `change_seq` above the cursor's position.
+   `change_seq` above the cursor's position. This is one indexed probe per
+   name on GEVX-001's `generic_event_changes(schema_name, change_seq)`.
 5. **Preconditions:** every pair in `remove` must be a live row that no
    `redacted_by` points at. Otherwise `409 prune_precondition_failed` with
    `details { notFound: [...], redacted: [...], protected: [...] }`, listing
@@ -320,9 +321,8 @@ The guard's filter limit is list's `maxSchemaNameFilters`.
   digest is still skipped, whatever `redactedBy` says. Import precedence is
   otherwise unchanged.
 - **Rust types:** GEVX-001's `GenericEventListEntry::Redacted` gains
-  `redacted_by: Option<String>`. If GEVX-001 marks its entry variants
-  `#[non_exhaustive]` (proposed to the GEVX-001 spec), this is not a breaking
-  change. `GenericEventLookup::Redacted` and `GenericEventForget::Redacted` are
+  `redacted_by: Option<String>`. GEVX-001 marks its entry variants
+  `#[non_exhaustive]`, so this is not a breaking change. `GenericEventLookup::Redacted` and `GenericEventForget::Redacted` are
   exhaustive in 0.5, so adding the field there breaks `kindling-types`.
   **Recommendation:** add it to those two in the same minor release that ships
   prune, which as a 0.x minor may break, and mark both variants
