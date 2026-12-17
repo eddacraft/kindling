@@ -1,12 +1,55 @@
 # Multi-Agent Hook Capture: Codex, Grok Build, Antigravity
 
-| Field      | Value                                                                                           |
-| ---------- | ----------------------------------------------------------------------------------------------- |
-| Status     | Proposed                                                                                        |
-| Owner      | TBD                                                                                             |
-| Created    | 2026-11-15                                                                                      |
-| APS Module | `plans/modules/08-conversion-surface.aps.md` (sits alongside C13); new work items to be drafted |
-| Work Item  | None yet (see [Proposed work items](#proposed-work-items))                                      |
+| Field      | Value                                                                                                  |
+| ---------- | ------------------------------------------------------------------------------------------------------ |
+| Status     | Proposed (reconciled with `main` on 2026-12-16; council design pending)                                |
+| Owner      | TBD                                                                                                    |
+| Created    | 2026-11-15                                                                                             |
+| APS Module | To be drafted after the council design pass ([#691](https://github.com/eddacraft/kindling/issues/691)) |
+| Work Item  | None yet (see [Proposed work items](#proposed-work-items))                                             |
+
+## Reconciliation with `main` (2026-12-16)
+
+Checked against `main` at `ef42287`. The sections below are corrected in
+place. This list records what changed after the 2026-11-15 draft.
+
+1. **Tool-event ids already exist** (#372, `694a643`). `map_tool_use` gives
+   PostToolUse and PostToolUseFailure observations the id
+   `UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`.
+   Prompts and subagent stops keep daemon-generated ids. The namespace and key
+   format are fixed for good, so every agent must reuse the same key,
+   including the literal `claude-code` prefix, or a double-captured event will
+   not collapse. AGENT-7 shrinks to that reuse, a double-capture test, and a
+   check that no agent's ids can contain `:` (the key does not escape them).
+2. **The daemon closes abandoned session capsules** (#373, `7d06098`). An open
+   `session` capsule idle for 24 hours (`KINDLING_ABANDONED_CAPSULE_HOURS`) is
+   closed with a `recovery-close` note. The daemon-side sweep that option (b)
+   below proposed already exists.
+3. **Capsules close on SessionEnd, not Stop** (#334). There are now eight hook
+   types. `stop` is accepted but does nothing, because Claude Code fires `Stop`
+   after every response. Codex and Grok both have `SessionEnd`. Closing an
+   Antigravity capsule on `Stop` is only right if Antigravity's `Stop` fires
+   once per conversation; the AGENT-4 spike must find out.
+4. **Compaction context comes through SessionStart** (#359, #378). SessionStart
+   with `source: "compact"` or `"resume"` adds the latest session summary.
+   `pre-compact` now returns plain-text instructions that shape the compaction
+   summary, not a JSON `additionalContext` envelope. Per-agent output
+   formatting is therefore about the SessionStart reply, and each agent's
+   PreCompact handling needs its own check.
+5. **`HookInput` is public API with a pinned deserialize contract** (#591,
+   #602). `eddacraft-kindling` re-exports `HookInput`, `HookType` and
+   `map_capture` from its `hook` module. The normalization layer must keep
+   `HookInput`'s 0.5.0 serde contract, or change it as an explicit, reviewed
+   public API change.
+6. **`agentId` already appears in provenance.** Claude Code subagent events
+   record the subagent's `agent_id` as `provenance.agentId`
+   (`map_subagent_stop`). This spec puts the harness name in
+   `scopeIds.agentId`, and Codex payloads also carry a subagent `agent_id`.
+   Code and docs must keep the two meanings apart.
+7. **Installers have no precedent yet.** C13 (`init --opencode`) is still
+   Draft, so the installer pattern below is new work, not reuse.
+   `kindling init --claude-code` still only checks setup and prints the plugin
+   install commands.
 
 ## Context
 
@@ -57,9 +100,9 @@ in one project stays distinguishable without a schema change. No in-repo
 integration sets it today: the Claude Code hook leaves it unset
 (`crates/kindling/src/hook/mod.rs`), and the TS adapters don't use it.
 
-`agentId` is for **attribution and explicit filters only**. SessionStart and
-PreCompact injection stay scoped to the project and do **not** filter by
-`agentId`, so a Codex session sees context captured under Claude Code and the
+`agentId` is for **attribution and explicit filters only**. SessionStart
+injection, including after compaction and on resume, stays scoped to the
+project and does **not** filter by `agentId`, so a Codex session sees context captured under Claude Code and the
 other way round. That cross-tool continuity is the reason to do this instead of
 relying on each agent's own memory.
 
@@ -235,16 +278,16 @@ docs couldn't be fetched from the research environment (see Open questions).
 
 - Payload: a dedicated input normalizer.
 - Session lifecycle: infer it. Open the capsule on the first event of a
-  `conversationId`, and close it on `Stop`. A conversation that ends without a
-  `Stop` needs a separate mechanism. Hooks only run when an event fires, and
-  neither the daemon nor the service has an idle sweep for capsules, so "close
-  on idle" can't happen by itself. Two options:
-  - **(a) Hook-side, preferred for the experimental release:** when a new
-    `conversationId` opens in a project, close any capsule still open for an
-    earlier Antigravity conversation in the same project. This needs no new
-    service behaviour. The last capsule stays open until the next conversation.
-  - **(b) Daemon-side idle sweep:** this is new lifecycle policy. It would get
-    its own work item and go through discuss-first.
+  `conversationId`. Close it on the event that ends a conversation, if the
+  AGENT-4 spike finds one: Antigravity documents no `SessionEnd`, and its
+  `Stop` may fire every turn, as Claude Code's does (#334). A conversation
+  that ends without a closing event is closed by the daemon's 24-hour
+  abandoned-capsule sweep (#373), which already exists. To close sooner:
+  - **(a) Hook-side:** when a new `conversationId` opens in a project, close
+    any capsule still open for an earlier Antigravity conversation in the same
+    project. This needs no new service behaviour, but two conversations running
+    at once in one project would close each other's capsules. Decide after the
+    spike whether (a) is worth that cost or the 24-hour sweep is enough.
 - Tool names: a tool-name table.
 - Output: an `injectSteps` formatter for `PreInvocation`.
 - Install: an installer that writes absolute paths.
@@ -263,8 +306,9 @@ kindling hook [--agent claude|codex|grok|antigravity] <type>
 
 Agent-native event names map onto kindling's existing hook types
 (`session-start`, `post-tool-use`, `post-tool-use-failure`,
-`user-prompt-submit`, `subagent-stop`, `stop`, `pre-compact`). Antigravity also
-needs a `pre-invocation` handler, which carries its context injection.
+`user-prompt-submit`, `subagent-stop`, `stop`, `session-end`, `pre-compact`).
+`session-end` closes the session capsule; `stop` is a no-op (#334). Antigravity
+also needs a `pre-invocation` handler, which carries its context injection.
 
 ### Agent detection
 
@@ -313,28 +357,32 @@ agent stdin JSON ──► normalize(agent) ──► HookEvent (internal)
 
 ### Observation ids
 
-Today the hook sends `id: None` for every observation
-(`crates/kindling/src/hook/mapping.rs`), so the daemon generates a fresh id
-each time. The store's `INSERT OR IGNORE` makes replay of the _same_ id
-idempotent (spool replay relies on this). But two hooks capturing the same
-event produce two ids and two rows. Nothing is deduplicated across hooks today.
+Since #372, tool events already carry a deterministic id
+(`tool_event_id` in `crates/kindling/src/hook/mapping.rs`):
+`UUIDv5(KINDLING_HOOK_NAMESPACE, "claude-code:<session_id>:<tool_use_id>")`,
+or a daemon-generated id when either value is missing or blank. The daemon
+keeps the first row stored under an id, so a re-delivered event is stored once.
 
-To make a double-wired install safe, tool events get a deterministic id
-derived from **`(session key, tool_use_id)`**. The agent is deliberately left
-out of the key. In the double-capture case the two copies may disagree on the
-agent: a `settings.json` hook run with `--agent claude` and a Grok hook run
-with `--agent grok`. Including the agent in the key would keep both rows.
+That key already has the shape a double-wired install needs: it is derived from
+**`(session key, tool_use_id)`** and leaves the agent out. In the
+double-capture case the two copies may disagree on the agent: a `settings.json`
+hook run with `--agent claude` and a Grok hook run with `--agent grok`.
+Including the agent in the key would keep both rows.
 
-- The id is a stable hash with a fixed prefix, so it can't collide with
-  daemon-generated ids. The first write wins, and the second copy is a no-op
-  in both `observations` and `capsule_observations`.
+- Every agent reuses the existing key unchanged, including the literal
+  `claude-code` harness prefix. The namespace and key format are fixed for
+  good: changing either re-keys every hook id, and an event delivered by an
+  older and a newer kindling would no longer dedup. The prefix then names the
+  key format, not the agent.
+- The key joins the ids with `:` without escaping. Each agent's session and
+  tool-use id formats must be shown, by fixture, not to contain `:`, or that
+  agent needs a different key.
 - Events with no `tool_use_id` (user prompts, subagent stops) keep
   daemon-generated ids. Hashing their content would merge legitimately
   repeated identical prompts. A double-wired Grok install can still duplicate
   these, and the installer warning is the guard for that case.
-- This changes Claude Code observation ids too (Claude Code supplies
-  `tool_use_id`), so it is its own work item (AGENT-7). It stays out of
-  AGENT-1, whose only intended behaviour change is the `agentId` tag.
+- AGENT-7 is now the reuse rule, the `:` check and a double-capture test. It no
+  longer changes Claude Code observation ids.
 
 ### Tool-name tables
 
@@ -360,6 +408,12 @@ with the raw name recorded in provenance.
 | Claude Code, Codex | `{"continue":true,"hookSpecificOutput":{"hookEventName":…,"additionalContext":…}}` (today's)                                                                                                                                                                                                                            |
 | Grok Build         | **Unconfirmed.** Grok's results carry snake_case `additional_context`. Whether it is read top-level or from `hookSpecificOutput`, and whether camelCase is also accepted, decides whether today's envelope works or context is silently dropped (open question 2). Don't claim Grok injection until a fixture proves it |
 | Antigravity        | `PreInvocation` → `injectSteps` / `ephemeralMessage` (shape to be confirmed)                                                                                                                                                                                                                                            |
+
+The table covers the SessionStart reply, which also carries context after
+compaction and on resume (#359, #378). `pre-compact` returns plain-text
+instructions that shape the compaction summary, not this envelope. Whether each
+agent reads PreCompact output the same way needs its own fixture before kindling
+registers a `pre-compact` hook for that agent.
 
 The daemon still owns the injection Markdown (`kindling-server/src/inject.rs`).
 Only the JSON envelope differs per agent.
@@ -408,7 +462,7 @@ masked, and all data stays local.
    fixtures are updated to match. Everything else in the `ObservationInput`
    and the injection reply stays byte-for-byte the same (`parity.rs`). Earlier
    history keeps `agentId = null` (see [Decision](#decision-proposed)).
-2. **Deterministic tool-event ids** (`(session key, tool_use_id)`; see
+2. **Shared tool-event ids** (reuse the #372 key for every agent; see
    [Observation ids](#observation-ids)). Lands before Grok, because Grok is the
    agent that can double-fire.
 3. **Codex:** the `apply_patch` mapping, failure detection, `init --codex`,
@@ -417,8 +471,9 @@ masked, and all data stays local.
    fixture, `init --grok` with the `settings.json` warning, fixtures from a
    real run.
 5. **Antigravity (experimental):** verify the payload shape against a real `agy`
-   binary first. Then the normalizer, `pre-invocation` formatter, hook-side
-   capsule close (option (a) above) and `init --antigravity --experimental`.
+   binary first. Then the normalizer, `pre-invocation` formatter, the capsule
+   close the spike supports (see the Antigravity findings) and
+   `init --antigravity --experimental`.
 6. **Docs:** add each agent to `docs/integrations.md` with an honest "what gets
    recorded" note and uninstall steps. Update `CONTEXT.md` (agent),
    `docs/architecture.md` (hook entry point) and `docs/development.md` (a
@@ -482,7 +537,8 @@ masked, and all data stays local.
 3. Codex `apply_patch` input. Can the patch text be parsed into per-file diffs
    for richer `file_diff` content?
 4. Antigravity: confirm the payload, the `injectSteps` shape, the global config
-   path for each surface (IDE vs CLI), and whether `SessionStart` is supported.
+   path for each surface (IDE vs CLI), whether `SessionStart` is supported, and
+   whether `Stop` fires once per conversation or after every turn.
 5. Ship installers, per-agent plugins, or both?
 6. Should anvil sessions run under these agents also tag `agentId`, so that
    anvil can attribute captured activity?
@@ -503,9 +559,9 @@ once this spec is accepted:
 | AGENT-2  | Codex capture (`apply_patch`, failure detection, `init --codex`)                                            | AGENT-1          |
 | AGENT-3  | Grok Build capture (tool-name table, injection envelope, `init --grok` + `settings.json` warning)           | AGENT-1, AGENT-7 |
 | AGENT-4  | Antigravity verification spike against a real `agy`                                                         | n/a              |
-| AGENT-5  | Antigravity capture, experimental (incl. hook-side capsule close)                                           | AGENT-1, AGENT-4 |
+| AGENT-5  | Antigravity capture, experimental (capsule close as the AGENT-4 spike supports)                             | AGENT-1, AGENT-4 |
 | AGENT-6  | Integration docs: what gets recorded, uninstall, `agentId` history caveat, `CONTEXT.md`                     | AGENT-2+         |
-| AGENT-7  | Deterministic tool-event observation ids (`(session key, tool_use_id)`)                                     | AGENT-1          |
+| AGENT-7  | Reuse the #372 tool-event id key for every agent; `:` check; double-capture test                            | AGENT-1          |
 
 ## Sources
 
