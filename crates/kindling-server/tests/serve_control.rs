@@ -500,8 +500,7 @@ impl TcpClient {
         roots.add(cert_der.into()).unwrap();
         // The same provider the daemon and client choose, so the test does not
         // depend on a process-wide default.
-        #[allow(deprecated, reason = "classical TLS for the local transport")]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

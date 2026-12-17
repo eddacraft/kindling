@@ -34,9 +34,11 @@ tower = "0.5"
 # no formatting/encoding pulled in.
 getrandom = "0.4"
 base64 = "0.23"
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tempfile = "3"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The loopback TLS transport uses aws-lc-rs only (hybrid post-quantum key
+# exchange). 0.26.6 requires rustls 0.23.27, which has X25519MLKEM768.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 serde_path_to_error = "0.1"
@@ -52,7 +54,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "test-util", "io-util"] }
 
 [lints]
 workspace = true

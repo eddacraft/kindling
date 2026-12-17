@@ -242,6 +242,42 @@ jobs:
       # mock-daemon cases are cfg(unix); the lock-only cases run here (#346).
       - name: spool cross-process lock (#346)
         run: cargo test -p kindling-client --features spool --test spool_process_lock
+      # The aws-lc-rs loopback TLS config on both sides: hybrid post-quantum
+      # key exchange, the classical fallback, and the certificate key (#696).
+      - name: loopback TLS key exchange (#696)
+        run: cargo test -p kindling-client --lib transport::tls_tests
+      - name: loopback TLS daemon identity (#696)
+        run: cargo test -p kindling-server --lib tcp::tls_tests
+
+  # The loopback TLS transport on macOS: the TCP round-trip and both sides'
+  # key-exchange and certificate tests (#696). Linux runs them in `test`.
+  tls-macos:
+    name: macos loopback TLS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p kindling-client --test tcp
+      - run: cargo test -p kindling-client --lib transport::tls_tests
+      - run: cargo test -p kindling-server --lib tcp::tls_tests
+
+  # Embedders ship aarch64-pc-windows-msvc. `ring` could not be cross-built
+  # for it, which is why the transport moved to aws-lc-rs (#696). Build the
+  # published client and server crates (aws-lc-sys included) for that target.
+  windows-arm64-build:
+    name: windows arm64 crate build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-pc-windows-msvc
+      - run: cargo build -p kindling-client -p kindling-server --all-features --target aarch64-pc-windows-msvc
 
   # Exercises the thin TS client (@eddacraft/kindling) AND the live TS adapters
   # (opencode, pocketflow, vscode) against a REAL daemon. Their integration tests skip

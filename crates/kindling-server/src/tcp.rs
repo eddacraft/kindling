@@ -22,14 +22,15 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 /// Each daemon owns a fresh server key. Only the public certificate and the
 /// bearer token go in the rendezvous file, and they are published together.
 pub(crate) fn identity(token: &str) -> io::Result<(TlsAcceptor, String)> {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".into()]).map_err(io::Error::other)?;
+    // Pick the key algorithm explicitly rather than taking rcgen's default.
+    let signing_key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .and_then(|params| params.self_signed(&signing_key))
+        .map_err(io::Error::other)?;
     let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into();
-    // Choose the provider locally so an embedding process cannot change it.
-    #[allow(deprecated, reason = "classical TLS for the local transport")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], key)
@@ -39,6 +40,23 @@ pub(crate) fn identity(token: &str) -> io::Result<(TlsAcceptor, String)> {
         STANDARD.encode(cert.der())
     );
     Ok((TlsAcceptor::from(Arc::new(config)), credentials))
+}
+
+/// The loopback transport's TLS provider, chosen here so an embedding process
+/// cannot change it: aws-lc-rs, offering hybrid post-quantum key exchange
+/// first. The classical groups stay as fallbacks so a 0.5.0 client, which
+/// used the classical-only `ring` provider, still connects. kindling-client's
+/// `transport.rs` builds the same provider; keep the two in step.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{self, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+        ],
+        ..aws_lc_rs::default_provider()
+    })
 }
 
 /// Create missing rendezvous directories before acquiring the PID lock, which
@@ -153,5 +171,88 @@ mod tests {
         assert_ne!(original.ino(), updated.ino());
         assert_eq!(updated.mode() & 0o777, 0o600);
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use rustls::crypto::{aws_lc_rs, SupportedKxGroup};
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{NamedGroup, ProtocolVersion};
+    use tokio_rustls::TlsConnector;
+
+    /// A client that trusts only the certificate in the published credentials
+    /// and offers `kx_groups`, as kindling-client does.
+    fn client(credentials: &str, kx_groups: &[&'static dyn SupportedKxGroup]) -> TlsConnector {
+        let der = STANDARD
+            .decode(credentials.lines().nth(2).expect("certificate line"))
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(der)).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: kx_groups.to_vec(),
+            ..aws_lc_rs::default_provider()
+        };
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        TlsConnector::from(Arc::new(config))
+    }
+
+    async fn handshake(
+        acceptor: &TlsAcceptor,
+        connector: &TlsConnector,
+    ) -> (NamedGroup, ProtocolVersion) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer = ServerName::try_from("localhost").unwrap();
+        let (client, server) = tokio::join!(
+            connector.connect(peer, client_io),
+            acceptor.accept(server_io)
+        );
+        server.expect("server handshake");
+        let client = client.expect("client handshake");
+        let session = client.get_ref().1;
+        (
+            session.negotiated_key_exchange_group().unwrap().name(),
+            session.protocol_version().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn current_clients_negotiate_hybrid_post_quantum_key_exchange() {
+        let (acceptor, credentials) = identity(&"a".repeat(64)).unwrap();
+        let connector = client(&credentials, aws_lc_rs::DEFAULT_KX_GROUPS);
+        assert_eq!(
+            handshake(&acceptor, &connector).await,
+            (NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)
+        );
+    }
+
+    #[tokio::test]
+    async fn classical_only_clients_still_connect() {
+        // The groups a 0.5.0 client offered from the `ring` provider.
+        use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+        let (acceptor, credentials) = identity(&"a".repeat(64)).unwrap();
+        let connector = client(&credentials, &[X25519, SECP256R1, SECP384R1]);
+        assert_eq!(
+            handshake(&acceptor, &connector).await,
+            (NamedGroup::X25519, ProtocolVersion::TLSv1_3)
+        );
+    }
+
+    #[test]
+    fn the_certificate_key_is_ecdsa_p256() {
+        let (_, credentials) = identity(&"a".repeat(64)).unwrap();
+        let der = STANDARD
+            .decode(credentials.lines().nth(2).unwrap())
+            .unwrap();
+        // DER object identifiers: id-ecPublicKey and prime256v1.
+        let ec_public_key = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+        let prime256v1 = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+        let contains = |needle: &[u8]| der.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(&ec_public_key) && contains(&prime256v1));
     }
 }
