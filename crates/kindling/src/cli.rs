@@ -109,6 +109,11 @@ pub struct InitArgs {
     #[arg(long)]
     pub claude_code: bool,
 
+    /// Also install the bundled OpenCode plugin to the user plugin directory
+    /// and report where it went.
+    #[arg(long)]
+    pub opencode: bool,
+
     /// Skip database creation (only check Claude Code setup).
     #[arg(long)]
     pub skip_db: bool,

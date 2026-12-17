@@ -29,7 +29,7 @@ kindling browse --db ~/.kindling/demo/kindling.db
 | **Plain CLI**                   | Supported | `kindling log`, `search`, `wrap`, `tui`, `browse`, `demo`                                                                      |
 | **Claude Code**                 | Supported | Built-in hooks; [plugin](./plugins/kindling-claude-code)                                                                       |
 | **VS Code / Cursor / Windsurf** | Supported | VSIX, file saves only (agent activity is not captured): [Cursor and Windsurf quickstart](./docs/quickstart/cursor-windsurf.md) |
-| **OpenCode**                    | Supported | [`kindling-adapter-opencode`](./packages/kindling-adapter-opencode) (from source)                                              |
+| **OpenCode**                    | Supported | Bundled into the binary; install with `kindling init --opencode` ([adapter source](./packages/kindling-adapter-opencode))      |
 | **PocketFlow**                  | Supported | [`kindling-adapter-pocketflow`](./packages/kindling-adapter-pocketflow) (from source)                                          |
 | **Rust SDK**                    | Supported | [`kindling-client`](https://crates.io/crates/kindling-client)                                                                  |
 | **Embedded Rust runtime**       | Supported | [`kindling-runtime`](./crates/kindling-runtime) (daemon in-process, no CLI install)                                            |

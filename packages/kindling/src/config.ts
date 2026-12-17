@@ -60,7 +60,21 @@ export function isSupportedWireVersion(
   return actual >= minExpected && actual <= maxSupported;
 }
 
+/**
+ * Schema version JSON injected at bundle time for embedded deployments.
+ *
+ * The OpenCode plugin is a single self-contained JS file with no `schema/` tree
+ * next to it, so its esbuild step `define`s this identifier to the canonical
+ * `schema/version.json` text. In the plain package build the identifier is
+ * undefined (`typeof` is safe on an undeclared name) and the file lookup below
+ * is used.
+ */
+declare const __KINDLING_SCHEMA_VERSION_JSON__: string | undefined;
+
 function readSchemaVersionJson(): string {
+  if (typeof __KINDLING_SCHEMA_VERSION_JSON__ === 'string') {
+    return __KINDLING_SCHEMA_VERSION_JSON__;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
   // Candidate locations, in order:
   //   1. bundled next to the build output: dist/schema/version.json
