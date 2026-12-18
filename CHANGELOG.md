@@ -14,7 +14,7 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-18
+## [0.5.1] - 2026-12-19
 
 ### Upgrade notes
 

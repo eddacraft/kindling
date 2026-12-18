@@ -13,7 +13,7 @@ at each release; older distribution approaches may now be superseded.
 
 ## [Unreleased]
 
-## [0.5.1] - 2026-12-18
+## [0.5.1] - 2026-12-19
 
 ### Added
 
