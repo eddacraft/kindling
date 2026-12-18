@@ -14,6 +14,19 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-18
+
+### Upgrade notes
+
+Each of these is described in full with its change below.
+
+- **Back up the database if you need old summary text.** The first writable open migrates to schema revision 10 and redacts the summary of every capsule that already holds a forgotten observation. This cannot be undone.
+- **Rust crates: two source changes.** `SqliteKindlingStore::export_summaries` (`kindling-store`) takes a new `include_redacted` argument, and `kindling_server::ApiError` is now `#[non_exhaustive]`, so an exhaustive `match` needs a `_ =>` arm. `Runtime::shutdown` (`kindling-runtime`) now reports a daemon that failed or panicked, and the keyed generic-event methods report an unusable project root as a local error instead of `Unavailable`.
+- **Rust crates: a C compiler is needed to build `kindling-client` and `kindling-server` from source,** because the loopback TLS transport now uses `aws-lc-rs`. `aarch64-pc-windows-msvc` needs `clang-cl`. The prebuilt binaries are unaffected.
+- **A `--socket` path must be at least 11 bytes shorter than the operating system's Unix socket path limit.**
+- **Closing a capsule with `generateSummary: true` and no `summaryContent` now stores a closing digest** instead of nothing.
+- **The hook warning for an unreadable Bash result has new wording.** Update anything that matches the old text in Claude Code's debug log.
+
 ### Added
 
 - **Claude Code sessions now leave a summary when they end (#348).** Nothing wrote a summary for a Claude Code session, because Claude Code's `SessionEnd` payload carries none, so the current summary and the summary injected on resume and after compaction were always empty. Closing a capsule with `generateSummary: true` and no `summaryContent` now stores a **closing digest**: a fixed-format, model-free list of the capsule's files touched, failed commands, errors, recent prompts and subagent results, built from its own observations. Secrets, URL credentials and command variable values are masked as when observations are stored, the text is at most 4,000 characters (when space runs out a section keeps its newest entries), the same observations always give the same text, `evidenceRefs` names the observations it quotes, and `confidence` is `0.5`. Nothing is stored for a capsule with nothing to list, and a capsule that holds a forgotten observation gets a `[redacted]` digest (#365). The `SessionEnd` hook now always asks for a summary; a `summary` in its payload is still stored as given. See [the retrieval contract](docs/retrieval-contract.md#tier-2-current-summary-non-evictable).

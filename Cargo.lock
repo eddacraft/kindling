@@ -782,7 +782,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "eddacraft-kindling"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "crossterm",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-bench"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "criterion",
  "kindling-client",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "http-body-util",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-provider"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kindling-store",
  "kindling-types",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-runtime"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kindling-client",
  "kindling-server",
@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-service"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kindling-provider",
  "kindling-store",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "kindling-types",
  "rusqlite",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-types"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "serde",

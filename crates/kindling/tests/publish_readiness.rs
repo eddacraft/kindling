@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const WORKSPACE_VERSION: &str = "0.5.0";
+const WORKSPACE_VERSION: &str = "0.5.1";
 const CRATES: &[&str] = &[
     "kindling-types",
     "kindling-store",

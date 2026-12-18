@@ -14,7 +14,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-kindling-types = { path = "../kindling-types", version = "0.5.0" }
+kindling-types = { path = "../kindling-types", version = "0.5.1" }
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "process"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "http1", "tokio"] }
@@ -38,8 +38,8 @@ all-features = true
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
-kindling-server = { path = "../kindling-server", version = "0.5.0" }
-kindling-store = { path = "../kindling-store", version = "0.5.0" }
+kindling-server = { path = "../kindling-server", version = "0.5.1" }
+kindling-store = { path = "../kindling-store", version = "0.5.1" }
 tempfile = "3"
 tokio = { version = "1", features = [
   "rt-multi-thread",
