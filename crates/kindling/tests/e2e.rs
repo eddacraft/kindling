@@ -514,7 +514,7 @@ async fn hook_agent_flag_sets_agent_id_on_stored_rows() {
         let expected = match o.scope_ids.session_id.as_deref() {
             Some(s) if s == codex_session => "codex",
             Some(SESSION) => "claude",
-            other => panic!("unexpected session {other:?}"),
+            _ => panic!("a stored observation has an unexpected session"),
         };
         assert_eq!(o.scope_ids.agent_id.as_deref(), Some(expected));
     }
