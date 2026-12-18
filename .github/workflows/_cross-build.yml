@@ -20,7 +20,9 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # Pin Zig for reproducible cross-builds. cargo-zigbuild drives this zig.
-  ZIG_VERSION: 0.15.2
+  # 0.16.0 or newer: the Mach-O linker in 0.14.1 and 0.15.2 segfaults on the
+  # aws-lc-sys archive, failing both Apple targets (#696).
+  ZIG_VERSION: 0.16.0
   CARGO_ZIGBUILD_VERSION: 0.23.0
 
 jobs:

@@ -760,15 +760,29 @@ fn configured_tcp_credentials(contents: &str) -> Option<(String, TlsConnector)> 
     }
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(der)).ok()?;
-    // Choose the provider locally so an embedding process cannot change it.
-    #[allow(deprecated, reason = "classical TLS for the local transport")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let config = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .ok()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Some((token.to_string(), TlsConnector::from(Arc::new(config))))
+}
+
+/// The loopback transport's TLS provider, chosen here so an embedding process
+/// cannot change it: aws-lc-rs, offering hybrid post-quantum key exchange
+/// first. The classical groups stay as fallbacks so a 0.5.0 daemon, which
+/// used the classical-only `ring` provider, still accepts the connection.
+/// kindling-server's `tcp.rs` builds the same provider; keep the two in step.
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{self, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+        ],
+        ..aws_lc_rs::default_provider()
+    })
 }
 
 /// Best-effort spawn diagnostics detached from the call. Short-lived callers
@@ -872,6 +886,77 @@ fn is_absent(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     )
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use rustls::crypto::{aws_lc_rs, SupportedKxGroup};
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::{NamedGroup, ProtocolVersion};
+    use tokio_rustls::TlsAcceptor;
+
+    /// A daemon-side acceptor that offers `kx_groups`, and the credentials
+    /// file it would publish.
+    fn daemon(kx_groups: &[&'static dyn SupportedKxGroup]) -> (TlsAcceptor, String) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: kx_groups.to_vec(),
+            ..aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key)
+            .unwrap();
+        let credentials = format!(
+            "kindling-tls-v1\n{}\n{}\n",
+            "a".repeat(64),
+            STANDARD.encode(cert.der())
+        );
+        (TlsAcceptor::from(Arc::new(config)), credentials)
+    }
+
+    async fn negotiated(
+        kx_groups: &[&'static dyn SupportedKxGroup],
+    ) -> (NamedGroup, ProtocolVersion) {
+        let (acceptor, credentials) = daemon(kx_groups);
+        let (_, connector) = configured_tcp_credentials(&credentials).expect("valid credentials");
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer = ServerName::try_from("localhost").unwrap();
+        let (client, server) = tokio::join!(
+            connector.connect(peer, client_io),
+            acceptor.accept(server_io)
+        );
+        server.expect("server handshake");
+        let client = client.expect("client handshake");
+        let session = client.get_ref().1;
+        (
+            session.negotiated_key_exchange_group().unwrap().name(),
+            session.protocol_version().unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn current_daemons_negotiate_hybrid_post_quantum_key_exchange() {
+        assert_eq!(
+            negotiated(aws_lc_rs::DEFAULT_KX_GROUPS).await,
+            (NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)
+        );
+    }
+
+    #[tokio::test]
+    async fn classical_only_daemons_still_accept_the_connection() {
+        // The groups a 0.5.0 daemon offered from the `ring` provider.
+        use aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
+        assert_eq!(
+            negotiated(&[X25519, SECP256R1, SECP384R1]).await,
+            (NamedGroup::X25519, ProtocolVersion::TLSv1_3)
+        );
+    }
 }
 
 #[cfg(test)]

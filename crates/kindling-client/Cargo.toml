@@ -20,7 +20,9 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "http1", "tokio"] }
 http-body-util = "0.1"
 base64 = "0.23"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The loopback TLS transport uses aws-lc-rs only (hybrid post-quantum key
+# exchange). 0.26.6 requires rustls 0.23.27, which has X25519MLKEM768.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 thiserror = "2"
@@ -35,7 +37,7 @@ spool = ["dep:uuid", "tokio/sync"]
 all-features = true
 
 [dev-dependencies]
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 kindling-server = { path = "../kindling-server", version = "0.5.0" }
 kindling-store = { path = "../kindling-store", version = "0.5.0" }
 tempfile = "3"
