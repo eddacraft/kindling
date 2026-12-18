@@ -743,9 +743,16 @@ fn hook_agent_flag() {
 
     // An unknown agent fails open in both entry modes: exit 0 and a single
     // stderr line, before any stdin parse or daemon attempt.
-    let unknown: [(&str, Vec<&str>); 2] = [
+    // `grok` and `antigravity` are reserved by the spec but not accepted until
+    // their capture items land (council amendment 16), and a bare trailing
+    // `--agent` is an empty selector, not a silent default.
+    let unknown: [(&str, Vec<&str>); 6] = [
         (bin, vec!["hook", "--agent", "bogus", "post-tool-use"]),
         (link.as_str(), vec!["--agent", "bogus", "post-tool-use"]),
+        (bin, vec!["hook", "--agent", "grok", "post-tool-use"]),
+        (bin, vec!["hook", "--agent", "antigravity", "post-tool-use"]),
+        (bin, vec!["hook", "post-tool-use", "--agent"]),
+        (link.as_str(), vec!["post-tool-use", "--agent"]),
     ];
     for (program, args) in unknown {
         let out = run(program, &args);

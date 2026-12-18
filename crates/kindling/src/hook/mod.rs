@@ -117,10 +117,12 @@ use kindling_client::{
 use kindling_types::{CapsuleType, Id, ScopeIds};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The closed list of agent selector names `--agent` accepts, and the
+/// The agent selector names `--agent` accepts today, and so the
 /// `scopeIds.agentId` values kindling records. The value is never sourced from
-/// payload text (council amendment 16 and the spec Invariants).
-const AGENT_NAMES: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
+/// payload text (spec Invariants). The spec reserves `grok` and `antigravity`
+/// too, but each name is accepted only from its agent's first capture item
+/// (council amendment 16), so they are added with modules 16 and 17.
+const AGENT_NAMES: [&str; 2] = ["claude", "codex"];
 
 /// The agent recorded when `--agent` is absent, keeping today's Claude Code
 /// plugin installs working unchanged.
@@ -150,7 +152,7 @@ pub fn run_hook(type_arg: Option<String>) -> ExitCode {
 /// value (possibly absent), resolved to one of the closed [`AGENT_NAMES`] list
 /// and recorded as `scopeIds.agentId` by the capture and capsule-scope paths.
 ///
-/// An unknown agent value logs one stderr line and returns
+/// An unknown or empty agent value logs one stderr line and returns
 /// [`ExitCode::SUCCESS`] without reading stdin or contacting the daemon: a hook
 /// must never fail closed.
 pub fn run_hook_with_agent(agent: Option<String>, type_arg: Option<String>) -> ExitCode {
@@ -161,7 +163,8 @@ pub fn run_hook_with_agent(agent: Option<String>, type_arg: Option<String>) -> E
             None => {
                 eprintln!(
                     "[kindling] hook error: unknown --agent {name:?}; expected one of \
-                     claude, codex, grok, antigravity (capturing nothing)"
+                     {} (capturing nothing)",
+                    AGENT_NAMES.join(", ")
                 );
                 return ExitCode::SUCCESS;
             }
