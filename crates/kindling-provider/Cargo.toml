@@ -17,8 +17,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-kindling-store = { path = "../kindling-store", version = "0.5.0" }
-kindling-types = { path = "../kindling-types", version = "0.5.0" }
+kindling-store = { path = "../kindling-store", version = "0.5.1" }
+kindling-types = { path = "../kindling-types", version = "0.5.1" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json.workspace = true
 thiserror = "2"
