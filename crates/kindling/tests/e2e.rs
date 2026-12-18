@@ -110,10 +110,23 @@ impl Daemon {
         hook_type: &str,
         stdin_json: &str,
     ) -> (bool, String, String) {
+        self.run_hook_args_on(socket_path, &[hook_type], stdin_json)
+            .await
+    }
+
+    /// [`Self::run_hook_on`] with every argument after `hook` given, such as
+    /// `["--agent", "codex", "post-tool-use"]`. Returns (exit_ok, stdout,
+    /// stderr).
+    async fn run_hook_args_on(
+        &self,
+        socket_path: &Path,
+        args: &[&str],
+        stdin_json: &str,
+    ) -> (bool, String, String) {
         let exe = env!("CARGO_BIN_EXE_kindling");
         let child = Command::new(exe)
             .arg("hook")
-            .arg(hook_type)
+            .args(args)
             // A test HOME, so a hook spool (#346) never lands in the real one.
             .env("HOME", &self.kindling_home)
             .env("KINDLING_SOCK", socket_path)
@@ -130,7 +143,7 @@ impl Daemon {
 
         let output = output_within(child, stdin_json.as_bytes(), HOOK_TIMEOUT)
             .await
-            .unwrap_or_else(|| panic!("hook {hook_type} timed out after {HOOK_TIMEOUT:?}"));
+            .unwrap_or_else(|| panic!("hook {args:?} timed out after {HOOK_TIMEOUT:?}"));
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         record_hook_stderr(&stderr);
@@ -441,6 +454,76 @@ async fn post_tool_use_lands_observation() {
     assert_eq!(o.provenance["toolName"], json!("Bash"));
     assert_eq!(o.provenance["command"], json!("cargo"));
     assert_eq!(o.provenance["exitCode"], json!(0));
+
+    daemon.join().await;
+}
+
+/// `kindling hook --agent codex` tags the stored observation and the session
+/// capsule with `agentId: "codex"` (CODEX-002, CODEX-003), and the default run
+/// in the same project keeps `claude`. The flag reaches the stored row end to
+/// end, not only the argument parser.
+#[tokio::test]
+async fn hook_agent_flag_sets_agent_id_on_stored_rows() {
+    let daemon = Daemon::start().await;
+    let codex_session = "sess-e2e-codex";
+
+    let start = json!({ "session_id": codex_session, "cwd": REPO_ROOT, "source": "startup" });
+    let (ok, _, stderr) = daemon
+        .run_hook_args_on(
+            &daemon.socket_path,
+            &["--agent", "codex", "session-start"],
+            &start.to_string(),
+        )
+        .await;
+    assert!(ok, "session-start --agent codex should exit 0:\n{stderr}");
+
+    let codex_tool = json!({
+        "session_id": codex_session,
+        "cwd": REPO_ROOT,
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo build --workspace" },
+        "tool_result": { "exitCode": 0 },
+    });
+    let (ok, _, stderr) = daemon
+        .run_hook_args_on(
+            &daemon.socket_path,
+            &["--agent", "codex", "post-tool-use"],
+            &codex_tool.to_string(),
+        )
+        .await;
+    assert!(ok, "post-tool-use --agent codex should exit 0:\n{stderr}");
+
+    let claude_tool = json!({
+        "session_id": SESSION,
+        "cwd": REPO_ROOT,
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test --workspace" },
+        "tool_result": { "exitCode": 0 },
+    });
+    let (ok, _) = daemon
+        .run_hook("post-tool-use", &claude_tool.to_string())
+        .await;
+    assert!(ok, "default post-tool-use should exit 0");
+
+    let store = daemon.open_store();
+    let obs = store
+        .query_observations(Some(&repo_scope()), None, None, 50)
+        .expect("query observations");
+    assert_eq!(obs.len(), 2, "both captures should land: {obs:?}");
+    for o in &obs {
+        let expected = match o.scope_ids.session_id.as_deref() {
+            Some(s) if s == codex_session => "codex",
+            Some(SESSION) => "claude",
+            other => panic!("unexpected session {other:?}"),
+        };
+        assert_eq!(o.scope_ids.agent_id.as_deref(), Some(expected));
+    }
+
+    let capsule = store
+        .get_open_capsule_for_session(codex_session)
+        .expect("query open capsule")
+        .expect("session-start opened the codex capsule");
+    assert_eq!(capsule.scope_ids.agent_id.as_deref(), Some("codex"));
 
     daemon.join().await;
 }

@@ -52,7 +52,9 @@ fn parse_hook_args(mut args: impl Iterator<Item = OsString>) -> (Option<String>,
     while let Some(arg) = args.next() {
         let arg = os_to_string(arg);
         if arg == "--agent" {
-            agent = args.next().map(os_to_string);
+            // A bare trailing `--agent` is an empty selector, which
+            // `run_hook_with_agent` rejects, rather than a silent default.
+            agent = Some(args.next().map(os_to_string).unwrap_or_default());
         } else if let Some(value) = arg.strip_prefix("--agent=") {
             agent = Some(value.to_string());
         } else if type_arg.is_none() {
@@ -97,7 +99,7 @@ fn delegate_to_cli() -> ExitCode {
 /// A short usage line for the `hook` surface.
 fn hook_usage() -> &'static str {
     "usage: kindling hook [--agent <agent>] <type>\n  \
-     agent: claude | codex | grok | antigravity (default: claude)\n  \
+     agent: claude | codex (default: claude)\n  \
      type: session-start | post-tool-use | post-tool-use-failure | \
      user-prompt-submit | subagent-stop | stop | session-end | pre-compact\n\
      (reads the hook context as JSON on stdin; always exits 0)"
