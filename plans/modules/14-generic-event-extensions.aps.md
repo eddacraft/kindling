@@ -53,7 +53,8 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
 - [x] Both still unimplemented on `main` (`407c019`)
 - [x] GEVX-001 decisions recorded (operator, 2026-12-15, on #295)
 - [ ] GEVX-002 decisions recorded (blocked on a downstream retention ADR amendment)
-- [ ] Design spec written once the GEVX-001 gate lifts
+- [x] GEVX-001 design spec written
+- [ ] GEVX-001 downstream build gate met
 
 ## Work Items
 
@@ -85,50 +86,50 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
     page is read in one transaction.
   - Wording: "each change appears once; the final view converges".
 - **Still applies:** `crates/kindling-server/src/generic_events.rs:28-34`
-  routes only append, lookup and forget. The schema (revision 9,
-  `schema/schema.sql:30-39`) has no change sequence.
+  routes only append, lookup and forget. The schema (revision 10,
+  `schema/version.json`, `schema/schema.sql`) has no change sequence.
 - **Intent:** A consumer can rebuild and incrementally follow a complete view
   of a project's generic events, tombstones included, from the store alone.
 - **Proposed design:** the
   [design comment of 2026-11-22](https://github.com/eddacraft/kindling/issues/295#issuecomment-7087773879),
   updated for the shipped schema:
-  - A store-local `change_seq` maintained by triggers: an insert stamps the
-    next value; a NULL-to-set `redacted_at` update re-stamps the row, so a
-    forget moves to the end of the log. Triggers keep sequence numbers correct
-    for a 0.5.x writer that does not know the column. It is not exported;
-    imported rows get fresh numbers.
-  - Revisions 7-9 shipped in 0.5.0 and SUMM-001 took 10, so the column,
-    counter, indexes and backfill (in `(committed_at, event_id)` order) land in
-    the next free additive revision with `minReader` unchanged.
+  - Triggers maintain one position per event in `generic_event_changes`,
+    including for older writers. A first forget moves the event to the end.
+    Imported rows get fresh positions. The sequence is never exported.
+  - Revisions 7-9 shipped in 0.5.0 and SUMM-001 took 10. The side table,
+    counter, epoch, index and backfill land in the next free additive
+    revision with `minReader` unchanged.
   - `POST /v1/generic-events/list` takes optional `schemaNames`, a
     `[since, until)` `committedAt` range, an opaque versioned cursor, `limit`
-    and `includePayload`. It returns `found` and `redacted` entries, a cursor
-    that is always present and `hasMore`. A page also ends at a decoded
-    payload byte budget, and holds at least one event when one is available.
-  - Durability follows lookup: the barrier runs once for a non-empty page on a
-    keyed-suspect project; otherwise `500 list_failed`.
+    and `includePayload`. It returns `found`, `redacted` or `digestMismatch`
+    entries, a cursor that is always present and `hasMore`. A page also ends
+    at a decoded payload byte budget and holds at least one event when one
+    is available.
+  - Read on a pooled reader only. The same project's writer confirms each
+    non-empty page and every cursor advance, even on an empty filtered page.
+    If suspect, run the barrier once. Failed confirmation returns
+    `500 list_failed` without a cursor.
   - Capability entry `generic-event-list@1` with limits `maxPageEvents` 1000,
     `defaultPageEvents` 100, `maxPagePayloadBytes` 4 MiB and
     `maxSchemaNameFilters` 32.
   - Exhaustive `ListEventsError` (`Unsupported`, `Unavailable`,
-    `InvalidRequest`, `FailedList`); the client never retries a list.
-  - Delivered in two slices: (1) migration and store query; (2) route, client,
-    runtime, capability, docs, CHANGELOG and ENGINEERING-HISTORY.
+    `InvalidRequest`, `CursorInvalid`, `FailedList`). The client never retries.
+  - Delivered in two slices. First the migration and store query, then the
+    route, client, runtime, capability, docs, CHANGELOG and ENGINEERING-HISTORY.
 - **Rejected alternatives:** a `(committedAt, eventId)` keyset cursor. The
   prototype showed it skips rows committed in the same millisecond, rows after
   a wall-clock step backwards, and every forget behind the cursor.
-- **Decision needed (maintainer):**
-  1. Approve `change_seq` in place of time ordering (recommended: yes; it is
-     the only ordering that lets a projection follow forgets).
-  2. Range: half-open `[since, until)` to match `/v1/observations/list`
-     (recommended) or the closed range in the request.
-  3. Digest mismatch on a payload page: fail the whole page as lookup and
-     import do (recommended), or flag the entry and continue.
-  4. Limits: accept 1000 events, 4 MiB payload and 32 filters (recommended),
-     or set others.
-- **Expected Outcome:** A full traversal returns each key once at the position
-  of its latest change, including during concurrent appends and forgets. A
-  forget behind the cursor appears on the next page. Pages respect both limits.
+- **Design spec:**
+  [2026-12-17-generic-event-list-design.md](../specs/2026-12-17-generic-event-list-design.md)
+  writes up the approved decisions as a buildable contract: revision 11
+  storage, store epoch, cursor, wire, errors, Rust API and tests. The
+  maintainer decisions listed in earlier drafts were settled on 2026-12-15
+  (above).
+- **Expected Outcome:** In a forward traversal each visible change appears
+  once and the final view converges. A forget before the first read yields
+  only the tombstone. A forget behind the cursor appears on a later page.
+  Pages respect both limits, and a corrupt
+  row is reported as `digestMismatch` without stopping the traversal.
   A 0.5.x writer on the new revision still produces correct sequence numbers.
 - **Validation:** `cargo test -p kindling-store -p kindling-service -p kindling-server -p kindling-client -p kindling-runtime`;
   `cargo test -p kindling-store -p kindling-server --features test-failpoints`;
@@ -137,7 +138,7 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
   `python3 scripts/check-release-docs.py`
 - **Files:** `schema/`, `crates/kindling-store/src/generic.rs`,
   `crates/kindling-service/src/keyed.rs`,
-  `crates/kindling-server/src/generic_events.rs`,
+  `crates/kindling-server/src/generic_events.rs`, `crates/kindling-server/src/state.rs`,
   `crates/kindling-types/src/generic_event.rs`,
   `crates/kindling-client/src/generic_event.rs`,
   `crates/kindling-runtime/src/lib.rs`, `docs/integrations.md`
