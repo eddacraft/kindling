@@ -155,5 +155,5 @@ runner, build a thin adapter over the Node client or Rust SDK.
 | Core concepts (observations, capsules, pins) | [docs.eddacraft.ai/kindling/concepts/capsules](https://docs.eddacraft.ai/kindling/concepts/capsules) |
 | CLI reference                                | [docs.eddacraft.ai/kindling/reference/cli](https://docs.eddacraft.ai/kindling/reference/cli)         |
 | Rust SDK                                     | [`kindling-client` on crates.io](https://crates.io/crates/kindling-client)                           |
-| OpenCode adapter                             | [`packages/kindling-adapter-opencode`](../../packages/kindling-adapter-opencode/) (from source)      |
+| OpenCode adapter                             | [`kindling init --opencode`](../../packages/kindling-adapter-opencode/) (bundled plugin)             |
 | PocketFlow adapter                           | [`packages/kindling-adapter-pocketflow`](../../packages/kindling-adapter-pocketflow/) (from source)  |

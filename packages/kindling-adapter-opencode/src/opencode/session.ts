@@ -62,6 +62,7 @@ export interface EventProcessingResult {
  */
 export class SessionManager {
   private activeSessions: Map<string, SessionContext> = new Map();
+  private pendingStarts: Map<string, Promise<SessionContext>> = new Map();
 
   constructor(private kindling: Kindling) {}
 
@@ -69,18 +70,35 @@ export class SessionManager {
    * Start a new session.
    *
    * Opens a capsule for the session. If this manager already tracks the
-   * session, returns the existing context. Otherwise it asks the daemon whether
-   * an open capsule already exists for the session (crash recovery) before
-   * opening a fresh one.
+   * session, returns the existing context. Concurrent starts for the same
+   * session coalesce onto one in-flight request so racing events do not double-
+   * open the capsule. Otherwise it asks the daemon whether an open capsule
+   * already exists for the session (crash recovery) before opening a fresh one.
    */
   async onSessionStart(options: SessionStartOptions): Promise<SessionContext> {
-    const { sessionId, intent = 'OpenCode session', repoId } = options;
+    const { sessionId } = options;
 
     // Already tracked in-process.
     const existing = this.activeSessions.get(sessionId);
     if (existing) {
       return existing;
     }
+
+    // Coalesce concurrent starts for the same session.
+    const inFlight = this.pendingStarts.get(sessionId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const startPromise = this.startSessionInner(options).finally(() => {
+      this.pendingStarts.delete(sessionId);
+    });
+    this.pendingStarts.set(sessionId, startPromise);
+    return startPromise;
+  }
+
+  private async startSessionInner(options: SessionStartOptions): Promise<SessionContext> {
+    const { sessionId, intent = 'OpenCode session', repoId } = options;
 
     // Ask the daemon for an existing open capsule (recovers across restarts).
     const existingCapsule = await this.kindling.getOpenCapsule(sessionId);

@@ -14,6 +14,7 @@
     "*.sqlite",
     "*.db",
     "crates/kindling-types/bindings",
+    "crates/kindling/assets",
     "packages/kindling/src/generated"
   ]
 }

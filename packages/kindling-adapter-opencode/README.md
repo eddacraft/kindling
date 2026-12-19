@@ -20,7 +20,7 @@ pnpm --filter @eddacraft/kindling-adapter-opencode run build
 
 Inside the workspace, depend on it with `"@eddacraft/kindling-adapter-opencode": "workspace:*"`. Outside it, bundle the built `packages/kindling-adapter-opencode/dist` into your own tool (the editor extension bundles the thin client this way with esbuild).
 
-A ready-to-install OpenCode plugin, bundled and installed by the `kindling` binary, is planned; until then this adapter is a from-source integration. It needs the `kindling` binary on `PATH` (or `KINDLING_BIN`); see the [install options](../../README.md#install).
+A ready-to-install OpenCode plugin is bundled into the `kindling` binary and installed with `kindling init --opencode` (it writes `~/.config/opencode/plugins/kindling.js` and reports the path; re-running upgrades a stale copy). This adapter is the library that bundle inlines; use it from source only to build your own integration. The plugin needs the `kindling` binary on `PATH` (or `KINDLING_BIN`); see the [install options](../../README.md#install).
 
 ## Overview
 
