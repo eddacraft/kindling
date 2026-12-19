@@ -184,7 +184,9 @@ function isLosslessHeaderValue(projectRoot) {
   return true;
 }
 function isAbsent(err) {
-  return err.code === "ENOENT" || err.code === "ECONNREFUSED";
+  return err.code === "ENOENT" || err.code === "ECONNREFUSED" || // Bun's `node:http` surfaces missing/refused UDS sockets as
+  // `FailedToOpenSocket` rather than POSIX `ENOENT`/`ECONNREFUSED`.
+  err.code === "FailedToOpenSocket";
 }
 function tryConnect(socketPath) {
   return new Promise((resolvePromise, reject) => {
