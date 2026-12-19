@@ -168,6 +168,12 @@ nothing can land between the check and the commit. A failed guard returns
 
 - The cursor is validated exactly as list validates it (store epoch, project,
   filter digest, not ahead).
+- After restoring a backup or switching between file copies, discard all
+  saved guards and rebuild the projection from the beginning before pruning.
+  As the [list design](./2026-12-17-generic-event-list-design.md#store-epoch)
+  explains, a diverged copy can share the epoch and counter while hiding a
+  hold behind the cursor. The consumer must invalidate outstanding prune plans
+  when replacing a store, even if the cursor still validates.
 - The filter must cover every schema that can change the decision. A caller
   may remove a resolved settings event from a guarded schema. If one batch
   changes a guarded schema (including through its receipt), the next batch must
@@ -267,8 +273,8 @@ the implementer takes the next free revision number at build time.
 **Additive rule exception.** `schema/README.md` says a trigger on an existing
 table is additive only when it cannot make an older writer's statement fail.
 The Q4 triggers exist to fail an older writer's tombstone of a receipt. The
-revision stays additive (`user_version` 6) under a written exception added to
-that section: "a protect trigger may fail an older writer's tombstone, link
+proposal to retain `user_version` 6 requires explicit approval of this
+exception before implementation: "a protect trigger may fail an older writer's tombstone, link
 change or delete of a protected row; the failure is a rollback, and nothing
 else an older writer does is affected." `schema_revision_12.rs` pins it with
 0.5-style writes: an ordinary forget succeeds, a receipt forget rolls back.
@@ -582,6 +588,8 @@ through its existing `InvalidRequest { code }`.
 - **Guard.** Race a new hold and a forgotten hold against a prune. Allow
   unrelated traffic. Split a batch that changes a guarded schema and require
   a fresh decision for the next batch. Test wrong project, filter and epoch.
+  Restore a copy with a different hold at the same position and verify that
+  the consumer rebuilds its projection and refuses the obsolete plan.
 - **Recovery.** Pin each re-check outcome and run keyed-append crash windows
   W0–W3 with prune failpoints. Drop or corrupt the first success reply, then
   exercise every terminal and indeterminate second reply.
