@@ -128,6 +128,15 @@ const AGENT_NAMES: [&str; 2] = ["claude", "codex"];
 /// plugin installs working unchanged.
 pub const DEFAULT_AGENT: &str = "claude";
 
+/// Validate an agent selector against [`AGENT_NAMES`].
+fn resolve_agent(name: &str) -> Result<&'static str, HookError> {
+    AGENT_NAMES
+        .iter()
+        .copied()
+        .find(|a| *a == name)
+        .ok_or_else(|| HookError::UnknownAgent(name.to_string()))
+}
+
 /// Run a Claude Code hook end-to-end, owning a current-thread Tokio runtime.
 ///
 /// This is the reusable entry point shared by the `kindling-hook` binary and
@@ -158,9 +167,9 @@ pub fn run_hook(type_arg: Option<String>) -> ExitCode {
 pub fn run_hook_with_agent(agent: Option<String>, type_arg: Option<String>) -> ExitCode {
     let agent = match agent.as_deref() {
         None => DEFAULT_AGENT,
-        Some(name) => match AGENT_NAMES.iter().copied().find(|a| *a == name) {
-            Some(name) => name,
-            None => {
+        Some(name) => match resolve_agent(name) {
+            Ok(name) => name,
+            Err(_) => {
                 eprintln!(
                     "[kindling] hook error: unknown --agent {name:?}; expected one of \
                      {} (capturing nothing)",
@@ -426,16 +435,19 @@ pub async fn dispatch(
     dispatch_with_agent(hook_type, DEFAULT_AGENT, input, client).await
 }
 
-/// [`dispatch`] with an explicit agent selector. `agent` is one of
-/// [`AGENT_NAMES`] and is recorded as `scopeIds.agentId` on captured
-/// observations and the session capsule [`session_start`] opens. SessionStart
-/// injection is never filtered by `agentId`.
+/// [`dispatch`] with an explicit agent selector. `agent` must be one of
+/// [`AGENT_NAMES`] (unsupported, empty, or reserved names return
+/// [`HookError::UnknownAgent`] without contacting the daemon) and is recorded
+/// as `scopeIds.agentId` on captured observations and the session capsule
+/// [`session_start`] opens. SessionStart injection is never filtered by
+/// `agentId`.
 pub async fn dispatch_with_agent(
     hook_type: HookType,
     agent: &str,
     input: &HookInput,
     client: &Client,
 ) -> Result<Option<String>, HookError> {
+    let agent = resolve_agent(agent)?;
     match hook_type {
         HookType::SessionStart => session_start(agent, input, client).await,
         HookType::PreCompact => Ok(Some(pre_compact())),
@@ -1025,5 +1037,46 @@ mod tests {
         let out = pre_compact();
         assert!(serde_json::from_str::<serde_json::Value>(&out).is_err());
         assert!(out.chars().count() < 10_000);
+    }
+
+    #[test]
+    fn dispatch_with_agent_rejects_unknown_agents_without_contacting_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClientConfig::defaults().unwrap();
+        config.socket_path = dir.path().join("absent.sock");
+        config.port_path = dir.path().join("absent.port");
+        config.spawn_log_path = Some(dir.path().join("spawn.log"));
+        config.spawn = Spawner::custom(|| {
+            panic!("dispatch_with_agent must reject invalid agent names before contacting daemon")
+        });
+        let client = Client::with_config(config);
+        let input = HookInput {
+            session_id: Some("s1".to_string()),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({ "command": "echo hi" })),
+            ..Default::default()
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for bad_agent in ["", "unknown", "grok", "antigravity", "Claude", " codex "] {
+            for hook_type in [
+                HookType::SessionStart,
+                HookType::PostToolUse,
+                HookType::PreCompact,
+                HookType::Stop,
+                HookType::SessionEnd,
+            ] {
+                let err = runtime
+                    .block_on(dispatch_with_agent(hook_type, bad_agent, &input, &client))
+                    .expect_err("invalid agent must be rejected");
+                assert!(
+                    matches!(err, HookError::UnknownAgent(ref a) if a == bad_agent),
+                    "expected UnknownAgent({bad_agent:?}) for {hook_type:?}, got {err:?}"
+                );
+            }
+        }
     }
 }
