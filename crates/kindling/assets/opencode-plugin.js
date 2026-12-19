@@ -212,17 +212,7 @@ function spawnDaemon(cfg) {
   });
   child.unref();
 }
-async function ensureConnected(cfg) {
-  try {
-    return await tryConnect(cfg.socketPath);
-  } catch (err) {
-    if (!isAbsent(err)) {
-      throw new DaemonUnavailableError(`connecting to ${cfg.socketPath}: ${err.message}`);
-    }
-  }
-  if (!cfg.autoSpawn) {
-    throw new DaemonUnavailableError(`socket ${cfg.socketPath} not reachable and autoSpawn is disabled`);
-  }
+async function spawnAndWait(cfg) {
   try {
     spawnDaemon(cfg);
   } catch (err) {
@@ -232,7 +222,9 @@ async function ensureConnected(cfg) {
   let lastErr = "unknown";
   for (; ; ) {
     try {
-      return await tryConnect(cfg.socketPath);
+      const probe = await tryConnect(cfg.socketPath);
+      probe.destroy();
+      return;
     } catch (err) {
       const e = err;
       if (!isAbsent(e)) {
@@ -245,6 +237,32 @@ async function ensureConnected(cfg) {
     }
     await sleep(cfg.pollIntervalMs);
   }
+}
+function sendOverSocket(socketPath, method, path, headers, body) {
+  return new Promise((resolvePromise, reject) => {
+    const clientReq = httpRequest({
+      socketPath,
+      agent: false,
+      method,
+      path,
+      headers
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        resolvePromise({
+          status: res.statusCode ?? 0,
+          body: Buffer.concat(chunks).toString("utf8")
+        });
+      });
+      res.on("error", reject);
+    });
+    clientReq.on("error", reject);
+    if (body.length > 0) {
+      clientReq.write(body);
+    }
+    clientReq.end();
+  });
 }
 async function request(cfg, req) {
   const headers = {
@@ -265,30 +283,23 @@ async function request(cfg, req) {
   if (body.length > 0) {
     headers["content-length"] = String(Buffer.byteLength(body));
   }
-  const socket = await ensureConnected(cfg);
-  return await new Promise((resolvePromise, reject) => {
-    const clientReq = httpRequest({
-      createConnection: () => socket,
-      method: req.method,
-      path: req.path,
-      headers
-    }, (res) => {
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => {
-        resolvePromise({
-          status: res.statusCode ?? 0,
-          body: Buffer.concat(chunks).toString("utf8")
-        });
-      });
-      res.on("error", reject);
-    });
-    clientReq.on("error", (err) => reject(new DaemonUnavailableError(`http transport error: ${err.message}`)));
-    if (body.length > 0) {
-      clientReq.write(body);
+  try {
+    return await sendOverSocket(cfg.socketPath, req.method, req.path, headers, body);
+  } catch (err) {
+    const e = err;
+    if (!isAbsent(e)) {
+      throw new DaemonUnavailableError(`http transport error: ${e.message}`);
     }
-    clientReq.end();
-  });
+    if (!cfg.autoSpawn) {
+      throw new DaemonUnavailableError(`socket ${cfg.socketPath} not reachable and autoSpawn is disabled`);
+    }
+  }
+  await spawnAndWait(cfg);
+  try {
+    return await sendOverSocket(cfg.socketPath, req.method, req.path, headers, body);
+  } catch (err) {
+    throw new DaemonUnavailableError(`http transport error: ${err.message}`);
+  }
 }
 
 // packages/kindling/dist/client.js
