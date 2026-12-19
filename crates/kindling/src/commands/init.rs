@@ -333,7 +333,11 @@ fn print_human(output: &InitOutput, claude_code_requested: bool, opencode_reques
             println!("\nOpenCode Integration");
             println!("--------------------");
             println!("{}", oc.message);
-            println!("Plugin written to {}", oc.plugin_path);
+            if oc.written {
+                println!("Plugin written to {}", oc.plugin_path);
+            } else {
+                println!("Plugin path: {}", oc.plugin_path);
+            }
         }
     }
 

@@ -95,30 +95,11 @@ function spawnDaemon(cfg: ResolvedConfig): void {
 }
 
 /**
- * Ensure the daemon is reachable, auto-spawning once if configured.
- *
- * 1. Try to connect. On success, return the socket.
- * 2. If the socket is missing/refused and `autoSpawn`, spawn ONCE, then
- *    poll-connect every `pollIntervalMs` until success or `connectTimeoutMs`.
- * 3. Otherwise throw {@link DaemonUnavailableError}.
+ * Spawn the daemon once and poll `cfg.socketPath` until it accepts a
+ * connection (immediately closing the probe socket) or `connectTimeoutMs`
+ * elapses.
  */
-async function ensureConnected(cfg: ResolvedConfig): Promise<Socket> {
-  try {
-    return await tryConnect(cfg.socketPath);
-  } catch (err) {
-    if (!isAbsent(err as NodeJS.ErrnoException)) {
-      throw new DaemonUnavailableError(
-        `connecting to ${cfg.socketPath}: ${(err as Error).message}`,
-      );
-    }
-  }
-
-  if (!cfg.autoSpawn) {
-    throw new DaemonUnavailableError(
-      `socket ${cfg.socketPath} not reachable and autoSpawn is disabled`,
-    );
-  }
-
+async function spawnAndWait(cfg: ResolvedConfig): Promise<void> {
   try {
     spawnDaemon(cfg);
   } catch (err) {
@@ -129,7 +110,9 @@ async function ensureConnected(cfg: ResolvedConfig): Promise<Socket> {
   let lastErr = 'unknown';
   for (;;) {
     try {
-      return await tryConnect(cfg.socketPath);
+      const probe = await tryConnect(cfg.socketPath);
+      probe.destroy();
+      return;
     } catch (err) {
       const e = err as NodeJS.ErrnoException;
       if (!isAbsent(e)) {
@@ -150,8 +133,51 @@ async function ensureConnected(cfg: ResolvedConfig): Promise<Socket> {
 }
 
 /**
+ * Send one HTTP request over `cfg.socketPath`.
+ *
+ * Uses `socketPath` directly rather than a pre-connected `createConnection`
+ * socket so the transport works identically under Node.js and Bun (OpenCode's
+ * plugin runtime, where `node:http` ignores `createConnection`).
+ */
+function sendOverSocket(
+  socketPath: string,
+  method: OutgoingRequest['method'],
+  path: string,
+  headers: Record<string, string>,
+  body: string,
+): Promise<RawResponse> {
+  return new Promise<RawResponse>((resolvePromise, reject) => {
+    const clientReq = httpRequest(
+      {
+        socketPath,
+        agent: false,
+        method,
+        path,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          resolvePromise({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', reject);
+      },
+    );
+    clientReq.on('error', reject);
+    if (body.length > 0) {
+      clientReq.write(body);
+    }
+    clientReq.end();
+  });
+}
+
+/**
  * Connect to the daemon (spawning + polling as needed), send one request over
- * the established socket, and collect the response.
+ * the UDS socket, and collect the response.
  */
 export async function request(cfg: ResolvedConfig, req: OutgoingRequest): Promise<RawResponse> {
   const headers: Record<string, string> = {
@@ -173,34 +199,25 @@ export async function request(cfg: ResolvedConfig, req: OutgoingRequest): Promis
     headers['content-length'] = String(Buffer.byteLength(body));
   }
 
-  const socket = await ensureConnected(cfg);
-
-  return await new Promise<RawResponse>((resolvePromise, reject) => {
-    const clientReq = httpRequest(
-      {
-        createConnection: () => socket,
-        method: req.method,
-        path: req.path,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
-          resolvePromise({
-            status: res.statusCode ?? 0,
-            body: Buffer.concat(chunks).toString('utf8'),
-          });
-        });
-        res.on('error', reject);
-      },
-    );
-    clientReq.on('error', (err) =>
-      reject(new DaemonUnavailableError(`http transport error: ${err.message}`)),
-    );
-    if (body.length > 0) {
-      clientReq.write(body);
+  try {
+    return await sendOverSocket(cfg.socketPath, req.method, req.path, headers, body);
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (!isAbsent(e)) {
+      throw new DaemonUnavailableError(`http transport error: ${e.message}`);
     }
-    clientReq.end();
-  });
+    if (!cfg.autoSpawn) {
+      throw new DaemonUnavailableError(
+        `socket ${cfg.socketPath} not reachable and autoSpawn is disabled`,
+      );
+    }
+  }
+
+  await spawnAndWait(cfg);
+
+  try {
+    return await sendOverSocket(cfg.socketPath, req.method, req.path, headers, body);
+  } catch (err) {
+    throw new DaemonUnavailableError(`http transport error: ${(err as Error).message}`);
+  }
 }
