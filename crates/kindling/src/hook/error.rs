@@ -11,6 +11,11 @@ pub enum HookError {
     #[error("unknown hook type: {0}")]
     UnknownHookType(String),
 
+    /// `--agent` (or the `agent` argument to `dispatch_with_agent`) was not
+    /// one of the supported agent selector names.
+    #[error("unknown agent: {0}")]
+    UnknownAgent(String),
+
     /// Stdin was not valid JSON.
     #[error("failed to parse stdin: {0}")]
     ParseStdin(String),
