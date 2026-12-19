@@ -163,15 +163,17 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
   - `POST /v1/generic-events/prune` takes `remove` (1..=`maxRemoveKeys`
     distinct `schemaName`/key pairs, never the receipt's own key) and a
     `receipt` envelope. It runs one `durable_write` inside the project permit:
-    replay check, live-row preconditions (`409 prune_precondition_failed`
-    listing `notFound` and `redacted`), detector on the receipt, tombstones,
-    quota measured after removal, then the insert. It returns 201, or 200 on
-    an exact replay.
+    check replay first, enforce the detector on a receipt miss, check the
+    optional guard and live-row preconditions, check the disk floor, write
+    tombstones, check quota and insert the receipt. Return 201 for a commit
+    or 200 for exact replay. A failed precondition returns
+    `409 prune_precondition_failed` listing `notFound`, `redacted` and `protected`.
   - Failure, crash-window and retry rules are those of keyed append.
   - Optional `redactedBy` on lookup, forget and list answers and on bundle
-    `"2.0"` tombstones; import precedence is unchanged.
-  - Capability entry `generic-event-prune@1` (requires `generic-event@1`) with
-    `maxRemoveKeys` 256. Exhaustive `PruneEventsError`.
+    `"2.0"` tombstones. The proposal adds `pruneMembers` to exported receipts
+    and validates complete groups on import to preserve replay.
+  - Capability entry `generic-event-prune@1` requires `generic-event@1` and
+    `generic-event-list@1`, with `maxRemoveKeys` 256. Exhaustive `PruneEventsError`.
 - **Rejected alternatives:**
   - True delete: frees the key, so a later append could reuse it, and an
     import of an earlier bundle could bring the row back.
@@ -181,18 +183,20 @@ KFIT-005/KFIT-010 (`eddacraft/anvil-001`).
     permanent receipt and the store.
 - **Design spec:**
   [2026-12-17-generic-event-prune-design.md](../specs/2026-12-17-generic-event-prune-design.md)
-  (Proposed). It fixes the transaction, wire, storage and recovery contract
+  (Proposed) covers the transaction, wire, storage and recovery contract
   with the council amendments of 2026-12-15: own revision, own body limit,
   forget's `unconfirmed_hit` rule, receipts protected in the store, and a
   guard inside the transaction. It turns the four ADR-116 questions into named
   options with recommendations.
 - **Decision needed (after the ADR-116 amendment):** pick one option each for
-  Q1 removal (recommended: physical erasure of prune bytes), Q2 cross-store
+  Q1 removal (logical with a consumer nonce if acceptable, otherwise blocked
+  on a separate erasure design), Q2 cross-store
   prune (recommended: one receipt per store), Q3 recheck (recommended: a
   filtered list-cursor guard) and Q4 receipt protection (recommended: a store
   trigger).
 - **Expected Outcome:** A prune naming any missing or already-removed key
-  changes nothing and reports every failing key. A valid prune tombstones each
+  changes nothing and reports every failing key, including protected
+  receipts. A valid prune tombstones each
   row and appends the receipt in one commit. Under GEVX-001 the tombstones
   appear before the receipt in the same snapshot. Retrying the identical
   request (keys in any order) replays byte-identically, while the same receipt
