@@ -170,7 +170,11 @@ function formatCommandContent(event: OpenCodeEvent & { type: 'command' }): strin
     parts.push(`stderr: ${event.stderr}`);
   }
 
-  parts.push(`Exit code: ${event.exitCode}`);
+  if (typeof event.exitCode === 'number') {
+    parts.push(`Exit code: ${event.exitCode}`);
+  } else if (event.exitCode === null) {
+    parts.push('Exit code: background');
+  }
 
   return parts.join('\n\n');
 }

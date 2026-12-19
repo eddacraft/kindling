@@ -710,7 +710,11 @@ function formatCommandContent(event) {
   if (event.stderr) {
     parts.push(`stderr: ${event.stderr}`);
   }
-  parts.push(`Exit code: ${event.exitCode}`);
+  if (typeof event.exitCode === "number") {
+    parts.push(`Exit code: ${event.exitCode}`);
+  } else if (event.exitCode === null) {
+    parts.push("Exit code: background");
+  }
   return parts.join("\n\n");
 }
 function formatFileChangeContent(event) {
@@ -748,20 +752,34 @@ var SessionManager = class {
   }
   kindling;
   activeSessions = /* @__PURE__ */ new Map();
+  pendingStarts = /* @__PURE__ */ new Map();
   /**
    * Start a new session.
    *
    * Opens a capsule for the session. If this manager already tracks the
-   * session, returns the existing context. Otherwise it asks the daemon whether
-   * an open capsule already exists for the session (crash recovery) before
-   * opening a fresh one.
+   * session, returns the existing context. Concurrent starts for the same
+   * session coalesce onto one in-flight request so racing events do not double-
+   * open the capsule. Otherwise it asks the daemon whether an open capsule
+   * already exists for the session (crash recovery) before opening a fresh one.
    */
   async onSessionStart(options) {
-    const { sessionId, intent = "OpenCode session", repoId } = options;
+    const { sessionId } = options;
     const existing = this.activeSessions.get(sessionId);
     if (existing) {
       return existing;
     }
+    const inFlight = this.pendingStarts.get(sessionId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const startPromise = this.startSessionInner(options).finally(() => {
+      this.pendingStarts.delete(sessionId);
+    });
+    this.pendingStarts.set(sessionId, startPromise);
+    return startPromise;
+  }
+  async startSessionInner(options) {
+    const { sessionId, intent = "OpenCode session", repoId } = options;
     const existingCapsule = await this.kindling.getOpenCapsule(sessionId);
     if (existingCapsule) {
       const context2 = {
@@ -868,13 +886,19 @@ var SessionManager = class {
 };
 
 // packages/kindling-adapter-opencode/src/opencode/plugin.ts
-var SHELL_TOOL = "bash";
+var SHELL_TOOL = "shell";
 var CONNECT_TIMEOUT_MS = 3e3;
+var MAX_PENDING_CAPTURES = 256;
 function toolResultText(result) {
   if (typeof result === "string") return result;
   if (typeof result !== "object" || result === null) return void 0;
   const record = result;
   if (typeof record.output === "string") return record.output;
+  if (typeof record.output === "object" && record.output !== null) {
+    const out = record.output;
+    if (typeof out.stdout === "string") return out.stdout;
+    if (typeof out.output === "string") return out.output;
+  }
   if (Array.isArray(record.content)) {
     const parts = [];
     for (const block of record.content) {
@@ -886,6 +910,42 @@ function toolResultText(result) {
     if (parts.length > 0) return parts.join("");
   }
   return void 0;
+}
+function readExitCode(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value === null) return null;
+  return void 0;
+}
+function extractShellResult(result) {
+  if (typeof result === "string") {
+    return { stdout: result };
+  }
+  if (typeof result !== "object" || result === null) {
+    return {};
+  }
+  const record = result;
+  let exitCode;
+  let stdout;
+  let stderr;
+  if (typeof record.output === "object" && record.output !== null) {
+    const out = record.output;
+    exitCode = readExitCode(out.exitCode);
+    if (typeof out.stdout === "string") stdout = out.stdout;
+    else if (typeof out.output === "string") stdout = out.output;
+    if (typeof out.stderr === "string") stderr = out.stderr;
+  } else if (typeof record.output === "string") {
+    stdout = record.output;
+  }
+  if (exitCode === void 0) {
+    exitCode = readExitCode(record.exitCode);
+  }
+  if (stdout === void 0 && typeof record.stdout === "string") {
+    stdout = record.stdout;
+  }
+  if (stderr === void 0 && typeof record.stderr === "string") {
+    stderr = record.stderr;
+  }
+  return { exitCode, stdout, stderr };
 }
 function errorMessage(error) {
   if (typeof error === "string") return error;
@@ -908,16 +968,16 @@ function mapExecuteAfterEvent(event, options = {}) {
   if (tool === SHELL_TOOL) {
     const command = typeof input === "object" && input !== null ? input.command : void 0;
     if (typeof command !== "string" || command.length === 0) return null;
+    const shell = extractShellResult(event.result);
+    const exitCode = shell.exitCode !== void 0 ? shell.exitCode : isError ? 1 : void 0;
     const commandEvent = {
       type: "command",
       timestamp,
       sessionId,
       command,
-      // `execute.after` does not expose the shell exit code; a failed call is
-      // the only signal. The output is captured regardless.
-      exitCode: isError ? 1 : 0,
-      stdout: isError ? void 0 : toolResultText(event.result),
-      stderr: error
+      exitCode,
+      stdout: isError ? void 0 : shell.stdout ?? toolResultText(event.result),
+      stderr: error ?? shell.stderr
     };
     if (repoId) commandEvent.repoId = repoId;
     return commandEvent;
@@ -969,6 +1029,47 @@ async function handleLifecycle(event, manager, repoId) {
     await manager.onSessionEnd(sessionID, { reason: "deleted" });
   }
 }
+var BoundedCaptureQueue = class {
+  constructor(maxPending = MAX_PENDING_CAPTURES) {
+    this.maxPending = maxPending;
+  }
+  maxPending;
+  pending = [];
+  draining = false;
+  stopped = false;
+  get size() {
+    return this.pending.length;
+  }
+  enqueue(task) {
+    if (this.stopped || this.pending.length >= this.maxPending) {
+      return false;
+    }
+    this.pending.push(task);
+    if (!this.draining) {
+      void this.drain();
+    }
+    return true;
+  }
+  stop() {
+    this.stopped = true;
+    this.pending.length = 0;
+  }
+  async drain() {
+    this.draining = true;
+    try {
+      while (!this.stopped) {
+        const next = this.pending.shift();
+        if (!next) break;
+        try {
+          await next();
+        } catch {
+        }
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+};
 var plugin = {
   id: "kindling",
   async setup(ctx) {
@@ -978,11 +1079,11 @@ var plugin = {
       connectTimeoutMs: CONNECT_TIMEOUT_MS
     });
     const manager = new SessionManager(kindling);
-    await ctx.tool?.hook("execute.after", async (raw) => {
-      try {
+    const queue = new BoundedCaptureQueue();
+    await ctx.tool?.hook("execute.after", (raw) => {
+      queue.enqueue(async () => {
         await captureToolEvent(manager, raw, repoId);
-      } catch {
-      }
+      });
     });
     const controller = new AbortController();
     void (async () => {
@@ -997,11 +1098,15 @@ var plugin = {
       } catch {
       }
     })();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      queue.stop();
+    };
   }
 };
 var plugin_default = plugin;
 export {
+  BoundedCaptureQueue,
   captureToolEvent,
   plugin_default as default,
   ensureSession,

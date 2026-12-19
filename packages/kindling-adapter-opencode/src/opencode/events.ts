@@ -37,7 +37,8 @@ export interface ToolCallEvent extends BaseEvent {
 export interface CommandEvent extends BaseEvent {
   type: 'command';
   command: string;
-  exitCode: number;
+  /** Numeric exit code, `null` when backgrounded, or `undefined` when unavailable. */
+  exitCode?: number | null;
   stdout?: string;
   stderr?: string;
   cwd?: string;
