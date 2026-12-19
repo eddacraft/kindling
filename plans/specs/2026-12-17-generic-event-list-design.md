@@ -31,7 +31,7 @@ governance history, and a way to rebuild its own projection from the store
 alone. A consumer-side key index can diverge after a crash, a lost index or an
 import, and then under-report evidence without any signal.
 
-Truth on `main` (`ef42287`):
+Current behaviour on `main` (`5973842`):
 
 - `crates/kindling-server/src/generic_events.rs` routes only append, lookup and
   forget, under one shared `BODY_LIMIT` (about 366 KB). Each runs on the
@@ -55,8 +55,8 @@ Truth on `main` (`ef42287`):
 
 - Enumerate every generic event in a project store, tombstones included, in
   bounded pages.
-- Let a follower resume from a stored cursor and see every later change,
-  including a forget of a row it has already passed.
+- Let a follower resume from a stored cursor and see the latest state of
+  each changed key, including a forget of a row it has already passed.
 - Keep lookup's durability and integrity rules.
 - Stay additive: no change to the `generic-event@1` envelope, digest, key
   rules or error contract, and `minReader` (`user_version` 6) unchanged.
@@ -89,7 +89,7 @@ Truth on `main` (`ef42287`):
 | L-13 | `cursor_invalid` is its own client error variant, because the caller's recovery differs: it must restart the traversal.                                             | This spec                                           |
 | L-14 | The store epoch lives in `generic_event_usage`, minted by the migration. A cursor whose sequence is above the store's counter is `cursor_invalid`.                  | This spec                                           |
 | L-15 | The sequence lives in a narrow side table, `generic_event_changes`, kept by the triggers, not in a column on `generic_events`.                                      | This spec (review, 2026-12-17; within L-1 to L-3)   |
-| L-16 | A page is read on a pooled reader. Only the durability barrier, when needed, goes through the keyed writer.                                                         | This spec (review, 2026-12-17)                      |
+| L-16 | A page is read on a pooled reader. Only the durability check goes through the keyed writer, including for an empty page that advances the cursor.                   | This spec (review, 2026-12-17)                      |
 
 **Why L-15.** Stamping a column with an `UPDATE` in an AFTER INSERT trigger
 rewrites the whole record, including a 256 KiB payload's overflow chain. The
@@ -182,15 +182,14 @@ Checked by experiment (2026-12-17, SQLite 3.55.0):
   triggers, because nothing updates `generic_events` itself.
 - A missing `generic_event_usage` row aborts the insert.
 - Numbers are assigned under the write lock and roll back with their
-  transaction, so every snapshot sees a gap-free prefix of committed numbers.
-- `recursive_triggers = ON` would not change the result, because no inner
-  statement matches a trigger's event. The pin is a safeguard: the store never
-  sets it, and a test asserts `PRAGMA recursive_triggers` is 0 on every
-  connection `configure()` returns.
+  transaction. Forget removes the earlier position, so gaps are normal.
+- No inner statement matches a trigger's event. Set
+  `PRAGMA recursive_triggers = OFF` explicitly in `configure()` for both
+  writable and read-only connections and test the setting (L-3).
 
 `schema/README.md`'s additive-revision rule gains one note: the new
-`RAISE(ABORT)` can fail an older writer's `INSERT` only when the counter row is
-missing. That state already makes the barrier fallback fail
+`RAISE(ABORT)` can fail an older writer's insert or first forget only when the
+counter row is missing. That state already makes the barrier fallback fail
 (`keyed.rs`, `run_barrier`), and it is accepted under L-3.
 
 ### Store epoch
@@ -225,13 +224,33 @@ completed rather than failed:
    missing, so an interrupted or racing open never fails on a duplicate
    column. Create the side table and index (`IF NOT EXISTS`).
 4. Set `store_epoch` where it is NULL.
-5. Backfill only rows not yet in `generic_event_changes`, numbered from
-   `last_change_seq + 1` in `(committed_at, event_id)` order (an
-   `INSERT … SELECT` over a `ROW_NUMBER()` window). Then set
-   `last_change_seq = max(last_change_seq, MAX(change_seq))`, so the counter
-   never goes down.
-6. Create the three triggers (`IF NOT EXISTS`).
-7. Insert row `(11, '011_generic_event_changes', …)` and commit.
+5. Reconcile the counter **before** assigning numbers. A partial migration
+   can leave a missing or stale counter alongside an existing sequence.
+   Coalesce the maximum to zero because SQLite's scalar `max(0, NULL)` is NULL.
+
+   ```sql
+   UPDATE generic_event_usage
+      SET last_change_seq = max(last_change_seq,
+          COALESCE((SELECT MAX(change_seq) FROM generic_event_changes), 0))
+    WHERE id = 1;
+   ```
+
+6. Backfill only missing events, then repeat step 5. Existing positions
+   never change and the counter never decreases, even on an empty store.
+
+   ```sql
+   INSERT INTO generic_event_changes(change_seq, event_id, schema_name, committed_at)
+   SELECT (SELECT last_change_seq FROM generic_event_usage WHERE id = 1)
+            + ROW_NUMBER() OVER (ORDER BY e.committed_at, e.event_id),
+          e.event_id, e.schema_name, e.committed_at
+     FROM generic_events AS e
+    WHERE NOT EXISTS (
+      SELECT 1 FROM generic_event_changes AS c WHERE c.event_id = e.event_id
+    );
+   ```
+
+7. Create the three triggers (`IF NOT EXISTS`).
+8. Insert row `(11, '011_generic_event_changes', …)` and commit.
 
 `user_version` is not written; `minReader` stays 6. `schema/schema.sql` gains
 the columns, table, index, triggers and seed row 11 for fresh databases. The
@@ -246,9 +265,10 @@ assertions in `crates/kindling-store/src/schema.rs`.
 
 ### Paged query
 
-A new store function, `page_generic_events(conn, &PageQuery) ->
-StoreResult<StoredPage>`, separate from the export helper
-`list_generic_events`. It runs in one read transaction (L-9), in two phases:
+Keep the export helper `list_generic_events` separate. The service uses
+store helpers for positions and individual rows on the caller's single read
+transaction (L-9). The helpers neither start a nested transaction nor apply
+digest policy.
 
 1. **Select positions.** Read `last_change_seq` and `store_epoch` from
    `generic_event_usage`. Then select up to `limit + 1` rows of
@@ -264,17 +284,20 @@ StoreResult<StoredPage>`, separate from the export helper
      `change_seq`, keeping the first `limit + 1`. A single `IN (…)` query would
      sort every matching row after the cursor in a temporary B-tree on each
      page; the merge reads at most 32 × 1001 small tuples.
-2. **Read rows.** For each position in order, read the row from
-   `generic_events` by `event_id`, one row at a time. The receipt columns are
-   always read. `payload` is read only when `includePayload` is true. Reading
-   stops at `limit` entries, or before the entry whose payload would push the
-   page's total past `maxPagePayloadBytes`, keeping at least one entry. The
-   `limit + 1`th position is never read; it only sets `hasMore`.
+2. **Read rows.** Fetch each receipt by `event_id` in order. Skip payload
+   reads for tombstones and receipts-only requests. For live payloads, check
+   the blob length before allocating. End the page before exceeding 4 MiB
+   of decoded bytes inspected, including bytes withheld on a digest mismatch.
+   Hash each payload in the service as it arrives and drop mismatched bytes
+   immediately. A NULL or oversized live payload yields `digestMismatch`
+   without fetching the blob. Stop at `limit` entries. A position left
+   unread by either limit sets `hasMore`, and remains eligible for the next
+   page unless a later change supersedes it.
+   A missing event for a selected position is a storage error.
 
-The time range is a residual filter in phase 1. A narrow range over a large
-store may scan many side-table rows to fill a page. Side-table rows are small
-and the project quota bounds their count, so this is documented rather than
-indexed.
+The time range is a residual filter. A narrow range can scan the entire
+remaining side table, even for an empty page. The optional quota covers live
+payload bytes only, so it cannot bound row count. Keep scans off the writer.
 
 ## Wire contract
 
@@ -299,7 +322,6 @@ cursor).
 {
   "events": [
     { "state": "found",          "receipt": { /* GenericEventReceipt */ }, "payload": "<base64>" },
-    { "state": "found",          "receipt": { } },                              // includePayload = false
     { "state": "redacted",       "receipt": { }, "redactedAt": 1763456400000 },
     { "state": "digestMismatch", "receipt": { } }                              // payload withheld
   ],
@@ -318,27 +340,32 @@ cursor).
 - **`cursor`:** always present.
   - With `hasMore: true`, it is the position of the last entry on the page.
   - With `hasMore: false`, it is the snapshot's `last_change_seq`. Every
-    position up to that point was either returned or did not match the
-    filter, so a filtered follower does not re-scan the skipped rows on each
-    poll.
+    matching row in the snapshot has been covered, including when there
+    were no matches. Confirm the advance before returning this cursor.
 - **Page end:** see [Paged query](#paged-query). A page always holds at least
   one entry when one is available, so a single 256 KiB row never stalls a
-  traversal. Only returned payload bytes count against the budget; a withheld
-  payload (`digestMismatch`) does not.
+  traversal. The decoded byte budget bounds both digest work and returned
+  payload bytes.
 - **Validation:** `since` and `until` are integers ≥ 0, and `since < until`
   when both are given. Each schema name passes the `generic-event@1` schema-name
-  grammar. Duplicates in `schemaNames` are rejected.
+  grammar. Reject duplicates, more than 32 names and limits outside
+  `1..=1000`. Omitted fields use the defaults above. Explicit nulls are
+  invalid. The body must be a JSON object.
 
 ### Guarantee
 
 Stated in `docs/integrations.md` exactly as: **each change appears once; the
 final view converges.** Concretely:
 
-- Within one traversal, a row appears once per change made after the cursor
-  passed its previous position. A row forgotten mid-traversal appears again, as
-  `redacted`, later in the same traversal.
-- A follower that applies entries in order, with the rule "a later entry for a
-  key replaces an earlier one", ends with the store's current view.
+- A change here means a visible latest state in a forward traversal. A key
+  appended and forgotten before its first read appears only as `redacted`.
+  If the follower already saw `found`, the forget moves the row past the
+  cursor and a later page includes the tombstone. This is a
+  projection of current state, with no history of superseded positions.
+- Apply entries in order by `(schemaName, key)`, replacing the previous state.
+  Save the cursor with the projection or after applying the page. Retrying
+  from the previous cursor can repeat entries or see newer states. The
+  projection converges when the follower catches up.
 - A time range applies to `committedAt`, which a forget does not move. A
   follower must page by cursor without a range, or it misses forgets of rows
   committed outside the range.
@@ -361,12 +388,15 @@ order:
   sorted bytewise, an absent bound written as `null`, and no whitespace.
   `limit` and `includePayload` are not in the digest; a caller may change them
   between pages.
-- `s`: the cursor position (see `cursor` above).
+- `s`: the cursor position, an integer from zero through `i64::MAX`.
+  The initial position is zero.
 
 The server checks a cursor in this order and returns `400 cursor_invalid` with
 `details.reason` naming the first failure:
 
-1. `malformed`: the prefix, base64 or JSON is wrong.
+1. `malformed`: wrong prefix, encoding, fields, types or ranges. Require
+   exactly one of each field and 32, 12 and 64 lowercase hex digits for
+   `e`, `p` and `f` respectively.
 2. `store`: `e` is not this store's epoch.
 3. `project`: `p` is not the routed project. Because each project has its own
    store, this is reachable only when a database file was copied between
@@ -377,40 +407,55 @@ The server checks a cursor in this order and returns `400 cursor_invalid` with
 A `cursor` that is not a JSON string is `invalid_envelope {field: "cursor"}`.
 The cursor carries no MAC. The trust boundary is the same UID (keyed-append
 spec, Trust boundary), and a forged cursor can only select rows the caller may
-already list. The `ahead` check cannot reject a cursor from a page that was
-vouched for, because the barrier made those rows durable before the page was
-returned.
+already list. A backup restore can invalidate even a confirmed cursor
+(see [Store epoch](#store-epoch)).
 
 ### Execution and durability
 
-A page runs in three steps (L-16):
+1. **Read.** Resolve one `Arc<Project>` through `keyed_project_for_request`
+   and retain it through confirmation. On the blocking pool, acquire only a
+   reader from that project's pool. Use `read_in_snapshot` for the cursor
+   checks and both query phases. Do not use `AppState::read`, which can fall
+   back to the writer. Reader acquisition failure returns `500 list_failed`
+   with reason `storage`. Release the snapshot and reader before queuing for
+   confirmation.
+2. **Confirm.** Every page with entries or a cursor advance goes through
+   `run_keyed` on that same project. Under the keyed permit and writer
+   admission, retry a pending reopen and check the writer's current suspect
+   state. If suspect, run lookup's barrier once, sharing its busy budget
+   with any cold open and reopen. Only an empty page at the input position
+   can skip confirmation.
+3. **Answer.** On failed confirmation discard the page and cursor and
+   return `500 list_failed` with reason `durability_unconfirmed`. Otherwise
+   serialise the response outside the permit. Never advance beyond the
+   snapshot, even if writes arrived during confirmation.
 
-1. **Read** the whole page in one snapshot on a pooled reader (`state.read`).
-   The daemon's pooled readers are read-only connections, but the writer for
-   the same project confirms durability, so the read-only rule below does not
-   apply to them.
-2. **Confirm durability.** If the page holds any entry and the project's
-   writer service is keyed-suspect, run the barrier once through `state.keyed`
-   (keyed permit and writer admission, as lookup). Every row in the snapshot
-   committed before the barrier ran, so the barrier covers it and the page is
-   not re-read. If the barrier fails, the answer is `500 list_failed`,
-   `reason: "durability_unconfirmed"`. An empty page never runs the barrier.
-3. **Verify and answer** outside the permit: recompute digests, build the
-   response.
+A failing commit can overlap the read. A reader might see position 42 before
+the writer reports an I/O error. Recovery could lose 42 and a new append
+could reuse it before confirmation. Checking only the current counter or a
+cached suspect flag would then vouch for the wrong snapshot. Track an
+in-memory recovery generation on the project writer, shared with its readers.
+Sample it before the snapshot. Advance it on each commit failure and completed
+reopen under the writer lock. At confirmation reject a changed generation,
+a different store epoch or a counter below the snapshot's high-water mark,
+even if another request already cleared the suspect state. The caller retries
+from its previous cursor. Normal appends and forgets leave the generation
+unchanged.
 
-A read-only **service** (an embedded or CLI read-only open, with no writer to
-confirm durability) answers `list_failed`, `reason: "durability_unconfirmed"`
-for any page with entries, as lookup does.
+The same rule covers a filtered page with no matches. If the only new event
+is an unrelated, unconfirmed append at 42, returning 42 without a barrier
+could skip a matching event at 42 after a power loss. A read-only **service**
+without a writer therefore returns `durability_unconfirmed` for both non-empty
+pages and empty advances. A daemon's pooled reader has the project writer
+for confirmation.
 
 Integrity:
 
-- **Digest:** when payloads are returned, each live row's digest is recomputed
-  with `compute_generic_event_digest`. A mismatch gives that entry the state
-  `digestMismatch`, with its receipt and no payload, and paging continues
-  (L-5). A live row whose payload is NULL is reported the same way. The server
-  counts these and logs each one, with the schema name and key, at `warn`.
-  Lookup and import keep failing loudly. Only list differs, so one corrupt row
-  cannot block a projection rebuild.
+- **Digest:** use `compute_generic_event_digest` on each live payload during
+  the read. A mismatch gives `digestMismatch` with the receipt and no payload.
+  Count mismatches and emit at most one warning per page with the count only.
+  Keep keys, schema names, cursors and payloads out of logs. Lookup and import
+  retain their existing failure behaviour.
 - **Receipts-only pages** (`includePayload: false`) do not read payloads, so
   they never verify digests and never return `digestMismatch`. This is
   documented.
@@ -422,17 +467,20 @@ Integrity:
 
 ### Errors
 
-| Status  | Code                   | `details`                                                                                                             | Client variant                                       |
-| ------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| 400     | `invalid_envelope`     | `{ field }`: `limit`, `schemaNames`, `since`, `until`, `includePayload`, `cursor`, or `envelope` for a malformed body | `InvalidRequest`                                     |
-| 400     | `cursor_invalid`       | `{ reason }`: `malformed`, `store`, `project`, `filter`, `ahead`                                                      | `CursorInvalid`                                      |
-| 400     | `missing_project`      | as other routes                                                                                                       | `InvalidRequest`                                     |
-| 413     | `payload_too_large`    | the request body is over the route's limit                                                                            | `InvalidRequest`                                     |
-| 500     | `list_failed`          | `{ reason }`: `durability_unconfirmed`, `unmigrated`, `storage`                                                       | `FailedList`                                         |
-| 500/503 | other, or task failure | mapped as lookup maps a keyed task failure                                                                            | `FailedList { reason: "transport" }`                 |
-| 404/405 | (bare)                 | the daemon predates the route                                                                                         | `Unsupported`                                        |
-| —       | —                      | sent, then no valid reply (transport failure, deadline, unparsable body)                                              | `FailedList { reason: "transport" }`, as lookup does |
-| —       | —                      | nothing sent: socket absent or refused                                                                                | `Unavailable`                                        |
+| Status  | Code                | `details`                                                                                                             | Client variant                                       |
+| ------- | ------------------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| 400     | `invalid_envelope`  | `{ field }`: `limit`, `schemaNames`, `since`, `until`, `includePayload`, `cursor`, or `envelope` for a malformed body | `InvalidRequest`                                     |
+| 400     | `cursor_invalid`    | `{ reason }`: `malformed`, `store`, `project`, `filter`, `ahead`                                                      | `CursorInvalid`                                      |
+| 400     | `missing_project`   | as other routes                                                                                                       | `InvalidRequest`                                     |
+| 413     | `payload_too_large` | the request body is over the route's limit                                                                            | `InvalidRequest`                                     |
+| 500     | `list_failed`       | `{ reason }`: `durability_unconfirmed`, `unmigrated`, `storage`                                                       | `FailedList`                                         |
+| 500/503 | other               | unrecognised server error                                                                                             | `FailedList { reason: "transport" }`                 |
+| 404/405 | (bare)              | the daemon predates the route                                                                                         | `Unsupported`                                        |
+| —       | —                   | sent, then no valid reply (transport failure, deadline, unparsable body)                                              | `FailedList { reason: "transport" }`, as lookup does |
+| —       | —                   | nothing sent: socket absent or refused                                                                                | `Unavailable`                                        |
+
+Map project, reader and blocking task failures to `list_failed` with reason
+`storage`, as lookup maps a keyed task failure.
 
 A bad field reuses `invalid_envelope {field}`, the code lookup and forget
 already send for a bad key request (`KeyedError::InvalidRequest` in
@@ -470,17 +518,19 @@ pub const GENERIC_EVENT_LIST_FEATURE_NAME: &str = "generic-event-list";
 pub const GENERIC_EVENT_LIST_FEATURE_VERSION: u32 = 1;
 
 #[non_exhaustive]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct GenericEventListRequest {
     pub schema_names: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    pub include_payload: bool,    // serde default true
+    pub include_payload: bool,
 }
-// `Default` is written by hand so `include_payload` defaults to true,
-// matching the wire default; a derived Default would give false.
 
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum GenericEventListEntry {
@@ -516,6 +566,12 @@ pub struct GenericEventListLimits {
 }
 ```
 
+Implement `Default` manually with an empty schema list, `None` for every
+optional value and `include_payload: true`. Serde uses that default for
+missing fields. Reject explicit nulls for these fields during wire decoding.
+Provide public constructors in `kindling-types` for the page and each
+variant so sibling crates can construct them.
+
 The entry variants are `#[non_exhaustive]` so later fields are additive.
 GEVX-002 adds `redacted_by` to `Redacted`. `base64_option` is the
 `Option<Vec<u8>>` form of the existing `base64_bytes` helper.
@@ -546,8 +602,9 @@ pub enum ListEventsError {
 retries (L-12). `GenericEventOptions`' timeout applies.
 
 `kindling-service` gains `list_generic_events_with_busy_timeout` for embedded
-use, and the store function above. A new `ListFailure` reason maps to
-`list_failed`, and a `CursorInvalid` error maps to `cursor_invalid`.
+use. Keep list failures and cursor validation in a separate service error
+type so the existing exhaustive `KeyedError` stays unchanged. Map them to
+`list_failed` and `cursor_invalid` respectively.
 
 ## Export and import
 
@@ -581,7 +638,10 @@ Store (`crates/kindling-store/tests/schema_revision_11.rs`):
 - Migration 011 is idempotent under racing opens (two openers, as
   `migration_010_is_idempotent_under_racing_opens`), and completes a
   partly applied state without renumbering or lowering the counter.
-- Migration 011 recreates a missing counter row with recomputed totals.
+- An empty migration leaves a zero counter. With position 1 already present,
+  a missing or stale counter and one missing event, migration preserves 1,
+  assigns 2 and restores the correct totals. A counter ahead of the maximum
+  remains the allocation floor.
 - An `INSERT` naming only the 0.5.x columns is numbered in commit order.
 - A forget re-stamps once; a repeated forget does not move the row again.
 - A missing `generic_event_usage` row aborts the insert.
@@ -594,25 +654,32 @@ Store (`crates/kindling-store/tests/schema_revision_11.rs`):
 
 Service and server:
 
-- A traversal while appends and forgets run concurrently sees each change once
-  and converges on the store's final view.
-- The same-millisecond, lower-UUID case is not skipped.
-- A wall-clock step backwards does not skip rows.
-- Pages split by the byte budget, including a single maximum-size row, and a
-  page never holds more than the budget plus its first entry in memory.
-- A receipts-only page reads no payloads.
-- Keyed-suspect behaviour, the barrier through the keyed writer, the
-  empty-page exemption, and a list running while an append waits for the
-  keyed permit (the append's wait stays within the parent spec's bound).
-- A tampered row and a live row with a NULL payload each give
-  `digestMismatch`, and the next entry still arrives.
+- Concurrent appends and forgets converge. Forget before the first read
+  yields only a tombstone, and forget after a read yields a later tombstone.
+  Retrying a page leaves the projection correct.
+- A same-millisecond lower UUID and a backwards clock step skip no rows.
+- Exercise both page limits with maximum-size valid and mismatched payloads.
+  A page inspects at most 4 MiB, plus bounded per-row digest scratch space.
+  Test NULL and oversized payloads, continuation, count-only warnings and
+  receipts-only reads that never fetch payloads.
+- Force reader-open failure and assert no writer fallback. Hold a reader in a
+  narrow time-range scan and verify append admission remains within its bound.
+- Test a suspect writer with a non-empty page and an empty filtered advance.
+  A failed barrier withholds both page and cursor. Retry after losing an
+  unconfirmed append and reusing its position for a matching row. Check that
+  a read-only service refuses both cases and permits an unchanged empty page.
+- Pause a reader while a commit fails, reopen and clear the suspect state
+  with another request. The old page must fail confirmation even if the
+  original counter is reached again. An ordinary concurrent append remains
+  visible on a later page.
 - Each `cursor_invalid` reason, including a copied database for `project` and
   a restored backup for `ahead`.
 - The filter digest rejects a cursor reused with a different filter, and
   accepts a changed `limit` or `includePayload`.
 - A filtered follower whose page ends with `hasMore: false` gets the
   snapshot's `last_change_seq` as its cursor.
-- Golden tests for the request, response, error bodies and capability entry.
+- Golden tests for `{}`, omitted fields, explicit nulls, invalid limits,
+  the response, error bodies and capability entry.
 
 Commands:
 
