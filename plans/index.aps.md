@@ -7,7 +7,7 @@
 | Status  | In Progress |
 | Owner   | @aneki      |
 | Created | 2026-03-14  |
-| Updated | 2026-12-17  |
+| Updated | 2026-12-19  |
 
 ## Current state
 
@@ -27,7 +27,7 @@ evidence are recorded. Planning discoveries live in [issues.md](./issues.md).
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ----------- | ----- |
 | [05-rust-port](./modules/05-rust-port.aps.md)                                                 | Native/plugin acceptance and lifecycle closeout               | In Progress | 4     |
 | [07-intent-capture-events](./modules/07-intent-capture-events.aps.md)                         | Restore or retire intent events (GH-215; KINTENT-007 on hold) | Blocked     | 7     |
-| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, remaining CLI and docs                    | In Progress | 8     |
+| [08-conversion-surface](./modules/08-conversion-surface.aps.md)                               | Release acceptance, remaining CLI and docs                    | In Progress | 9     |
 | [09-public-direction-and-contribution](./modules/09-public-direction-and-contribution.aps.md) | Public roadmap and contributor projection                     | In Progress | 5     |
 | [11-cryptographic-foundation-adoption](./modules/11-cryptographic-foundation-adoption.aps.md) | Qualified checkpoints and scoped confidentiality              | Draft       | 8     |
 | [12-engine-hardening](./modules/12-engine-hardening.aps.md)                                   | Client, server and test hardening from needs-design issues    | Complete    | 6     |
@@ -60,15 +60,19 @@ from `release/0.4`; 0.4.x never supports `generic-event@1`.
   amendment (downstream issue #8761). KINTENT-007 is on hold by the operator
   (council recommendation on #215). #505 was already fixed by `8c21e28` and has
   no item.
-- **Multi-agent hook capture (2026-12-17):** CODEX, GROK and AGY are Draft,
-  shaped from the [multi-agent spec](./specs/2026-11-15-multi-agent-hook-capture-design.md)
-  after councils `plan-c44bc986` (REPLAN) and `plan-c938154d` (REPAIR) and
-  approved as D-012. No target release yet.
-  The calibration slice is CODEX-001 (byte goldens) then CODEX-002/003
-  (`--agent` and `agentId`); CODEX-005, GROK-001 and AGY-001 (real-run
-  fixtures) can run in parallel.
-- **Ready:** C13 (OpenCode plugin via `kindling init --opencode`) is Ready to
-  start; its C0 prerequisite was dropped 2026-12-17 (module 08).
+- **Multi-agent hook capture & universal surface (2026-12-19, `council-702f37da`):**
+  CODEX-002/003 are In Progress in PR #701; **CODEX-004** (`kindling search --agent`)
+  is Ready. Finish Module 15 (Codex) and pull **#695** (untrusted-data framing +
+  origin labels in `inject.rs`) forward before widening cross-agent injection.
+  Post-Codex priority: open a discuss-first spec for a **read-only `kindling mcp`**
+  server (`search`, `status` only — no model-callable `pin`/`forget`/`append`) and
+  evaluate Cursor hooks ahead of Module 16 (Grok Build) and Module 17 (`AGY-001`
+  spike). Track `HookError` `#[non_exhaustive]` for the next minor/breaking release
+  (`0.6.0`).
+- **OpenCode plugin (module 08):** **C13** merged in PR #700 (`fc620dc`, awaiting
+  release & live OpenCode acceptance). **C13b** (OpenCode hardening: `agentId:
+  "opencode"` attribution, Amendment 9 installer safety + `--uninstall`, Bash-only
+  result capture) is **Ready**.
 - **Blocked and deferred:** KINTENT-001..006 remain blocked on GH-215;
   PORT-020 keeps the deferred 1.0.0 decision and anvil TypeScript-bridge
   follow-up.
@@ -114,10 +118,15 @@ Archived content is historical. It does not authorise new execution.
 - **D-011:** Ship keyed durable `generic-event@1` in final 0.5.0 without a release
   candidate, with a release freeze between 015a and 015d (2026-11-19); see the
   [generic-event design](./specs/2026-11-18-generic-event-keyed-append-design.md).
-- **D-012:** Approve the multi-agent hook capture surface (2026-12-17):
-  `kindling hook --agent`, `kindling init --codex|--grok` with `--uninstall`
-  and `--bin`, `kindling search --agent`, `run_hook_with_agent`,
-  `dispatch_with_agent`, and `scopeIds.agentId` from a closed list. A
-  `--project` install mode is not approved. No target release yet. See the
+- **D-012:** Approve the multi-agent hook capture surface (2026-12-17; amended
+  2026-12-19 per `council-702f37da`): `kindling hook --agent` (closed hook
+  allowlist), `kindling init --codex|--grok` with `--uninstall` and `--bin`,
+  `kindling search --agent`, `run_hook_with_agent`, `dispatch_with_agent`, and
+  `scopeIds.agentId` from a documented well-known registry that distinguishes
+  hook selectors from non-hook adapters (adding `opencode` so OpenCode captures
+  are attributed). A `--project` install mode is not approved. Post-Codex
+  priority: pull `#695` forward, then pursue a discuss-first read-only
+  `kindling mcp` spec + Cursor hooks ahead of Grok/Antigravity. No target
+  release yet. See the
   [amended spec](./specs/2026-11-15-multi-agent-hook-capture-design.md#council-design-outcome-2026-12-17)
   and modules 15-17.

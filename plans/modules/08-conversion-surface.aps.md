@@ -58,16 +58,17 @@ remains In Progress until the remaining install/editor checks are supplied.
 
 ## Work Items
 
-| ID  | Title                               | Wave | Status      | Branch (suggested)                        |
-| --- | ----------------------------------- | ---- | ----------- | ----------------------------------------- |
-| C0  | Merge conversion surface + release  | 0    | In Progress | `feat/conversion-surface`                 |
-| C12 | Post-release verification           | 0    | In Progress | —                                         |
-| C2  | VSIX + Cursor/Windsurf docs         | 1    | Merged      | `feat/vscode-vsix-and-cursor-docs` (#155) |
-| C9  | why-kindling one-pager              | 3    | Draft       | `docs/why-kindling-and-sync`              |
-| C10 | External docs sync script           | 3    | Draft       | `docs/why-kindling-and-sync`              |
-| C11 | Composite GitHub Action             | 4    | Draft       | `feat/kindling-action`                    |
-| C13 | OpenCode plugin via `kindling init` | 2    | Ready       | `feat/opencode-plugin`                    |
-| C14 | crates.io trusted publishing        | 3    | Draft       | `ci/crates-trusted-publishing`            |
+| ID   | Title                                      | Wave | Status      | Branch (suggested)                        |
+| ---- | ------------------------------------------ | ---- | ----------- | ----------------------------------------- |
+| C0   | Merge conversion surface + release         | 0    | In Progress | `feat/conversion-surface`                 |
+| C12  | Post-release verification                  | 0    | In Progress | —                                         |
+| C2   | VSIX + Cursor/Windsurf docs                | 1    | Merged      | `feat/vscode-vsix-and-cursor-docs` (#155) |
+| C9   | why-kindling one-pager                     | 3    | Draft       | `docs/why-kindling-and-sync`              |
+| C10  | External docs sync script                  | 3    | Draft       | `docs/why-kindling-and-sync`              |
+| C11  | Composite GitHub Action                    | 4    | Draft       | `feat/kindling-action`                    |
+| C13  | OpenCode plugin via `kindling init`        | 2    | Merged      | `feat/opencode-plugin` (#700)             |
+| C13b | OpenCode hardening + `agentId` + safe init | 2    | Ready       | `fix/opencode-hardening`                  |
+| C14  | crates.io trusted publishing               | 3    | Draft       | `ci/crates-trusted-publishing`            |
 
 ### Historical C12 findings (2026-10-19)
 
@@ -173,7 +174,7 @@ VSIX and checksum attached; Cursor/Windsurf installation remains unverified.
 This is Merged with released implementation, pending the manual acceptance
 receipt. Thin-client/adapter daemon leaks remain tracked as ISS-004.
 
-### C13: OpenCode plugin bundled and installed by `kindling init --opencode` (Ready)
+### C13: OpenCode plugin bundled and installed by `kindling init --opencode` (Merged)
 
 - **Intent:** OpenCode users get capture without npm (D-010): the `kindling`
   binary carries a prebuilt OpenCode plugin and installs it.
@@ -189,8 +190,37 @@ receipt. Thin-client/adapter daemon leaks remain tracked as ISS-004.
   `socketPath`, plus auto-spawn via `child_process`) works under Bun, which
   OpenCode runs plugins on. Done when a fresh project captures an OpenCode
   session into `kindling search` with only the binary installed.
-- **Status:** Ready. Not started; captured by D-010.
+- **Status:** Merged in PR #700 (`fc620dc`, 2026-12-19), awaiting release and
+  live OpenCode acceptance receipt. Verified cold-start capture under Bun v1.3.9
+  into `kindling search`.
 - **Dependencies:** PORT-019 (adapter over the thin client, Complete in the PORT archive). C0 was dropped as a prerequisite (2026-12-17): C13 bundles a plugin into the binary and does not need C0's owed demo/docs release receipts.
+
+### C13b: OpenCode plugin hardening, `agentId` attribution, and safe installer (Ready)
+
+- **Intent:** Close the three security and attribution gaps identified by
+  design council `council-702f37da` on PR #700 before the next release, so
+  OpenCode sessions are attributed under amended D-012, non-shell tool bodies
+  do not widen cross-agent prompt injection, and `init --opencode` meets
+  Amendment 9 installer safety.
+- **Expected Outcome:**
+  1. `packages/kindling-adapter-opencode` (`mapping.ts`, `session.ts`) tags
+     observations and session capsules with `scopeIds.agentId = "opencode"`.
+  2. `packages/kindling-adapter-opencode/src/opencode/plugin.ts` restricts
+     result capture to the `shell` tool (stop storing `toolResultText(event.result)`
+     for non-shell tools such as file reads, web fetches, or MCP calls), matching
+     the Rust hook's Bash-only result contract.
+  3. `crates/kindling/src/commands/init.rs` hardens `configure_opencode` to
+     Amendment 9 parity: symlink containment validation (target inside `$HOME`
+     and owner/non-world-writable), atomic same-directory temp-file + rename,
+     mode preservation, and `kindling init --opencode --uninstall`.
+  4. Regenerate `crates/kindling/assets/opencode-plugin.js` and update
+     `docs/integrations.md` (which still lists the bundled plugin as planned).
+- **Validation:** `pnpm --filter @eddacraft/kindling-adapter-opencode run test`,
+  `node packages/kindling-adapter-opencode/scripts/bundle-plugin.mjs` (zero drift),
+  `cargo test -p eddacraft-kindling --test cli init_opencode`, and cold-start
+  Bun E2E check verifying `scopeIds.agentId == "opencode"`.
+- **Status:** Ready (approved by operator 2026-12-19, `council-702f37da`).
+- **Dependencies:** C13 (Merged).
 
 ## Dependencies
 

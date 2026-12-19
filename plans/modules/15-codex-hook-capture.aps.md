@@ -97,7 +97,7 @@ the gates below. The gates apply to CODEX-002 and later items.
 
 ### CODEX-002: Select the agent with `kindling hook --agent`
 
-- **Status:** Draft
+- **Status:** In Progress (PR #701)
 - **Spec:** Hook entry point; council amendments 3, 8 and 16
 - **Intent:** A hook invocation can say which agent runs it without breaking
   existing plugin installs or the public hook API.
@@ -113,7 +113,7 @@ the gates below. The gates apply to CODEX-002 and later items.
 
 ### CODEX-003: Tag hook observations and session capsules with `agentId`
 
-- **Status:** Draft
+- **Status:** In Progress (PR #701)
 - **Spec:** Decision; Sequencing 1; council amendments 4 and 7
 - **Intent:** Memory from different agents in one project stays
   distinguishable, including the summary tier.
@@ -131,7 +131,7 @@ the gates below. The gates apply to CODEX-002 and later items.
 
 ### CODEX-004: Filter `kindling search` by agent
 
-- **Status:** Draft
+- **Status:** Ready (promoted 2026-12-19, `council-702f37da`)
 - **Spec:** Validation (End to end); council amendment 12; D-012
 - **Intent:** Users, and this module's exit check, can see what one agent
   captured.
@@ -248,11 +248,14 @@ the gates below. The gates apply to CODEX-002 and later items.
 - **Spec:** Decision; Sequencing 6; council amendment 13
 - **Intent:** Integrations, including anvil, can rely on one meaning of
   `agentId` before they adopt it.
-- **Expected Outcome:** `CONTEXT.md` defines the agent term, the closed
-  `scopeIds.agentId` list (`claude`, `codex`, `grok`, `antigravity`), the
+- **Expected Outcome:** `CONTEXT.md` defines the agent term, distinguishes the
+  closed hook `--agent` allowlist (`claude`, `codex`, `grok`, `antigravity`)
+  from the well-known `scopeIds.agentId` registry (which also includes non-hook
+  adapters such as `opencode`, per amended D-012 / `council-702f37da`), the
   difference from `provenance.agentId` (a subagent's id), and the no-backfill
   caveat. `docs/architecture.md` describes the hook entry point with
-  `--agent`, and `docs/development.md` gains an "add an agent" recipe.
+  `--agent`, and `docs/development.md` gains an "add an agent" recipe. Also note
+  `HookError` `#[non_exhaustive]` for `0.6.0`.
 - **Validation:** not yet runnable: `pnpm exec oxfmt --check CONTEXT.md docs/architecture.md docs/development.md`
 - **Dependencies:** CODEX-003
 - **Confidence:** high
