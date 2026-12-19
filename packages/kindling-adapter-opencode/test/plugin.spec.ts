@@ -18,6 +18,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { Kindling } from '@eddacraft/kindling';
 import { SessionManager } from '../src/opencode/session.js';
 import {
+  BoundedCaptureQueue,
   captureToolEvent,
   errorMessage,
   handleLifecycle,
@@ -25,6 +26,7 @@ import {
   resolvePluginDirectory,
   toolResultText,
 } from '../src/opencode/plugin.js';
+import { mapEvent } from '../src/opencode/mapping.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, '..', '..', '..');
@@ -76,14 +78,14 @@ describe('errorMessage', () => {
 });
 
 describe('mapExecuteAfterEvent', () => {
-  it('maps the shell tool to a command event', () => {
+  it('maps the shell tool to a command event with its numeric exit code', () => {
     const event = mapExecuteAfterEvent(
       {
-        tool: 'bash',
+        tool: 'shell',
         sessionID: 's1',
         input: { command: 'git status' },
         status: 'completed',
-        result: { output: 'On branch main\n' },
+        result: { output: { output: 'On branch main\n', exitCode: 0 } },
       },
       { repoId: '/repo', timestamp: 1000 },
     );
@@ -98,10 +100,63 @@ describe('mapExecuteAfterEvent', () => {
     });
   });
 
+  it('preserves a non-zero exit code when status is completed', () => {
+    const event = mapExecuteAfterEvent(
+      {
+        tool: 'shell',
+        sessionID: 's1',
+        input: { command: 'false' },
+        status: 'completed',
+        result: { output: { output: '', stderr: 'failed', exitCode: 1 } },
+      },
+      { timestamp: 1500 },
+    );
+    expect(event).toMatchObject({
+      type: 'command',
+      sessionId: 's1',
+      command: 'false',
+      exitCode: 1,
+      stderr: 'failed',
+    });
+  });
+
+  it('handles null (backgrounded) and absent exit codes without synthesizing 0', () => {
+    const background = mapExecuteAfterEvent({
+      tool: 'shell',
+      sessionID: 's1',
+      input: { command: 'sleep 10 &' },
+      status: 'completed',
+      result: { output: { output: 'started', exitCode: null } },
+    });
+    expect(background).toMatchObject({
+      type: 'command',
+      command: 'sleep 10 &',
+      exitCode: null,
+      stdout: 'started',
+    });
+    const mapped = mapEvent(background!);
+    expect(mapped.observation?.content).toContain('Exit code: background');
+    expect(mapped.observation?.content).not.toContain('Exit code: 0');
+
+    const absent = mapExecuteAfterEvent({
+      tool: 'shell',
+      sessionID: 's1',
+      input: { command: 'echo hi' },
+      status: 'completed',
+      result: { output: 'hi\n' },
+    });
+    expect(absent).toMatchObject({
+      type: 'command',
+      command: 'echo hi',
+      stdout: 'hi\n',
+    });
+    expect((absent as { exitCode?: number | null }).exitCode).toBeUndefined();
+  });
+
   it('maps a failed shell call with a non-zero exit code and error', () => {
     const event = mapExecuteAfterEvent(
       {
-        tool: 'bash',
+        tool: 'shell',
         sessionID: 's1',
         input: { command: 'false' },
         status: 'error',
@@ -161,7 +216,7 @@ describe('mapExecuteAfterEvent', () => {
 
   it('returns null for an empty shell command', () => {
     expect(
-      mapExecuteAfterEvent({ tool: 'bash', sessionID: 's1', input: { command: '' } }),
+      mapExecuteAfterEvent({ tool: 'shell', sessionID: 's1', input: { command: '' } }),
     ).toBeNull();
   });
 
@@ -192,6 +247,111 @@ describe('resolvePluginDirectory', () => {
 
   it('returns undefined without a location', () => {
     expect(resolvePluginDirectory({})).toBeUndefined();
+  });
+});
+
+describe('BoundedCaptureQueue', () => {
+  it('returns immediately when a task stalls and bounds queued items', async () => {
+    const queue = new BoundedCaptureQueue(2);
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const ran: number[] = [];
+
+    // First task starts draining immediately and blocks on firstGate.
+    expect(
+      queue.enqueue(async () => {
+        ran.push(1);
+        await firstGate;
+      }),
+    ).toBe(true);
+    // Two more tasks fit in the bounded queue (maxPending = 2).
+    expect(
+      queue.enqueue(async () => {
+        ran.push(2);
+      }),
+    ).toBe(true);
+    expect(
+      queue.enqueue(async () => {
+        ran.push(3);
+      }),
+    ).toBe(true);
+    // Excess task is dropped rather than growing memory unboundedly.
+    expect(
+      queue.enqueue(async () => {
+        ran.push(4);
+      }),
+    ).toBe(false);
+
+    releaseFirst();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ran).toEqual([1, 2, 3]);
+    queue.stop();
+  });
+});
+
+describe('concurrent session start coalescing', () => {
+  it('coalesces racing tool events and session.created into one openCapsule call', async () => {
+    let openCalls = 0;
+    let appendCalls = 0;
+    const fakeClient = {
+      async getOpenCapsule() {
+        await new Promise((r) => setTimeout(r, 15));
+        return null;
+      },
+      async openCapsule() {
+        openCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          id: 'cap-1',
+          type: 'session',
+          status: 'open',
+          openedAt: Date.now(),
+          scopeIds: { sessionId: 's-race' },
+          observationIds: [],
+        };
+      },
+      async appendObservation(input: unknown) {
+        appendCalls += 1;
+        return { id: `obs-${appendCalls}`, ...(input as Record<string, unknown>) };
+      },
+    } as unknown as Kindling;
+
+    const manager = new SessionManager(fakeClient);
+    await Promise.all([
+      handleLifecycle(
+        { type: 'session.created', data: { sessionID: 's-race', title: 'race' } },
+        manager,
+        '/repo',
+      ),
+      captureToolEvent(
+        manager,
+        {
+          tool: 'shell',
+          sessionID: 's-race',
+          input: { command: 'echo 1' },
+          status: 'completed',
+          result: { output: { output: '1\n', exitCode: 0 } },
+        },
+        '/repo',
+      ),
+      captureToolEvent(
+        manager,
+        {
+          tool: 'read',
+          sessionID: 's-race',
+          input: { filePath: 'a.ts' },
+          status: 'completed',
+          result: 'contents',
+        },
+        '/repo',
+      ),
+    ]);
+
+    expect(openCalls).toBe(1);
+    expect(appendCalls).toBe(2);
+    expect(manager.isSessionActive('s-race')).toBe(true);
   });
 });
 
@@ -226,11 +386,11 @@ describe('captureToolEvent (live daemon)', () => {
     await captureToolEvent(
       manager,
       {
-        tool: 'bash',
+        tool: 'shell',
         sessionID: 's1',
         input: { command: 'echo pluginroundtrip' },
         status: 'completed',
-        result: { output: 'pluginroundtrip\n' },
+        result: { output: { output: 'pluginroundtrip\n', exitCode: 0 } },
       },
       PROJECT_ROOT,
     );

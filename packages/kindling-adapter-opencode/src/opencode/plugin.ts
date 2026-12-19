@@ -29,11 +29,14 @@ import { Kindling } from '@eddacraft/kindling';
 import type { CommandEvent, OpenCodeEvent, ToolCallEvent } from './events.js';
 import { SessionManager } from './session.js';
 
-/** OpenCode's shell tool name; its executions are captured as commands. */
-const SHELL_TOOL = 'bash';
+/** OpenCode 2.5.1's built-in shell tool name; its executions are captured as commands. */
+const SHELL_TOOL = 'shell';
 
 /** How long the thin client waits for the daemon to become reachable. */
 const CONNECT_TIMEOUT_MS = 3000;
+
+/** Upper bound on queued background captures when the daemon is slow or hung. */
+const MAX_PENDING_CAPTURES = 256;
 
 /**
  * The subset of OpenCode's plugin context the glue reads. Kept structural and
@@ -92,6 +95,11 @@ export function toolResultText(result: unknown): string | undefined {
   if (typeof result !== 'object' || result === null) return undefined;
   const record = result as Record<string, unknown>;
   if (typeof record.output === 'string') return record.output;
+  if (typeof record.output === 'object' && record.output !== null) {
+    const out = record.output as Record<string, unknown>;
+    if (typeof out.stdout === 'string') return out.stdout;
+    if (typeof out.output === 'string') return out.output;
+  }
   if (Array.isArray(record.content)) {
     const parts: string[] = [];
     for (const block of record.content) {
@@ -103,6 +111,53 @@ export function toolResultText(result: unknown): string | undefined {
     if (parts.length > 0) return parts.join('');
   }
   return undefined;
+}
+
+/** Structured fields extracted from OpenCode 2.5.1's `shell` tool result. */
+interface ShellResultFields {
+  exitCode?: number | null;
+  stdout?: string;
+  stderr?: string;
+}
+
+function readExitCode(value: unknown): number | null | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value === null) return null;
+  return undefined;
+}
+
+function extractShellResult(result: unknown): ShellResultFields {
+  if (typeof result === 'string') {
+    return { stdout: result };
+  }
+  if (typeof result !== 'object' || result === null) {
+    return {};
+  }
+  const record = result as Record<string, unknown>;
+  let exitCode: number | null | undefined;
+  let stdout: string | undefined;
+  let stderr: string | undefined;
+
+  if (typeof record.output === 'object' && record.output !== null) {
+    const out = record.output as Record<string, unknown>;
+    exitCode = readExitCode(out.exitCode);
+    if (typeof out.stdout === 'string') stdout = out.stdout;
+    else if (typeof out.output === 'string') stdout = out.output;
+    if (typeof out.stderr === 'string') stderr = out.stderr;
+  } else if (typeof record.output === 'string') {
+    stdout = record.output;
+  }
+
+  if (exitCode === undefined) {
+    exitCode = readExitCode(record.exitCode);
+  }
+  if (stdout === undefined && typeof record.stdout === 'string') {
+    stdout = record.stdout;
+  }
+  if (stderr === undefined && typeof record.stderr === 'string') {
+    stderr = record.stderr;
+  }
+  return { exitCode, stdout, stderr };
 }
 
 /** Extract a message from an error value of unknown shape. */
@@ -117,7 +172,7 @@ export function errorMessage(error: unknown): string | undefined {
 /**
  * Map an OpenCode `execute.after` tool event to an adapter event.
  *
- * The shell tool (`bash`) becomes a {@link CommandEvent}; every other tool
+ * The shell tool (`shell`) becomes a {@link CommandEvent}; every other tool
  * becomes a {@link ToolCallEvent}. Returns `null` when the event cannot be
  * attributed (no session ID) or carries nothing capturable.
  */
@@ -145,16 +200,20 @@ export function mapExecuteAfterEvent(
         ? (input as Record<string, unknown>).command
         : undefined;
     if (typeof command !== 'string' || command.length === 0) return null;
+    const shell = extractShellResult(event.result);
+    // OpenCode 2.5.1 exposes the process exit code in `result.output.exitCode`
+    // (a number, or `null` for a backgrounded process). `status: "completed"`
+    // only means the tool returned, so never synthesize exit code 0 when no
+    // exit code was reported.
+    const exitCode = shell.exitCode !== undefined ? shell.exitCode : isError ? 1 : undefined;
     const commandEvent: CommandEvent = {
       type: 'command',
       timestamp,
       sessionId,
       command,
-      // `execute.after` does not expose the shell exit code; a failed call is
-      // the only signal. The output is captured regardless.
-      exitCode: isError ? 1 : 0,
-      stdout: isError ? undefined : toolResultText(event.result),
-      stderr: error,
+      exitCode,
+      stdout: isError ? undefined : (shell.stdout ?? toolResultText(event.result)),
+      stderr: error ?? shell.stderr,
     };
     if (repoId) commandEvent.repoId = repoId;
     return commandEvent;
@@ -244,11 +303,65 @@ export async function handleLifecycle(
 }
 
 /**
+ * Bounded, sequential background queue for `execute.after` captures.
+ *
+ * OpenCode awaits `execute.after` before completing the observed tool, so
+ * daemon I/O must stay off that critical path. Enqueueing is synchronous and
+ * drops excess events once `maxPending` is reached so an unresponsive daemon
+ * neither stalls tools nor grows memory without bound.
+ */
+export class BoundedCaptureQueue {
+  private readonly pending: Array<() => Promise<void>> = [];
+  private draining = false;
+  private stopped = false;
+
+  constructor(private readonly maxPending: number = MAX_PENDING_CAPTURES) {}
+
+  get size(): number {
+    return this.pending.length;
+  }
+
+  enqueue(task: () => Promise<void>): boolean {
+    if (this.stopped || this.pending.length >= this.maxPending) {
+      return false;
+    }
+    this.pending.push(task);
+    if (!this.draining) {
+      void this.drain();
+    }
+    return true;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.pending.length = 0;
+  }
+
+  private async drain(): Promise<void> {
+    this.draining = true;
+    try {
+      while (!this.stopped) {
+        const next = this.pending.shift();
+        if (!next) break;
+        try {
+          await next();
+        } catch {
+          // A capture failure must never break or slow the tool it observes.
+        }
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+}
+
+/**
  * The plugin's default export, read by OpenCode's runtime.
  *
  * `setup` builds one {@link SessionManager} over a {@link Kindling} thin client
  * scoped to this plugin's project directory, then registers the tool hook and
- * lifecycle subscription. It returns a cleanup that aborts the subscription.
+ * lifecycle subscription. It returns a cleanup that aborts the subscription and
+ * stops the background capture queue.
  */
 const plugin = {
   id: 'kindling',
@@ -259,13 +372,12 @@ const plugin = {
       connectTimeoutMs: CONNECT_TIMEOUT_MS,
     });
     const manager = new SessionManager(kindling);
+    const queue = new BoundedCaptureQueue();
 
-    await ctx.tool?.hook('execute.after', async (raw) => {
-      try {
+    await ctx.tool?.hook('execute.after', (raw) => {
+      queue.enqueue(async () => {
         await captureToolEvent(manager, raw, repoId);
-      } catch {
-        // A capture failure must never break or slow the tool it observes.
-      }
+      });
     });
 
     const controller = new AbortController();
@@ -283,7 +395,10 @@ const plugin = {
       }
     })();
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      queue.stop();
+    };
   },
 };
 

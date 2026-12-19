@@ -232,23 +232,13 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// The user config directory OpenCode reads plugins from: `$XDG_CONFIG_HOME`
-/// else `~/.config` on Unix (macOS included), `%APPDATA%` else
-/// `~/.AppData/Roaming` on Windows.
+/// else `~/.config` on every platform (including Windows, matching OpenCode
+/// 2.5.1's `global-roots.ts`).
 fn config_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home_dir().map(|h| h.join("AppData").join("Roaming")))
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home_dir().map(|h| h.join(".config")))
-    }
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".config")))
 }
 
 /// The user-scope OpenCode plugin file path
@@ -269,7 +259,7 @@ fn configure_opencode() -> Result<OpenCodeResult, CliError> {
     let plugin_path = opencode_plugin_path().ok_or_else(|| {
         CliError::Invalid(
             "could not resolve the OpenCode plugin directory: no home directory \
-             (HOME/USERPROFILE) or XDG_CONFIG_HOME/APPDATA to derive it from"
+             (HOME/USERPROFILE) or XDG_CONFIG_HOME to derive it from"
                 .to_string(),
         )
     })?;
