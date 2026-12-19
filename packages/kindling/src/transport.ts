@@ -52,9 +52,15 @@ export interface RawResponse {
   body: string;
 }
 
-/** Whether a Node socket error means "daemon not (yet) listening". */
+/** Whether a Node/Bun socket error means "daemon not (yet) listening". */
 function isAbsent(err: NodeJS.ErrnoException): boolean {
-  return err.code === 'ENOENT' || err.code === 'ECONNREFUSED';
+  return (
+    err.code === 'ENOENT' ||
+    err.code === 'ECONNREFUSED' ||
+    // Bun's `node:http` surfaces missing/refused UDS sockets as
+    // `FailedToOpenSocket` rather than POSIX `ENOENT`/`ECONNREFUSED`.
+    err.code === 'FailedToOpenSocket'
+  );
 }
 
 /** Attempt a single UDS connect; resolves the connected socket or rejects. */
