@@ -59,7 +59,7 @@ apply to GROK-002 and later items.
 
 - [x] Spec reconciled with `main` and amended after council design
 - [x] Discuss-first approval of the integration surface recorded (D-012)
-- [ ] Module 15 foundation items (CODEX-002, CODEX-003) complete
+- [x] Module 15 foundation items (CODEX-002, CODEX-003) complete (PR #701, `38732ad`)
 - [ ] Grok findings verified against official docs and a real run (GROK-001)
 - [ ] Target release named (needed before GROK-006, the installer, ships)
 

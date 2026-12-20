@@ -97,7 +97,7 @@ the gates below. The gates apply to CODEX-002 and later items.
 
 ### CODEX-002: Select the agent with `kindling hook --agent`
 
-- **Status:** In Progress (PR #701)
+- **Status:** Merged (PR #701, `38732ad`, 2026-12-19)
 - **Spec:** Hook entry point; council amendments 3, 8 and 16
 - **Intent:** A hook invocation can say which agent runs it without breaking
   existing plugin installs or the public hook API.
@@ -113,7 +113,7 @@ the gates below. The gates apply to CODEX-002 and later items.
 
 ### CODEX-003: Tag hook observations and session capsules with `agentId`
 
-- **Status:** In Progress (PR #701)
+- **Status:** Merged (PR #701, `38732ad`, 2026-12-19)
 - **Spec:** Decision; Sequencing 1; council amendments 4 and 7
 - **Intent:** Memory from different agents in one project stays
   distinguishable, including the summary tier.

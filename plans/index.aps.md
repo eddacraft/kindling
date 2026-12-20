@@ -61,7 +61,7 @@ from `release/0.4`; 0.4.x never supports `generic-event@1`.
   (council recommendation on #215). #505 was already fixed by `8c21e28` and has
   no item.
 - **Multi-agent hook capture & universal surface (2026-12-19, `council-702f37da`):**
-  CODEX-002/003 are In Progress in PR #701; **CODEX-004** (`kindling search --agent`)
+  **CODEX-002/003** merged in PR #701 (`38732ad`); **CODEX-004** (`kindling search --agent`)
   is Ready. Finish Module 15 (Codex) and pull **#695** (untrusted-data framing +
   origin labels in `inject.rs`) forward before widening cross-agent injection.
   Post-Codex priority: open a discuss-first spec for a **read-only `kindling mcp`**
