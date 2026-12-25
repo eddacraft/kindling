@@ -15,6 +15,14 @@ It composes the existing crates — it does not fork their wire shapes:
 kindling is **mechanism, not policy**: the runtime owns process lifecycle and
 client wiring; it does not encode downstream governance.
 
+## Choosing a local profile
+
+The default runtime uses the standalone daemon protocol. Its project header
+selects a store. Applications that require OS peer checks and registered
+scopes must use a separate, restricted embedded profile. They must supply
+their own private state directory and authorisation policy. An unavailable
+restricted endpoint must never trigger a fallback to the standalone daemon.
+
 ## Quickstart
 
 ```toml
