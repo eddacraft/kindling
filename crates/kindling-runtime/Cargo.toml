@@ -35,9 +35,15 @@ win-custody = { version = "0.1.7", optional = true }
 [features]
 # Opt-in local-only daemon. Standalone transport defaults are unchanged.
 restricted = [
-  "embedded-daemon", "kindling-client/local-connector", "tokio/io-util",
-  "dep:hyper", "dep:hyper-util", "dep:rustix", "dep:interprocess",
-  "dep:widestring", "dep:win-custody",
+  "embedded-daemon",
+  "kindling-client/local-connector",
+  "tokio/io-util",
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:rustix",
+  "dep:interprocess",
+  "dep:widestring",
+  "dep:win-custody",
 ]
 default = ["client", "spool", "embedded-daemon"]
 # HTTP client surface (the daemon-backed Rust SDK).

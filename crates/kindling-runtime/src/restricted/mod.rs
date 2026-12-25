@@ -166,6 +166,11 @@ impl RestrictedRuntime {
         };
         let project_id = crate::project_id_for(&root);
         let registration = scope.preface(&root);
+        // A concurrent owner can hold the lock before the endpoint exists.
+        // Only the initial attach waits for publication. Authentication and
+        // request failures never take this path.
+        let attaching = owner.is_none();
+        let first = std::sync::atomic::AtomicBool::new(attaching);
         let client = Client::with_config(ClientConfig {
             project_root: root,
             socket_path: PathBuf::new(),
@@ -179,8 +184,23 @@ impl RestrictedRuntime {
         })
         .with_local_connector(move || {
             let home = home.clone();
+            let wait_for_listener = first.swap(false, std::sync::atomic::Ordering::Relaxed);
             async move {
-                let mut stream = platform::connect(&home).await?;
+                // The connector's outer connect_timeout bounds this loop.
+                let mut stream = loop {
+                    match platform::connect(&home).await {
+                        Err(e)
+                            if wait_for_listener
+                                && matches!(
+                                    e.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                                ) =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        result => break result?,
+                    }
+                };
                 stream.write_all(&registration).await?;
                 let mut ack = [0; 4];
                 stream.read_exact(&mut ack).await?;
@@ -360,6 +380,30 @@ mod tests {
             worktree: [1; 16],
         };
         assert!(resolve(&|_| Some("ok".into()), nil).is_err());
+    }
+
+    #[tokio::test]
+    async fn attachment_waits_for_listener_after_lock_acquisition() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lock = kindling_server::acquire_pid_lock(&home.join("restricted.pid")).unwrap();
+        let start =
+            || RestrictedRuntime::start(&home, RestrictedScope::Profile, |_| Some("p".into()));
+        let mut attaching = std::pin::pin!(start());
+        assert!(timeout(Duration::from_millis(30), &mut attaching)
+            .await
+            .is_err());
+        drop(lock);
+        let owner = start().await.unwrap();
+        let attached = attaching.await.unwrap();
+        assert!(!attached.owns_daemon());
+        attached.shutdown().await.unwrap();
+        owner.shutdown().await.unwrap();
     }
 
     #[tokio::test]
