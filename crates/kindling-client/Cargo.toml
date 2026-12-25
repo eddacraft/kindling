@@ -29,6 +29,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [features]
+local-connector = []
 spool = ["dep:uuid", "tokio/sync"]
 
 # Build docs.rs with every feature so the opt-in `spool` module (SpooledClient)

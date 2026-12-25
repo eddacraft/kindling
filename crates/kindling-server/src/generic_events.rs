@@ -28,10 +28,17 @@ use crate::state::{wall_clock_ms, AppState, KeyedTaskError};
 const BODY_LIMIT: usize = 4 * (GENERIC_EVENT_MAX_PAYLOAD_BYTES as usize).div_ceil(3) + 16 * 1024;
 
 pub(crate) fn routes() -> Router<AppState> {
+    append_and_lookup().merge(
+        Router::new()
+            .route("/v1/generic-events/forget", post(forget))
+            .layer(DefaultBodyLimit::max(BODY_LIMIT)),
+    )
+}
+
+pub(crate) fn append_and_lookup() -> Router<AppState> {
     Router::new()
         .route("/v1/generic-events", post(append))
         .route("/v1/generic-events/lookup", post(lookup))
-        .route("/v1/generic-events/forget", post(forget))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 

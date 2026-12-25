@@ -21,8 +21,24 @@ tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync"] }
 thiserror = "2"
 # Runtime::project_id: the daemon's per-project id, sha256(project_root)[:12].
 sha2 = { version = "0.11", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["service", "tokio"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+interprocess = { version = "2.4.11", features = ["tokio"], optional = true }
+widestring = { version = "1.2.1", optional = true }
+win-custody = { version = "0.1.7", optional = true }
 
 [features]
+# Opt-in local-only daemon. Standalone transport defaults are unchanged.
+restricted = [
+  "embedded-daemon", "kindling-client/local-connector", "tokio/io-util",
+  "dep:hyper", "dep:hyper-util", "dep:rustix", "dep:interprocess",
+  "dep:widestring", "dep:win-custody",
+]
 default = ["client", "spool", "embedded-daemon"]
 # HTTP client surface (the daemon-backed Rust SDK).
 client = ["dep:kindling-client", "dep:sha2"]

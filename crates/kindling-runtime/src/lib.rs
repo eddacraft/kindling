@@ -70,6 +70,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "restricted")]
+mod restricted;
+#[cfg(feature = "restricted")]
+pub use restricted::{RestrictedRuntime, RestrictedScope};
+
 #[cfg(feature = "client")]
 mod spawn;
 

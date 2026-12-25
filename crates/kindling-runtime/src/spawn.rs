@@ -274,7 +274,7 @@ impl ServerHandleSlot {
     /// Stop the stored daemon and wait for it, leaving the slot open, so the
     /// next request that finds no daemon starts a new one: an in-process
     /// restart, as after an idle-out.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn stop_for_restart(&self) {
         if let Some(EmbeddedDaemon { task, handle }) = self.take() {
             handle.shutdown();
@@ -416,6 +416,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    #[cfg(unix)]
     use kindling_client::{Client, ClientConfig, Transport};
     use kindling_server::ServerConfig;
 
