@@ -97,6 +97,15 @@ All published crates share the workspace version (see `Cargo.toml`, currently `0
 
 ¹ `client` and `server` are optional, behind the `client`/`spool` and `embedded-daemon` features (all on by default).
 
+The optional [restricted embedded profile](../crates/kindling-runtime/README.md#restricted-embedded-events)
+uses the same client, server and storage layers. Each connection verifies
+the Unix peer UID or the local Windows pipe ownership and ACL before a
+versioned registration exchange. The daemon checks the host registry and
+binds one request to that scope. A dedicated router exposes health, append
+and lookup. Storage lives under `restricted/<binding digest>/` inside a
+dedicated home, keeping the full scope distinct from the short project ID.
+The standalone routes, transport choices and store layout are unchanged.
+
 ### `kindling-types`
 
 **Purpose:** Shared domain types.

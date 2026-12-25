@@ -14,6 +14,13 @@ ended with v0.4.0.
 
 ## [Unreleased]
 
+### Added
+
+- Rust applications can opt into `kindling-runtime`'s `restricted` feature
+  to append and look up generic events over owner-only local IPC. Supply a
+  dedicated private directory and a registry of authorised scopes. Existing
+  clients and stores need no migration. [#710](https://github.com/eddacraft/kindling/issues/710)
+
 ## [0.5.1] - 2026-12-19
 
 ### Upgrade notes

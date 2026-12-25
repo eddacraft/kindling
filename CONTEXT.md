@@ -256,6 +256,12 @@ bundles the client, the spool, and an optional in-process daemon. Its
 **attach-or-start** behaviour connects to an existing daemon on the socket, or
 starts one on a tokio task if none is running.
 
+**Restricted runtime**
+: An opt-in `kindling-runtime` handle for generic events. The embedding
+application maps an authorised repository/worktree pair or a separate
+profile-wide scope to a project. Each owner-local connection serves one
+request for that registration. There is no standalone fallback.
+
 **Spool**
 : An opt-in, append-only NDJSON buffer used by `SpooledClient`. When the daemon
 is unreachable, appends go to the spool, and they are sent to the daemon on the

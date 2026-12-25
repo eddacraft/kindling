@@ -60,6 +60,10 @@ or [`kindling-runtime`](../crates/kindling-runtime/README.md#keyed-generic-event
 The thin TypeScript client and the embedded `kindling-service` API do not offer
 it.
 
+- **For owner-only IPC**, use the optional
+  [restricted runtime](../crates/kindling-runtime/README.md#restricted-embedded-events)
+  with a private home and an application-owned registry. It supports keyed
+  append and lookup. Only the default runtime also offers forget.
 - **Check support.** `generic_event_support()` returns the daemon's advertised
   limits. A 0.4 daemon advertises nothing, so the methods return `Unsupported`
   until the daemon is restarted on 0.5.

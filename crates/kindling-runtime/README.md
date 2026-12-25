@@ -23,6 +23,46 @@ scopes must use a separate, restricted embedded profile. They must supply
 their own private state directory and authorisation policy. An unavailable
 restricted endpoint must never trigger a fallback to the standalone daemon.
 
+### Restricted embedded events
+
+Enable the optional `restricted` feature on a version that includes it.
+It works with default features disabled. Give `RestrictedRuntime::start`
+an **existing absolute path to a dedicated private directory** and a snapshot
+or live view of your owner-local registry. On Unix the directory must belong
+to the effective user and grant no group or other access. On Windows provision
+a private directory on a local volume with an owner-only ACL. The host protects
+the directory, its ancestors and the registry. Processes running as the same
+OS account are trusted.
+
+```rust,ignore
+use kindling_runtime::{RestrictedRuntime, RestrictedScope};
+
+let pair = RestrictedScope::Pair { repository, worktree };
+let runtime = RestrictedRuntime::start(&home, pair, move |requested| {
+    // Return None for every scope the host has not authorised.
+    registry.get(&requested).cloned()
+}).await?;
+let limits = runtime.generic_event_support().await?;
+let receipt = runtime.append_generic_event(&event, &options).await?;
+runtime.shutdown().await?;
+```
+
+Each pair contains two non-zero 16-byte identifiers. Supply a stable, unique
+project string per scope (1–1024 UTF-8 bytes, no NUL). The owner's callback
+runs synchronously on every connection and must be fast and non-blocking.
+The attaching process must resolve the same mapping. An attach cannot grant
+itself another scope. Revocation takes effect on the next connection, including
+a retry. Already admitted work may finish. A separate handle and an explicit
+registry entry are required for `RestrictedScope::Profile`. The host decides
+what that scope may contain.
+
+Unix verifies the peer UID on both ends. Windows uses a local byte pipe with
+an owner-only ACL and checks the connected pipe's owner and permissions.
+Only health, direct keyed append and lookup are available. There is no spool,
+external spawn or TCP fallback. Event metadata never selects the store.
+Only the starting handle owns shutdown. Call `shutdown().await` before
+restarting. Dropping the owner requests shutdown asynchronously.
+
 ## Quickstart
 
 ```toml
@@ -212,12 +252,13 @@ not an error: the runtime attached to that daemon instead.
 
 ## Feature flags
 
-| Feature           | Default | Pulls                   | Purpose                         |
-| ----------------- | ------- | ----------------------- | ------------------------------- |
-| `client`          | yes     | `kindling-client`       | HTTP client surface             |
-| `spool`           | yes     | `kindling-client/spool` | `SpooledClient` as primary API  |
-| `embedded-daemon` | yes     | `kindling-server`       | in-process `serve()`            |
-| `external-spawn`  | no      | —                       | fall back to `kindling` on PATH |
+| Feature           | Default | Pulls                           | Purpose                               |
+| ----------------- | ------- | ------------------------------- | ------------------------------------- |
+| `client`          | yes     | `kindling-client`               | HTTP client surface                   |
+| `spool`           | yes     | `kindling-client/spool`         | `SpooledClient` as primary API        |
+| `embedded-daemon` | yes     | `kindling-server`               | in-process `serve()`                  |
+| `external-spawn`  | no      | —                               | fall back to `kindling` on PATH       |
+| `restricted`      | no      | `embedded-daemon` and local IPC | registered, owner-only event channels |
 
 To trim binary size (drop the embedded server + store), disable default features
 and opt back into only what you need:

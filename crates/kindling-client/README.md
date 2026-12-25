@@ -13,6 +13,13 @@ This is the recommended Rust SDK for most integrations. It is a thin async clien
 kindling-client = "0.5"
 ```
 
+### Local streams (`local-connector` feature)
+
+`Client::with_local_connector` replaces discovery and spawning for every request
+and retry. The stream provider must verify the peer before returning a stream.
+For registered, owner-restricted generic events, use the `restricted` feature
+of `kindling-runtime`, which supplies that connector.
+
 ### Durable emit (`spool` feature)
 
 The opt-in `spool` feature adds [`SpooledClient`](https://docs.rs/kindling-client/latest/kindling_client/spool/struct.SpooledClient.html) — a durable-emit layer that buffers observations to a local NDJSON spool when the daemon is unreachable and replays them on the next successful append or an explicit `flush()`.
