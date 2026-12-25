@@ -28,6 +28,7 @@ cargo fmt --all
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test -p kindling-types --features ts-rs   # regenerate + check ts-rs bindings
 cargo test -p kindling-store -p kindling-server --features test-failpoints   # keyed-append crash suite
+cargo test -p kindling-runtime --no-default-features --features restricted --lib --test restricted
 
 # --- TypeScript packages (thin client + adapters; local dev, not published) ---
 pnpm install
@@ -44,7 +45,7 @@ pnpm run lint
 ```
 eddacraft-kindling   → the `kindling` CLI binary + Claude Code hooks (lib + bin)
 kindling-client      → daemon-backed Rust SDK (HTTP/1 over UDS; TLS loopback TCP on Windows); default for integrations; opt-in `spool` (durable emit)
-kindling-runtime     → facade for Rust downstreams: attach-or-start daemon (in-process) + spooled client
+kindling-runtime     → facade for Rust downstreams: attach-or-start daemon (in-process) + spooled client, or opt-in restricted local events
 kindling-service     → in-process orchestration (embedded, zero-IPC)
 kindling-server      → daemon runtime (`kindling serve`); per-project routing
 kindling-store       → SQLite persistence (FTS5 + WAL); schema in `schema/`

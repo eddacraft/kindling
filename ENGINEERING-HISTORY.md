@@ -13,6 +13,16 @@ at each release; older distribution approaches may now be superseded.
 
 ## [Unreleased]
 
+### Restricted embedded event profile
+
+- [#711](https://github.com/eddacraft/kindling/pull/711) adds an opt-in local
+  stream connector, a scope-bound event router and `RestrictedRuntime`.
+  Both Unix endpoints check peer credentials. Windows uses a local named
+  pipe with an owner-only DACL. Each connection checks its binding against
+  the daemon owner's registry before HTTP. The full binding namespaces
+  storage and the registration repeats on retry. This leaves the standalone
+  protocol, SQLite schema and generic-event envelope unchanged.
+
 ## [0.5.1] - 2026-12-19
 
 ### Added

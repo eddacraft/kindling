@@ -68,6 +68,11 @@ the export/browse output-path guard (hard-link file identity). If you touch
 works on the non-UDS path. If you touch platform-specific file handling, add its
 tests to that job.
 
+Run `cargo test -p kindling-runtime --no-default-features --features restricted --lib --test restricted`
+for the opt-in embedded profile. The Rust workflow exercises peer credentials
+on Linux and macOS and owner-only named pipes on Windows. The integration
+tests start a second process to check attachment and ownership.
+
 ## Tests
 
 Each crate keeps its unit tests inline and its integration tests in

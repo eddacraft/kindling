@@ -12,6 +12,11 @@ kindling serve
 
 Use this crate when you are extending, embedding or testing the daemon layer itself.
 
+`RegisteredEvents` serves only health, append and lookup for a single registered
+root. The caller must authenticate and register each connection before using the
+router. The `restricted` feature in `kindling-runtime` handles both steps.
+The standalone `kindling serve` command does not expose this profile.
+
 ## When to use this crate
 
 Use `kindling-server` if you are:
