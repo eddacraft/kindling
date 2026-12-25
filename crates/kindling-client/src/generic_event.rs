@@ -342,8 +342,7 @@ impl Client {
         opts: &GenericEventOptions,
     ) -> Result<RawResponse, AttemptFailure> {
         transport::request_attempt(
-            self.config(),
-            &self.tracker,
+            self,
             opts.attempt_timeout,
             OutgoingRequest {
                 method: "POST",

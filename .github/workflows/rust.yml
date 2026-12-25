@@ -100,6 +100,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p kindling-runtime --features restricted --all-targets -- -D warnings
 
   test:
     name: cargo test
@@ -109,6 +110,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+      - name: Restricted embedded profile (Unix peer credentials)
+        run: cargo test -p kindling-runtime --no-default-features --features restricted --lib --test restricted
       # Guards #184: the runtime crate and its tests must build with only the
       # minimal feature set, not just the defaults.
       - name: kindling-runtime builds without default features
@@ -225,6 +228,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace
       - run: cargo test -p kindling-client --test tcp
+      - name: Restricted embedded profile (owner-only local pipes)
+        run: cargo test -p kindling-runtime --no-default-features --features restricted --lib --test restricted
       - name: demo recipe quoting
         run: cargo test -p eddacraft-kindling --lib commands::demo
       - name: daemon ownership lock (LockFileEx)
@@ -261,6 +266,8 @@ jobs:
       - run: cargo test -p kindling-client --test tcp
       - run: cargo test -p kindling-client --lib transport::tls_tests
       - run: cargo test -p kindling-server --lib tcp::tls_tests
+      - name: Restricted embedded profile (macOS peer credentials)
+        run: cargo test -p kindling-runtime --no-default-features --features restricted --lib --test restricted
 
   # Embedders ship aarch64-pc-windows-msvc. `ring` could not be cross-built
   # for it, which is why the transport moved to aws-lc-rs (#696). Build the

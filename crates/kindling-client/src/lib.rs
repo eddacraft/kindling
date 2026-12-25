@@ -247,6 +247,8 @@ pub struct Client {
     config: ClientConfig,
     request_timeout: Duration,
     tracker: Arc<instance::DaemonTracker>,
+    #[cfg(feature = "local-connector")]
+    connector: Option<transport::LocalConnector>,
 }
 
 impl Client {
@@ -265,7 +267,26 @@ impl Client {
             config,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             tracker: Arc::default(),
+            #[cfg(feature = "local-connector")]
+            connector: None,
         }
+    }
+
+    /// Supply an authenticated local stream for each HTTP request.
+    ///
+    /// This replaces transport discovery and spawning, including on retries.
+    /// The connector must authenticate the peer before returning the stream.
+    /// A failed connection never falls back to the configured socket or TCP.
+    #[cfg(feature = "local-connector")]
+    #[must_use]
+    pub fn with_local_connector<F, Fut, S>(mut self, connect: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = std::io::Result<S>> + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        self.connector = Some(transport::LocalConnector::new(connect));
+        self
     }
 
     /// Set the per-request timeout: the longest one call may spend on the HTTP
@@ -658,8 +679,7 @@ impl Client {
             None
         };
         transport::request(
-            &self.config,
-            &self.tracker,
+            self,
             self.request_timeout,
             transport::OutgoingRequest {
                 method,

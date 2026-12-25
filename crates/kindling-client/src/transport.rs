@@ -16,7 +16,7 @@
 //!
 //! The HTTP/1 exchange itself ([`send_http`]) is transport-agnostic: it wraps
 //! any tokio `AsyncRead + AsyncWrite` in [`TokioIo`], so the UDS and TCP paths
-//! share it verbatim. The transport is selected per [`ClientConfig::transport`].
+//! share it verbatim. The default follows [`crate::ClientConfig::transport`].
 //!
 //! Once connected, the whole exchange (handshake, request, response body) is
 //! bounded by the client's request timeout, so a daemon that accepts the
@@ -48,9 +48,44 @@ use tokio_rustls::{
     TlsConnector,
 };
 
-use crate::config::{append_spawn_log, ClientConfig, Spawner, Transport};
+use crate::config::{append_spawn_log, Spawner, Transport};
 use crate::error::ClientError;
 use crate::instance::{DaemonObservation, DaemonTracker};
+
+#[cfg(feature = "local-connector")]
+mod local {
+    use super::*;
+    use std::future::Future;
+
+    pub(crate) trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+    impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+    type Connection = Pin<Box<dyn Future<Output = io::Result<Box<dyn Stream>>> + Send>>;
+
+    #[derive(Clone)]
+    pub(crate) struct LocalConnector(pub(super) Arc<dyn Fn() -> Connection + Send + Sync>);
+
+    impl std::fmt::Debug for LocalConnector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LocalConnector")
+        }
+    }
+
+    impl LocalConnector {
+        pub(crate) fn new<F, Fut, S>(connect: F) -> Self
+        where
+            F: Fn() -> Fut + Send + Sync + 'static,
+            Fut: Future<Output = io::Result<S>> + Send + 'static,
+            S: Stream + 'static,
+        {
+            Self(Arc::new(move || {
+                let fut = connect();
+                Box::pin(async move { Ok(Box::new(fut.await?) as Box<dyn Stream>) })
+            }))
+        }
+    }
+}
+#[cfg(feature = "local-connector")]
+pub(crate) use local::LocalConnector;
 
 /// The most response-body bytes the client buffers for one request (#512).
 ///
@@ -83,12 +118,11 @@ pub(crate) struct OutgoingRequest<'a> {
 /// configured transport, then send one request and collect the response within
 /// `request_timeout`. The response head is recorded in `tracker`.
 pub(crate) async fn request(
-    cfg: &ClientConfig,
-    tracker: &DaemonTracker,
+    client: &crate::Client,
     request_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, ClientError> {
-    request_inner(cfg, tracker, Some(request_timeout), req, None).await
+    request_inner(client, Some(request_timeout), req, None).await
 }
 
 /// Outcome of a keyed transport failure. The send boundary is the first byte
@@ -118,8 +152,7 @@ impl AttemptProgress {
 /// progress at the socket so a failed connection and a partial write have
 /// different results.
 pub(crate) async fn request_attempt(
-    cfg: &ClientConfig,
-    tracker: &DaemonTracker,
+    client: &crate::Client,
     attempt_timeout: Duration,
     req: OutgoingRequest<'_>,
 ) -> Result<RawResponse, AttemptFailure> {
@@ -127,7 +160,7 @@ pub(crate) async fn request_attempt(
         deadline: tokio::time::Instant::now().checked_add(attempt_timeout),
         ..Default::default()
     };
-    let request = request_inner(cfg, tracker, None, req, Some(&progress));
+    let request = request_inner(client, None, req, Some(&progress));
     let response = match progress.deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, request).await,
         None => Ok(request.await),
@@ -150,7 +183,7 @@ pub(crate) async fn request_attempt(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
-                .unwrap_or_else(|| tracker.current());
+                .unwrap_or_else(|| client.tracker.current());
             return Ok(RawResponse {
                 status,
                 body: Bytes::new(),
@@ -165,8 +198,7 @@ pub(crate) async fn request_attempt(
 }
 
 async fn request_inner(
-    cfg: &ClientConfig,
-    tracker: &DaemonTracker,
+    client: &crate::Client,
     request_timeout: Option<Duration>,
     req: OutgoingRequest<'_>,
     progress: Option<&AttemptProgress>,
@@ -174,6 +206,16 @@ async fn request_inner(
     // Reject permanently invalid local headers before connect/spawn so a
     // malformed request is never mistaken for an outage (and never spooled).
     validate_outgoing(&req)?;
+    let cfg = client.config();
+    let tracker = &client.tracker;
+    #[cfg(feature = "local-connector")]
+    if let Some(connector) = &client.connector {
+        let stream = tokio::time::timeout(cfg.connect_timeout, (connector.0)())
+            .await
+            .map_err(|_| ClientError::Unavailable("local connection timed out".into()))?
+            .map_err(|_| ClientError::Unavailable("local connection refused".into()))?;
+        return send_http(stream, req, None, tracker, request_timeout, progress).await;
+    }
     let setup_deadline = Instant::now() + cfg.connect_timeout;
     match cfg.transport {
         #[cfg(unix)]

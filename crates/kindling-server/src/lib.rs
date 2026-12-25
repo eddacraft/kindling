@@ -250,12 +250,7 @@ fn token_path_for(port_path: &std::path::Path) -> std::path::PathBuf {
 /// only. When `None` (UDS), socket permissions authorize all requests. The `X-Kindling-Project` header is routing only and
 /// is never treated as authorization.
 pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
-    let activity = Arc::clone(state.activity());
-    // A minted id is always hex, so this only fails for a hand-set test value.
-    let instance = state
-        .instance_id()
-        .and_then(|id| axum::http::HeaderValue::from_str(id).ok());
-    Router::new()
+    let routes = Router::new()
         .route("/v1/health", axum::routing::get(handlers::health))
         .merge(generic_events::routes())
         .route("/v1/capsules", post(handlers::open_capsule))
@@ -280,7 +275,75 @@ pub fn build_router(state: AppState, tcp_secret: Option<Arc<str>>) -> Router {
         .route(
             "/v1/context/pre-compact",
             post(handlers::pre_compact_context),
-        )
+        );
+    finish_router(routes, state, tcp_secret)
+}
+
+/// A single registered project on an already authenticated embedded channel.
+/// The caller must verify the peer and binding before dispatching each connection.
+/// No standalone observation, retrieval or capsule routes are exposed.
+pub struct RegisteredEvents {
+    router: Router,
+    activity: Arc<state::Activity>,
+    owner: Arc<PidGuard>,
+}
+
+impl RegisteredEvents {
+    /// Supply an isolated state per registration and the daemon's ownership lock.
+    pub fn new(state: AppState, root: String, owner: Arc<PidGuard>) -> Self {
+        let activity = state.activity().clone();
+        let routes = generic_events::append_and_lookup()
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let matches =
+                        handlers::project_root(req.headers()).is_ok_and(|value| value == root);
+                    async move {
+                        if !matches {
+                            return axum::http::StatusCode::FORBIDDEN.into_response();
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+            .route("/v1/health", axum::routing::get(handlers::health));
+        Self {
+            router: finish_router(routes, state, None),
+            activity,
+            owner,
+        }
+    }
+
+    /// Clone a router bound to this registration. Dropping the registration
+    /// closes admission even on previously cloned routers.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// Close admission and finish work that has entered the storage layer.
+    pub async fn drain(&self) {
+        self.activity.close();
+        self.activity.drained().await;
+    }
+}
+
+impl Drop for RegisteredEvents {
+    fn drop(&mut self) {
+        let owner = self.owner.clone();
+        self.activity
+            .release_when_drained(Box::new(move || drop(owner)));
+    }
+}
+
+fn finish_router(
+    routes: Router<AppState>,
+    state: AppState,
+    tcp_secret: Option<Arc<str>>,
+) -> Router {
+    let activity = Arc::clone(state.activity());
+    let instance = state
+        .instance_id()
+        .and_then(|id| axum::http::HeaderValue::from_str(id).ok());
+    routes
         .layer(axum::middleware::from_fn(
             move |req, next: axum::middleware::Next| {
                 let activity = Arc::clone(&activity);
